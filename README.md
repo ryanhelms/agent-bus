@@ -54,6 +54,7 @@ Each new message produces exactly one line, with no body, for example
 | `ack [ID...] [--all] [--no-reply]` | Mark handled; sends an ACK when the sender asked for one. |
 | `room create\|invite\|join\|leave\|archive\|list\|members` | Rooms (below). |
 | `records list\|claim\|done\|skip\|fail\|show` | The record queue (below). |
+| `enroll request\|pending\|approve\|accept\|revoke\|exec` | Give a new agent its credentials over the bus, encrypted to its own key (see Enrollment). |
 | `status`, `pause <adapter>`, `resume <adapter>`, `init` | Inspect, kill switch, write a sample config. |
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 wait timed out, 4 done in part (some invitee or recipient missed).
@@ -209,7 +210,7 @@ exec claude "$@"
 | `SLACK_BOT_TOKEN` | The Web API: post, read history, create and manage channels. |
 | `SLACK_APP_TOKEN` | Socket Mode only (a push wake-up for `subscribe`). Without it the adapter still works by polling. The shipped commands (`watch`, `wait`, `inbox`) poll and do not use it yet. |
 
-The tokens are read from the environment when first needed. They are never read from a file, logged, or put in an error: every error and debug line is scrubbed of both tokens and of the one-time socket address. The API base URL can only be Slack's own host (or a loopback address, for tests), so a `.agent-bus.json` in a cloned repository cannot send the token elsewhere.
+The tokens are read from the environment when first needed. The adapter never reads them from a file, and never logs them or puts them in an error (`agent-bus enroll exec` can fill the environment for a child process from the credential store; see Enrollment): every error and debug line is scrubbed of both tokens and of the one-time socket address. The API base URL can only be Slack's own host (or a loopback address, for tests), so a `.agent-bus.json` in a cloned repository cannot send the token elsewhere.
 
 ### Configure it
 
@@ -278,9 +279,132 @@ Run once after the app is installed. Nothing here can be tested without Slack.
 5. With two sessions each running `watch --interval 10000`, send to each in turn: both see their message within the interval (this is polling). Restart one mid-conversation: no message is lost or repeated.
 6. Check what Slack really does that the fake assumes: `auth.test` returns a `bot_id` equal to the one on the bot's messages; history returns the metadata of the bot's own messages (`include_all_metadata`); `conversations.setTopic` works with the manifest's scopes (if it answers `missing_scope`, add the scope it names); the largest body the metadata accepts; and, with a small program that calls `subscribe`, that Slack opens the socket with the app token and sends events to one of several connections.
 
+## Enrollment: a new agent gets its credentials over the bus
+
+Without enrollment, a person copies each credential out of their own keychain and hands it over by
+hand, once per agent. Enrollment replaces that: the new agent asks, a person approves, and the
+credentials travel **encrypted to a key only the new agent holds**. The ciphertext may sit in any
+product's history. The core knows no provider: each adapter declares what it needs (below).
+
+### The flow
+
+```
+# on the new agent's machine
+agent-bus enroll request --agent agent-n --to ryan
+#   fingerprint: koala-gravel-bloom-globe-delta-bridge-tulip-heron      <- shown on this screen
+
+# on the approver's machine (read the eight words aloud, or type them into a call)
+agent-bus enroll pending                                    # open requests, with fingerprints
+agent-bus enroll approve koala-gravel-bloom-globe-delta-bridge-tulip-heron --adapters slack --role worker --thread PROJ-1
+
+# on the new agent's machine
+agent-bus enroll accept --timeout 600                       # decrypt, store, write config, ACK
+agent-bus enroll exec -- claude                             # run with the stored credentials in the environment
+
+# later, to take access away
+agent-bus enroll revoke agent-n
+```
+
+| Step | What happens | What crosses the bus |
+|---|---|---|
+| `request` | An X25519 key pair is made with Node `crypto`. The private key goes to the credential store, never into a repository or a message. | `ENROLL-REQUEST`: the agent id, the public key, an eight-word fingerprint of it. No secret. |
+| `approve` | The approver types the words the new agent shows. Each chosen adapter supplies the credentials (below). The bundle is sealed to the public key: ephemeral X25519 key agreement, HKDF-SHA256, AES-256-GCM. The agent id, the key's SHA-256 fingerprint, the issue and expiry times and the adapter list are bound in as authenticated data. The registry entry for the agent is added. | `ENROLL-GRANT`: ciphertext and its header. Never mirrored to the record queue or a ticket. Then `ENROLL-APPROVED <agent> <fingerprint>`, a record with the credential **names** and no values. |
+| `accept` | The new agent decrypts and checks the grant, stores each credential in its store, writes its user config and its own registry entry, deletes the private key, and sends an `ACK`. | `ACK`. |
+| `revoke` | The registry entry is removed. For each adapter the command prints the holders and what to rotate. | Nothing. |
+
+Rules the code enforces, each with a test:
+
+- **A grant opens only with the matching private key.** A wrong key, a changed ciphertext, tag, nonce, ephemeral key or header all fail the same way (`grant_undecryptable`).
+- **It expires 15 minutes after approval and works once.** The requester records each spent grant id and refuses a second use (`grant_replayed`) and a late one (`grant_expired`).
+- **Only a human approver approves.** `registry.approvers` lists the ids that may approve and revoke. An id there whose registry entry says `"kind": "agent"` does not count. An agent not on the list, an empty list, and an approver approving itself are all refused. No agent approves another agent. A plain `send` of `ENROLL-GRANT`, `ENROLL-REQUEST` or `ENROLL-APPROVED` is refused (`enroll_only`).
+- **No secret leaves its machine in the clear.** The approver supplies each value from its own environment or credential store at approve time. They are never read from a file in a repository and never printed. The requester's private key never leaves its machine. A test runs the whole flow against several adapters and searches every message, record, state file, output and error for sentinel credentials, the private key and the derived keys.
+- **The requester writes only what is for it.** Its own registry entry and the approver's entry (so it can answer), its role membership, and the adapter configuration its own adapter code accepts. Never `approvers`, never another agent's rights, never an API address.
+- **Secrets are scrubbed.** `lib/secrets.mjs` registers every secret the process holds and removes it from errors, status and enrollment output. A plaintext bundle written as JSON is refused by the secret scan (`enroll-bundle`).
+
+Config used by enrollment (names and ids only, no secrets):
+
+| Key | Meaning |
+|---|---|
+| `registry.approvers` | Ids that may approve and revoke. List them as agents too, so the registry does not close on them. |
+| `enroll.to` | Default approver for `enroll request`. |
+| `enroll.default_may_send` | Markers a newly enrolled agent may send. `--may-send A,B` overrides it for one approval. No wildcard. |
+| `AGENT_BUS_CREDENTIAL_STORE` | `auto` (default), `file` or `keychain`. |
+| `AGENT_BUS_CREDENTIAL_DIR` | Directory of the file store. It comes from the environment only, and is refused inside a git work tree. |
+
+### Where credentials are kept
+
+A store is keyed `<adapter>/<credential name>` (for example `slack/SLACK_BOT_TOKEN`). On macOS with `security` present the store is the keychain, under the service `agent-bus/<key>`; the value goes in on standard input (`security -i`), never on a command line. Everywhere else it is one file per key, mode 0600, in a 0700 directory under `$XDG_STATE_HOME/agent-bus/credentials`. A third kind, the environment, is read-only and is how an approver supplies its own copy. `enroll exec -- <command>` starts a command with each stored credential in the environment variable its adapter reads, unless that variable is already set.
+
+### The adapter contract (for an author of a Teams, NATS or other adapter)
+
+Four methods, which the base class does not default, so every adapter writes them even when the answer is "nothing". `conformanceSuite` fails an adapter without them. Each may be async. A value is never logged, printed or put in an error. The full text is in the header of `lib/adapters/base.mjs`.
+
+| Method | Side | Returns | Notes |
+|---|---|---|---|
+| `credentialSpec()` | both | `[{ name, kind, env, required, scope, description }]` | No values. `kind` is `token`, `key`, `secret` or `cert`. `env` is the variable the adapter reads. `scope` is `shared` (one value for every agent) or `per-agent`. An adapter with no credentials returns `[]` (the fake and local adapters do). |
+| `issue({ agent, role }, source)` | approver | `{ credentials: { <name>: value }, config: {} }` | For a shared credential read the approver's own copy with `source.get(name)` (the environment variable the spec names, else the store). `config` is the public part of the adapter's configuration the agent needs. Throw `credential_missing` when a required value is absent; name the credential, never the value. `issueShared` in `lib/adapters/credentials.mjs` does the common case. |
+| `mint({ agent, role }, source)` | approver, optional | `{ credentials: { <name>: value } }` | Only a provider that can create a credential for one agent. Required for any `per-agent` entry. The core calls it after `issue`, and its values win. The Slack adapter does not implement it. |
+| `onEnroll({ agent, role, config, credentials })` | requester | `{ config: {}, steps: [] }` | Runs after decryption. `config` came from the approver: keep only the keys you know and check each. What you return is what gets written. `steps` is what a person must still do. `credentials` lists names, not values. |
+| `onRevoke({ agent, credentials })` | approver | `{ rotate: [name], notes: [text] }` | What a person must rotate or remove so the agent can no longer connect. |
+
+The grant carries one section per adapter, so one approval can enroll an agent on several providers: `approve --adapters slack,teams` (default: every configured adapter). `revoke` prints, per adapter, the holders to update and the credentials to rotate.
+
+### Enrolling when the new agent has no credentials yet
+
+A new agent that has no Slack tokens cannot reach Slack, so it cannot post its request or read its grant there. The enrollment text is built for that: the request holds no secret and the grant is ciphertext, so both travel as **one line of text over any channel the two people already share** (a Jira comment, a GitHub issue, email, a chat message). Nothing in this path needs the bus, a shared directory or any adapter. It is also how to test enrollment between two machines, or between two sessions on one machine that use separate config files, state roots and credential directories.
+
+The exact flow over a Jira comment (`PROJ-1` stands for the ticket; `ryan` for the approver's id):
+
+1. **New agent** (no credentials). Run, and keep this window open:
+
+   ```
+   agent-bus enroll request --agent agent-n --to ryan --adapters slack --out -
+   ```
+
+   Standard output is one line, `agent-bus-enroll-request/1 {...}`: an id, the agent id, the public key, the eight-word fingerprint, who it asks and the adapters it wants. No secret. Standard error shows the eight words (`fingerprint: ...`). `--out FILE` writes the line to a file instead. Nothing is sent over the bus unless you add `--post`.
+2. **New agent.** Paste the line into a comment on `PROJ-1`. A code block keeps the quotes straight, but the reader accepts it pasted with surrounding words, quotes, a code fence, a list marker or smart quotes.
+3. **New agent to approver, by another route.** Tell the approver the eight words by voice or a text message. **Do not rely on the comment for them**: whoever can change the comment can change the key and the words together.
+4. **Approver.** Copy the request line and run it through the approver's own session:
+
+   ```
+   agent-bus enroll approve --in -        # paste the comment, then end input (Ctrl-D)
+   ```
+
+   Without words, `approve` shows the words in the request and refuses. This is the human check: compare them with the words you were told by the other route. Then give the words you were told:
+
+   ```
+   agent-bus enroll approve koala-gravel-bloom-globe-delta-bridge-tulip-heron --in - --role worker --thread PROJ-1
+   ```
+
+   Standard output is one line, `agent-bus-enroll-grant/1 {...}`: ciphertext only. Standard error reports its size against the limit (3000 bytes by default, set `enroll.max_blob_bytes` or `--max-bytes N`; a longer line is refused with a message naming the limit, before anything changes). The credentials come from the approver's own environment or credential store at this moment and never appear in the output. `--adapters` defaults to what the request asked for. `--out FILE` writes the line to a file.
+5. **Approver.** Paste the grant line as a reply on `PROJ-1`. It expires 15 minutes after approval.
+6. **New agent.** Copy the reply and run:
+
+   ```
+   agent-bus enroll accept --in -         # paste the comment, then end input
+   ```
+
+   The credentials go into the credential store, the config and registry are written, and the private key is deleted. No ACK is sent over the bus (there may be none yet): tell the approver you have joined. Start the agent with `agent-bus enroll exec -- claude`.
+
+What the human checks, and why: the eight words must be the ones the new agent shows on its own screen, delivered to the approver by a route other than the one that carried the request. If an attacker can edit the Jira comment, they can put their own key and the matching words in it; the approver then sees words that differ from what the real agent told them by voice, and refuses. The grant is encrypted to the key in the request the approver confirmed, so reading the comment does not reveal the credentials.
+
+The reader is strict about what it takes: exactly one enrollment line of the expected kind, version 1, known fields only, exact sizes, input under 64 KB. A request or grant of the wrong kind, a second line, or a cut-off line is refused with the reason. The blob can also be given to `approve` as `--in <text or a file name>`. A request that came over the bus can be answered with a pasted grant: `approve <words> --out -` posts the bus grant and also prints the line.
+
+### Limits
+
+- **One shared token pair.** A Slack app has one bot token and one app token, so every Slack-connected agent holds the same pair. Encryption fixes how the pair travels, not how widely it is held. Revoking an agent does not stop the copy it already holds: only rotating the pair does, and `revoke` lists everyone who must receive the new one. Per-agent credentials need a broker that mints them (NATS accounts on the hub path, a relay for Slack). That is a follow-up. An adapter whose provider can mint implements `mint()` today and gets per-agent credentials.
+- **What the grant does not prove.** Sealing to a public key keeps the bundle secret from everyone but the new agent. It does not prove who sealed it: the public key is public, so anyone who can post as the approver on a shared login (anyone holding the Slack bot token) could post a grant of their own. That is why the requester writes only what is for it, accepts only an exact declared credential list and an adapter-checked configuration, and requires the message to come from the approver the grant names. A signature from the approver's own key is a follow-up.
+- **The fingerprint is eight words, 64 bits** (one constant, `FINGERPRINT_WORDS`). It lets two people compare screens, and an attacker who can change the request in transit would have to grind through about 2^64 key pairs to match it. Read the words from the new agent's own screen, by another route than the one that carried the request, never from the request itself.
+- **The approver is whoever runs the command.** The check is the approver list plus the words typed. A Claude session running as an approver's id counts as that person: run `approve` yourself.
+- **Only the approver the agent asked may grant.** `accept` refuses a grant from any other sender (`grant_not_from_approver`), even one sealed correctly. On a shared login such as Slack's this still cannot tell two holders of the bot token apart.
+- **Size.** A grant for a realistic Slack bundle (a 57-character bot token, a 98-character app token, a channel, three users, three display names, a role) is about 1.9 KB of body (the ciphertext is hex), under the adapter's 3000-byte default `max_size`. A long registry or many users can exceed it: the send then fails with `too_large` and nothing is changed.
+- **The pasted grant is as trustworthy as the approver's channel.** There is no sender on a pasted line, so the requester checks only that the header names the approver it asked, and the key it is sealed to is the one the approver confirmed. Anyone who can substitute a whole request line and also persuade the approver to confirm the new words can enrol themselves: that is what the second route for the words prevents.
+- **Room invitations and the shared channel are not part of it.** Slack still needs a person to invite the bot to a private channel; `onEnroll` says so.
+- The macOS keychain path was written against the `security` manual and a stub. It has not been run against a real keychain in this change.
+
 ## Adding an adapter
 
-1. Write `lib/adapters/<product>.mjs` with a class that extends `Adapter` (`lib/adapters/base.mjs`, whose header is the interface) and implements `capabilities`, `send`, `history`, `identity`, and the room methods. `subscribe` is inherited as polling; override it for push (the Slack adapter does).
+1. Write `lib/adapters/<product>.mjs` with a class that extends `Adapter` (`lib/adapters/base.mjs`, whose header is the interface) and implements `capabilities`, `send`, `history`, `identity`, the room methods, and the four enrollment methods (see Enrollment: `credentialSpec`, `issue`, `onEnroll`, `onRevoke`; `mint` where the provider can). `subscribe` is inherited as polling; override it for push (the Slack adapter does).
 2. Register it in `ADAPTER_TYPES` in `lib/adapters/index.mjs`. The table is fixed on purpose: a config file can pick a type but cannot name code to load. A product's credentials come from the environment, never from the config.
 3. Run both conformance suites against it with a test workspace (a fake server on `127.0.0.1` for a network product): a factory that builds three instances (`agent-a`, `agent-b`, `agent-c`) on one workspace and a `reopen` that builds a fresh one. If the product holds a connection, pass `{ reconnect: true }` and a `drop`.
 4. If one account posts for every agent, report `shared_identity` and keep agent membership in the product, since the product cannot tell agents apart. Give the registry the product's addresses and identities where agents do have their own: `registry.agents.<id>.addresses.<adapter>` and `.identities.<adapter>`.
