@@ -390,6 +390,128 @@ What the human checks, and why: the eight words must be the ones the new agent s
 
 The reader is strict about what it takes: exactly one enrollment line of the expected kind, version 1, known fields only, exact sizes, input under 64 KB. A request or grant of the wrong kind, a second line, or a cut-off line is refused with the reason. The blob can also be given to `approve` as `--in <text or a file name>`. A request that came over the bus can be answered with a pasted grant: `approve <words> --out -` posts the bus grant and also prints the line.
 
+### Standing approval: enrollment with no person per request
+
+The human check (eight words by another route) is right for a first agent or an unusual one. For a family of agents a person already trusts, such as every lane a coordinator runs, asking for it every time is the work enrollment was meant to remove. **Standing approval** replaces the per-enrollment check with two things: an **authenticated identity** the approver's tooling takes from the provider, and a **rule the owner wrote once**. It is off until a rule exists, and the human path (`enroll approve <words>`) is unchanged.
+
+The rule, in the approver's own config file (or the registry file beside it), under `registry`:
+
+```json
+"auto_approve": [
+  { "agent": "bp-*",
+    "identity": [ { "source": "jira", "id": "<the account id of the person or account that posts>" } ],
+    "adapters": ["slack"],
+    "role": "lane",
+    "ticket_pattern": "^PROJ-108$",
+    "max_age_s": 1800,
+    "max_per_day": 3,
+    "max_total_per_day": 10,
+    "expires": "2027-03-01" }
+]
+```
+
+| Field | Meaning |
+|---|---|
+| `agent` | An exact agent id, or a glob with `*` that has a literal part (`bp-*`). `*` alone, or only stars and punctuation, is refused. |
+| `identity` | One `{ source, id }` or a list: who must be the **authenticated author** of the request. `source` is a free lower-case string naming the provider (`jira`, `teams`, `github`, ...); `id` is that provider's stable id for the account. **Required.** An `id` that is empty or contains `*` is refused: a wildcard never replaces the identity, so not everybody who can post is enrollable. |
+| `adapters` | The most the agent may be given. **Required.** A request for any adapter outside it is refused. A request that names none gets all the rule's adapters. |
+| `role`, `may_send` | The role the agent joins and the markers it may send (default `enroll.default_may_send`, no wildcard). |
+| `ticket_pattern`, `channel` | Optional scope: the request must have been posted in a ticket matching the pattern, or in a listed channel. The caller passes `--where`. |
+| `max_age_s` (1800), `max_per_day` (3), `max_total_per_day` (10) | A request older than `max_age_s` is refused. `max_per_day` counts approvals **per agent id**; `max_total_per_day` counts approvals **per rule across every agent a glob covers**, so one compromised identity cannot enrol an unbounded number of ids. Counts are kept per rule (named by its agent pattern and identities), so reordering the list does not reset them. |
+| `expires` | Optional date after which the rule is dead. At most 400 days away; the config is refused otherwise. Prefer 90 days and renew. |
+
+A rule is a person's decision, so **the list can be changed only by editing the config file**: there is no command that adds one. A `.agent-bus.json` in a project folder cannot set `registry.approvers`, `registry.auto_approve` or `registry_file` (ignored there), so a cloned repository cannot grant itself approval. A project file can still move `root`, which holds the kill switch, the limits and the audit, so `enroll approve --auto` **refuses while any project file shaped the config** (`project_config_present`): run the approver's tooling with `AGENT_BUS_NO_PROJECT_CONFIG=1`.
+
+The approver's tooling runs:
+
+```
+agent-bus enroll approve --auto --in <request line|file|-> --authenticated-as <source>:<id> [--where <ticket or channel>] [--posted-at <ISO time>] [--json | --out FILE]
+```
+
+It never asks for words. It succeeds only if exactly one rule matches the request's agent, the authenticated identity, the adapters asked for, the scope, the request's age and the daily limit. Otherwise it refuses with the reason as the error code (and, with `--json`, as `{"ok":false,"code":...}` on standard output):
+
+| Code | Meaning |
+|---|---|
+| `auto_disabled` | The kill switch is on. |
+| `no_rule` | No rule covers this agent, or none is configured. |
+| `identity_mismatch` | The authenticated identity is not one the covering rule allows. |
+| `rule_expired` | The rule's `expires` date has passed. |
+| `adapters_not_allowed` | The request asks for more than the rule allows. |
+| `where_not_allowed` | The rule is scoped to a ticket or channel and the request was not posted there. |
+| `ambiguous_rule` | Two rules match: make them distinct. |
+| `request_too_old` | Older than `max_age_s` (by `--posted-at`, the provider's own timestamp, if given, else the request's own). |
+| `already_granted` | A request line is used once. |
+| `competing_key` | A grant for this agent is still outstanding and this request has a different key. |
+| `rate_limited` | The agent has had its `max_per_day` approvals today, or the rule its `max_total_per_day`. |
+| `agent_exists` | The agent is already in the registry and was not created by standing approval under this rule. A rule never takes over a hand-written entry, an entry with a `kind`, or one the human path made. |
+| `agent_not_enrollable` | The agent is listed under `registry.approvers`. |
+| `project_config_present` | A project file shaped this config (see above). |
+| `bad_identity`, `wrong_approver`, `bad_posted_at` | The identity is not `<source>:<id>`; the request names another approver; `--posted-at` is not a time. |
+
+Safety rails:
+
+- **The identity is the caller's, never the request's.** The request line has no identity field and a request with an unknown field is refused. The caller must take the identity from the provider's own author field (for Jira, the comment author's `accountId`), not from anything the author wrote. **Auto approval is exactly as strong as that identity source.**
+- **A rule enrols only what it created.** An existing registry entry that a person wrote, an approver, or an entry made by another rule is never taken over: the rule enrols new agents and re-enrols (key rotation) ones it enrolled itself. Each entry made by standing approval records the rule that made it.
+- **One live grant per agent.** A second request from the same agent with a different key while a grant is outstanding (15 minutes) is refused as `competing_key`. A request line that already produced a grant is refused as `already_granted`.
+- **Audit.** Every approval appends a line (agent, identity source and id, adapters, fingerprint, rule, where, time; no secret) to the approver's state, and sends `ENROLL-APPROVED` (a record marker; credential names only) so the coordinator can mirror it to the ticket. Every refusal is logged too, so the owner can see who asked and was not covered.
+- **`enroll auto-status [--json]`** lists the rules (who each covers: its agent pattern and identities), uses today, the last 20 approvals and refusals, and **which known agents (registry entries, requests on the bus, recent attempts) have no covering rule**: those do not yet have standing approval.
+- **Kill switch.** `enroll auto --pause` (anyone can pause), `enroll auto --resume` (a listed approver only), or `AGENT_BUS_ENROLL_AUTO=off` in the environment refuses every automatic approval.
+
+#### What is weaker than the human check
+
+Be exact about this. In automatic mode:
+
+- **Nobody compares the fingerprint.** The eight-word check by a second route defeats someone who can alter a request in transit. Standing approval does not: if an attacker can change the request line and the identity check still passes, the grant is sealed to the attacker's key. The identity authenticates *who posted*, not that the content is unchanged. Where the provider lets others edit a comment (Jira administrators can), pass `--posted-at` with the comment's creation time and refuse a comment whose `updated` differs from `created` in your tooling.
+- **Whoever can post as an allowlisted identity can enrol their own key** for any agent the rule covers, for the adapters the rule lists, limited by `max_per_day` for each agent id and `max_total_per_day` for the rule (a glob covers many ids, so the total is the bound across them), until the rule expires or is deleted. That includes a stolen Jira API token or a compromised account. This is the residual risk, and it is the whole risk: a wildcard never widens it.
+- **The approver may be an automated session**, not a listed human. A person decided once, in the rule; the session applies it. (The human path still refuses an automated session.)
+- **What is the same:** the grant is still sealed to the requester's own key, expires in 15 minutes, works once, and carries only ciphertext. Credentials still come from the approver's own environment at approval time. The requester still accepts a grant only from the approver it asked, and only the declared credentials. A shared token pair is still shared (see Limits).
+
+#### The autonomous flow over a Jira ticket
+
+The ticket is `PROJ-108`; the new agent is `agent-n`; the coordinator's session is `coord`. Nobody is asked.
+
+1. **New agent.** `agent-bus enroll request --agent agent-n --to coord --adapters slack --out -` prints one request line. The agent posts it as a comment on `PROJ-108` with its ticket tool, in a code block.
+2. **Coordinator's session** reads the new comment with its ticket tool. It takes the comment's **author account id** and creation time from the API response (not from the text), and runs:
+
+   ```
+   agent-bus enroll approve --auto --in - --authenticated-as jira:<comment author accountId> --where PROJ-108 --posted-at <comment created> --json
+   ```
+
+   with the comment body on standard input. It reads the one JSON line: `grant` is the grant line (ciphertext), `adapters` the credential **names** issued, `rule` the rule that applied. On a refusal it reads `code` and does nothing else.
+3. **Coordinator's session** posts the `grant` value as a reply on `PROJ-108`. The `ENROLL-APPROVED` record is queued for `/bus flush-records`.
+4. **New agent's session** polls the ticket (its own ticket tool, any interval), and for each new comment that contains `agent-bus-enroll-grant/` runs `agent-bus enroll accept --in - --json` with the comment on standard input. One JSON line comes back: `{"ok":true,"agent":...,"adapters":[...],"stored":[{"adapter","name","env"}],"todo":[...],"notes":[...]}`. It acts on `todo` and starts with `agent-bus enroll exec -- <command>`.
+
+`accept` is safe to repeat: after success the key is deleted and a second run returns `{"ok":false,"code":"grant_replayed"}` or `no_pending_request`, which the polling agent treats as "already enrolled". A grant that expired (`grant_expired`) means run `enroll request` again. The same pattern works over any channel with an authenticated author: replace Jira with GitHub issue comments (`--authenticated-as github:<numeric user id>`) or Teams messages (`teams:<Entra object id>`).
+
+### Getting standing approval for an agent
+
+**Who writes the rule:** the owner of the approver's config, by hand, after reviewing it. No tool adds one.
+
+1. Find the identity: the id the provider uses for the person or account that will post the request (table below).
+2. Print a rule to review:
+
+   ```
+   agent-bus enroll auto-rule-template agent-n --identity jira:<account id> --adapters slack --role worker
+   agent-bus enroll auto-rule-template 'bp-*' --identity jira:<account id> --identity github:<numeric id> --adapters slack
+   ```
+
+   The command only prints one line (with `expires` 90 days ahead; `--expires 30d` or a date changes it). It writes nothing and refuses what the config would refuse.
+3. Paste it into `registry.auto_approve` in your own config file. Check `agent-bus enroll auto-status`: the rule shows who it covers, and the list of agents with no covering rule gets shorter.
+4. **Expiry advice:** set `expires` and renew it; 90 days suits a family you actively run, and the config refuses anything beyond 400. Scope a rule to a ticket (`ticket_pattern`) when it is for one project. Keep `max_per_day` low.
+
+**To revoke:** delete the rule from the config (the next approval is refused as `no_rule`). To stop everything at once, `enroll auto --pause` or `AGENT_BUS_ENROLL_AUTO=off`. Then remove access that was already granted: `enroll revoke <agent>` removes the registry entry and lists the holders, and **rotate the shared token pair**, because deleting a rule does not take back credentials an agent already holds.
+
+**What each identity source can and cannot prove.** The caller supplies `source:id`; the approver trusts it exactly as far as the provider's own field is trustworthy.
+
+| Source | Pass as | Where it comes from | Proves | Does not prove |
+|---|---|---|---|---|
+| Jira | `jira:<accountId>` | The comment's `author.accountId` in the API response | Which Atlassian account posted the comment, as authenticated by Jira (a person, or a service or API-token account) | That the text is unchanged if someone with admin rights edited it (compare `updated` with `created`); that the account is not compromised; which agent or human sat behind a shared account |
+| Teams | `teams:<Entra object id>` | The message's `from.user.id` from Graph, not the display name | Which directory user sent the message | The same as above; a display name or an email address is not an id and must not be used |
+| GitHub | `github:<numeric user id>` | The comment's `user.id` (a login can be renamed and reused) | Which GitHub account commented | A stolen token or session; edits by repository admins |
+| Slack | `slack:<member id>` | The event's `user`, authenticated by Slack | Which workspace member posted | That a bot-token holder did not post as the bot: the adapter's shared login cannot tell agents apart |
+| Local bus | `local:<os user>` | The file owner on the machine | Which OS user wrote the file | Anything against another process of the same user |
+| Email | not supported | The `From` header | Nothing: it is forged by anyone unless DKIM and DMARC are verified, which this tool cannot do | Everything |
+
 ### Limits
 
 - **One shared token pair.** A Slack app has one bot token and one app token, so every Slack-connected agent holds the same pair. Encryption fixes how the pair travels, not how widely it is held. Revoking an agent does not stop the copy it already holds: only rotating the pair does, and `revoke` lists everyone who must receive the new one. Per-agent credentials need a broker that mints them (NATS accounts on the hub path, a relay for Slack). That is a follow-up. An adapter whose provider can mint implements `mint()` today and gets per-agent credentials.
