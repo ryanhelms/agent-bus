@@ -49,15 +49,23 @@ describe('plugin hygiene', () => {
     }
   });
 
-  it('has no dependencies and loads nothing from the network', () => {
+  it('has no dependencies, and only the Slack adapter reaches the network', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     assert.equal(pkg.dependencies, undefined);
     assert.equal(pkg.devDependencies, undefined);
+    // The one deliberate exception: the Slack adapter calls Slack's Web API with the global fetch and
+    // opens Socket Mode with the global WebSocket. No other library file may, and none may import a
+    // network module or a package.
+    const NETWORK = new Set([path.join('lib', 'adapters', 'slack.mjs'), path.join('lib', 'adapters', 'slack-socket.mjs')]);
     for (const f of all.filter((x) => /\.(mjs|js)$/.test(x) && !x.includes(`${path.sep}test${path.sep}`))) {
       const text = fs.readFileSync(f, 'utf8');
+      const rel = path.relative(ROOT, f);
       assert.ok(!/^(?:import|export)[^;\n]*from '(?!node:|\.)/m.test(text), `${f} imports a package`);
       assert.ok(!/node:(http|https|net|tls|dgram|dns)'/.test(text), `${f} imports a network module`);
-      assert.ok(!/\bfetch\(/.test(text), `${f} calls fetch`);
+      if (!NETWORK.has(rel)) {
+        assert.ok(!/\bfetch\(/.test(text), `${f} calls fetch`);
+        assert.ok(!/\bWebSocket\b/.test(text), `${f} uses WebSocket`);
+      }
     }
   });
 });

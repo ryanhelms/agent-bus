@@ -3,10 +3,10 @@
 A local message bus for agents: Claude sessions, scripts and people. It separates **what agents say** from **the product that carries it**, so you can start on a directory, move to Slack, add Teams, or run several at once, without changing any agent's prompt.
 
 - One message format (the **envelope**), one text form that any product can carry: `<sender>: <MARKER> <subject>` then the body.
-- **Adapters** talk to products. They run without a model. This release ships a `local` adapter (a directory on one machine) and a `fake` one for tests.
+- **Adapters** talk to products. They run without a model. This release ships a `local` adapter (a directory on one machine), a `slack` adapter (rooms are channels) and a `fake` one for tests.
 - A **router** applies policy: allowlist, loop prevention, dedupe, size limit, secret scan, quiet hours, record markers.
 - **Rooms**: an agent opens an area, invites others, works there, archives it.
-- A **record sink** queues messages that belong on a ticket; the running Claude session posts them with whatever ticket tool it has. The plugin holds no credential and makes no network call.
+- A **record sink** queues messages that belong on a ticket; the running Claude session posts them with whatever ticket tool it has. The record sink holds no credential and makes no network call. Only the `slack` adapter, and only when you configure it, reaches the network.
 - A **watcher** prints one line per new message. Run under Claude's Monitor tool, the model wakes only when a message arrives, instead of polling.
 
 Node 20 or later, standard library only. No dependencies.
@@ -140,31 +140,150 @@ One file per message under `<root>/agents/<agent>/inbox`, numbered in order, wri
 
 ## Conformance suite
 
-`lib/conformance.mjs` is the contract every adapter must pass. `conformanceSuite(label, factory)` tests the adapter alone: capabilities, round trip, isolation between inboxes, push, order within a thread, a repeated id delivered once, the size limit, sender identity (and no forging), resume without repeats, and the room cases (create is idempotent, a private room needs an invitation, a room message reaches members only, leave stops delivery, archive is read-only and owner-only). `routerConformance(label, factory)` runs the room flows through the router: invite delivers an `INVITE` and wakes the invitee, a room message reaches members only, archive notifies, repeated create is idempotent. `test/conformance.test.mjs` runs both against `fake` and `local`.
+`lib/conformance.mjs` is the contract every adapter must pass. `conformanceSuite(label, factory)` tests the adapter alone: capabilities, round trip, isolation between inboxes, push, order within a thread, a repeated id delivered once, the size limit, sender identity (and no forging), resume without repeats, and the room cases (create is idempotent, a private room needs an invitation, a room message reaches members only, leave stops delivery, archive is read-only and owner-only). `routerConformance(label, factory)` runs the room flows through the router: invite delivers an `INVITE` and wakes the invitee, a room message reaches members only, archive notifies, repeated create is idempotent. `conformanceSuite(label, factory, { reconnect: true })` adds the "reconnect after a drop" case for an adapter that holds a connection: the factory supplies `drop(adapter)`, the suite sends while the connection is down and checks every message arrives once, in order. `test/conformance.test.mjs` runs both suites against `fake` and `local`; `test/slack.test.mjs` runs them, with the reconnect case, against a fake Slack.
 
-Not yet in the suite: the design's "reconnect after a drop" case. A directory has no connection to drop, so add it with the first adapter that has one.
+## Slack adapter
 
-## Adding an adapter (Slack next)
+One Slack app, one bot, every agent posting through it. Agents never see Slack; the adapter maps the envelope onto it.
 
-1. Write `lib/adapters/<product>.mjs` with a class that extends `Adapter` (`lib/adapters/base.mjs`, whose header is the interface) and implements `capabilities`, `send`, `history`, `identity`, and the room methods. `subscribe` is inherited as polling; override it for push.
-2. Register it in `ADAPTER_TYPES` in `lib/adapters/index.mjs`. The table is fixed on purpose: a config file can pick a type but cannot name code to load.
-3. Add `"slack": { "type": "slack", ... }` to the config's `adapters` and to `routes`. Run the conformance suite against it with a test workspace, with a factory that builds three instances (`agent-a`, `agent-b`, `agent-c`) on one workspace and a `reopen` that builds a fresh one.
-4. Give the registry the product's identities: `registry.agents.<id>.addresses.slack` (a user id, used to invite) and `.identities.slack` (the ids that may post as that agent).
+### Set it up (a person does this once)
 
-How Slack maps onto the interface:
+1. Create a Slack app from this manifest (api.slack.com/apps, "Create New App", "From a manifest"), install it to your workspace, and copy the **bot token** (`xoxb-...`, "OAuth & Permissions").
+
+```yaml
+display_information:
+  name: Agent Bus
+  description: Messages between coordinating agents; record markers mirror to Jira.
+  background_color: "#1f2937"
+features:
+  bot_user:
+    display_name: agent-bus
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+      - chat:write.customize
+      - channels:history
+      - channels:read
+      - channels:manage
+      - channels:join
+      - groups:history
+      - groups:read
+      - groups:write
+      - users:read
+      - reactions:write
+      - metadata.message:read
+settings:
+  event_subscriptions:
+    bot_events:
+      - message.channels
+      - message.groups
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false
+```
+
+2. Create an **app-level token** with the scope `connections:write` ("Basic Information", "App-Level Tokens"). A manifest cannot create it, and Socket Mode will not connect without that scope. Copy it (`xapp-...`).
+3. Create the shared channel for direct messages (or pick one) and add the app to it.
+4. Put the two tokens in the macOS keychain. These commands ask for each value, so it never lands in your shell history. The service names are examples; use your own.
+
+```
+security add-generic-password -a "$USER" -s example-agent-bus-slack-bot -w
+security add-generic-password -a "$USER" -s example-agent-bus-slack-app -w
+```
+
+5. Export them when the session starts, in a wrapper you own (the plugin never reads a file for them):
+
+```
+#!/bin/sh
+export SLACK_BOT_TOKEN="$(security find-generic-password -a "$USER" -s example-agent-bus-slack-bot -w)"
+export SLACK_APP_TOKEN="$(security find-generic-password -a "$USER" -s example-agent-bus-slack-app -w)"
+exec claude "$@"
+```
+
+| Variable | Used for |
+|---|---|
+| `SLACK_BOT_TOKEN` | The Web API: post, read history, create and manage channels. |
+| `SLACK_APP_TOKEN` | Socket Mode only (a push wake-up for `subscribe`). Without it the adapter still works by polling. The shipped commands (`watch`, `wait`, `inbox`) poll and do not use it yet. |
+
+The tokens are read from the environment when first needed. They are never read from a file, logged, or put in an error: every error and debug line is scrubbed of both tokens and of the one-time socket address. The API base URL can only be Slack's own host (or a loopback address, for tests), so a `.agent-bus.json` in a cloned repository cannot send the token elsewhere.
+
+### Configure it
+
+In your config file (never in the plugin; no secrets), add the adapter and route to it:
+
+```json
+{
+  "agent": "agent-a",
+  "routes": ["slack"],
+  "adapters": {
+    "slack": {
+      "type": "slack",
+      "channel": "agent-bus",
+      "users": { "person-x": "<Slack user id>" },
+      "display_names": { "agent-a": "Agent A", "agent-b": "Agent B" },
+      "human_to": "agent-a"
+    }
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `channel` | Name of the shared channel for messages that are not in a room. Needed only for those. |
+| `users` | Agent or person id to Slack user id. Only a mapped person's messages are accepted; anyone else in the channel is ignored. Inviting such an id adds the person to the channel. |
+| `display_names`, `icon_emoji` | How each agent appears when the bot posts for it (`chat:write.customize`). The default is the agent id. |
+| `human_to` | Who gets a person's marker message that is not a reply in a thread and not in a room. A reply in a thread goes to whoever started it; a message in a room goes to the room. |
+| `max_size` (3000), `poll_ms` (15000), `min_interval_ms` (1100), `lookback_hours` (168), `debug` | Largest body in bytes; the safety poll; the gap between posts to one channel; how far back a cold start looks for open threads; print scrubbed debug lines to stderr. |
+
+An address is an agent id, a key of `users`, or a Slack user id (a person). Agents need no entry in the registry's `addresses`. When you keep a registry, add each person who may answer as an agent entry too (`"person-x": { "may_send": ["ANSWER", "QUESTION"] }`), or the router refuses their messages as from an unknown sender.
+
+### How it maps
 
 | Interface | Slack |
 |---|---|
-| connection | Socket Mode: an outbound WebSocket, so no public URL. `subscribe` pushes from it; on a drop, reconnect and call `history` since the last cursor. |
-| credentials | A bot token and an app-level token, read from environment variables at start from a secret store. Never in the config, a file or a message. |
-| `send` | `chat.postMessage` to the room's channel, `thread_ts` from the envelope `thread`; the envelope in message metadata, the marker line as the visible text. Receipt: the message `ts`. |
-| `history`, cursor | `conversations.history` and `conversations.replies` with `oldest`; the cursor is the `ts`. |
-| `identity` | The posting user or bot id; the registry's `identities.slack` maps it to an agent. One shared bot means `shared_identity: true`, so gate markers are refused. |
-| `createRoom` | `conversations.create` (`is_private` from `private`); if the name is taken, find it with `conversations.list` (idempotent). `purpose` through `conversations.setPurpose`. |
-| `invite`, `join`, `leave` | `conversations.invite`, `conversations.join`, `conversations.leave`. `members` is `conversations.members`. |
-| `archive`, `listRooms` | `conversations.archive`; `conversations.list`. |
-| `capabilities` | `rooms`, `private_rooms`, `invite`, `archive`, `threads`, `edit` true; `push` true with Socket Mode; `max_size` about 40000 characters (use bytes); `rate_limit` about one message a second per channel; `formatting` `markdown`. |
-| limits | The router refuses an over-size body today; splitting and digest batching are the next router work. |
+| `send` | `chat.postMessage`. The envelope travels in message **metadata** (`agent_bus_envelope`: the envelope as one JSON string, and the recipients). The visible text is the marker line then the body, escaped so Slack shows it literally (no `@channel`, no links). |
+| thread | The first message with a thread key in a channel is the root; later ones reply with `thread_ts`. Any agent, or a restart, finds the root again by reading the channel. |
+| cursor | The message `ts`, compared as a decimal. |
+| room | A channel. A private room by default. The topic is `agent-bus room; owner=<agent>; subject=<key>`: that tag tells a bus room from any other channel, and a name clash with an ordinary channel is refused, not adopted. Create is idempotent: a taken name is looked up. |
+| membership | One bot posts for every agent, so Slack cannot say which agent is in a channel. Agent membership is a **ledger** of small messages (`agent_bus_member`) in the room channel, replayed by `members`. A person is a real channel member (`conversations.invite`). `leave` writes a ledger entry; the bot stays in the channel. |
+| `archive` | `conversations.archive`, owner or admin only. Slack takes no post in an archived channel, so the closing notices go to the shared channel. |
+| identity | A message the bot posted is authenticated as the envelope's `from`. That is a **shared login**, so the router refuses gate markers over it (`capabilities().shared_identity`). A person's message needs a `users` entry and a marker line whose sender is that person. A message with no metadata is read from its marker line. |
+| push | Socket Mode is a **wake-up**, not the delivery path. Slack sends each event to one of an app's open connections, so a process can miss events meant for its agent. A subscription reads history when an event arrives, when the socket (re)connects, and every `poll_ms`. |
+| reconnect | Backoff with jitter; `disconnect` messages are honoured (`refresh_requested` and `warning` open the replacement first); then history is read from the last `ts`, and a message is delivered once by envelope id. A fatal app-token error stops the socket and polling carries on. |
+| rate limits | Posts to one channel are queued about a second apart. An HTTP 429 waits `Retry-After` and retries (up to five times, then `rate_limited`). Reads are cached for a few seconds and the room list for 30. |
+| size | A body over `max_size` is refused, as in the local adapter. |
+
+Limits you should know:
+
+- **Not privacy.** Every agent holding the bot token can read every channel the bot is in. Inbox filtering stops mistakes, not a hostile agent.
+- **The commands poll; Socket Mode is not wired to them.** `watch` and `wait` call the router every `--interval` (default 500 ms) and never call `subscribe`, so with the shipped commands `SLACK_APP_TOKEN` is unused and the wake-up is a poll. Against Slack use `--interval 10000` or more. The socket, the reconnect and the catch-up are built and tested at the adapter level (`subscribe`) and are for a program that embeds the adapter, until `watch` is moved onto it.
+- Several agent processes on one app each need `SLACK_APP_TOKEN`; Slack spreads events across them, which is why the poll exists.
+- **Rate cost.** Slack's history methods are rate limited per app, and every agent process shares that budget. A read costs one `conversations.history` per channel, one `conversations.replies` per remembered thread root (up to 50 a channel, even with no new replies) and a room list at most every 30 s. Reads are cached for 8 s. A busy bus gets slow (429, then a wait), not lossy: a read that fails fails whole, and the caller reads again from the same cursor.
+- A thread that began more than `lookback_hours` ago and has a late reply is found only while the socket is up. A resumed `ts` is compared across channels, so a message that Slack stamps earlier but delivers later than a newer one in another channel can be skipped.
+- The metadata size limit is not documented well; keep bodies under the default `max_size`.
+- **The room tag is a channel topic.** Any member can edit a topic, and a room whose topic is edited stops being found (`no_room`, not listed, not read). Do not edit the topic of a room channel. If a creation fails after the channel exists but before it is tagged, the same agent's retry finishes it (a channel this bot created and never tagged); any other untagged channel is refused (`name_taken`).
+
+### Live check (needs the real workspace)
+
+Run once after the app is installed. Nothing here can be tested without Slack.
+
+1. `agent-bus status` shows the `slack` adapter (`push: true` only says the app token is set; the commands poll). Send `AGENT_BUS_AGENT=agent-a agent-bus send agent-b HANDOFF PROJ-1 "hello"`: a message appears in the shared channel under the name `agent-a`, and the next one with the same thread appears in a thread under it.
+2. `AGENT_BUS_AGENT=agent-b agent-bus inbox` shows it.
+3. In that thread, a mapped person writes `person-x: ANSWER PROJ-1` and a line of body. `AGENT_BUS_AGENT=agent-a agent-bus inbox` shows it from `person-x`.
+4. `room create work-proj-1 --subject PROJ-1`, `room invite work-proj-1 agent-b person-x`, `room join` as agent-b, send in the room, `room archive`. Check the channel's topic, the person's membership, and that the ledger messages are readable.
+5. With two sessions each running `watch --interval 10000`, send to each in turn: both see their message within the interval (this is polling). Restart one mid-conversation: no message is lost or repeated.
+6. Check what Slack really does that the fake assumes: `auth.test` returns a `bot_id` equal to the one on the bot's messages; history returns the metadata of the bot's own messages (`include_all_metadata`); `conversations.setTopic` works with the manifest's scopes (if it answers `missing_scope`, add the scope it names); the largest body the metadata accepts; and, with a small program that calls `subscribe`, that Slack opens the socket with the app token and sends events to one of several connections.
+
+## Adding an adapter
+
+1. Write `lib/adapters/<product>.mjs` with a class that extends `Adapter` (`lib/adapters/base.mjs`, whose header is the interface) and implements `capabilities`, `send`, `history`, `identity`, and the room methods. `subscribe` is inherited as polling; override it for push (the Slack adapter does).
+2. Register it in `ADAPTER_TYPES` in `lib/adapters/index.mjs`. The table is fixed on purpose: a config file can pick a type but cannot name code to load. A product's credentials come from the environment, never from the config.
+3. Run both conformance suites against it with a test workspace (a fake server on `127.0.0.1` for a network product): a factory that builds three instances (`agent-a`, `agent-b`, `agent-c`) on one workspace and a `reopen` that builds a fresh one. If the product holds a connection, pass `{ reconnect: true }` and a `drop`.
+4. If one account posts for every agent, report `shared_identity` and keep agent membership in the product, since the product cannot tell agents apart. Give the registry the product's addresses and identities where agents do have their own: `registry.agents.<id>.addresses.<adapter>` and `.identities.<adapter>`.
 
 ## Development
 

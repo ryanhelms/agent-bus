@@ -1,0 +1,699 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { inspect } from 'node:util';
+import { createAdapter } from '../lib/adapters/index.mjs';
+import { SlackAdapter, checkApiBase, cmpTs, escapeText, makeTopic, parseTopic, tsMinus, unescapeText } from '../lib/adapters/slack.mjs';
+import { checkCapabilities } from '../lib/adapters/base.mjs';
+import { AGENTS, conformanceSuite, mk, routerConformance, routerFor } from '../lib/conformance.mjs';
+import { createContext } from '../lib/context.mjs';
+import { DEFAULTS } from '../lib/config.mjs';
+import { deepMerge, sleep } from '../lib/util.mjs';
+import { FakeSlack } from './helpers/fake-slack.mjs';
+
+// Made-up credentials, assembled at run time so no file in the repository contains a token-shaped string.
+const BOT = ['xo', 'xb-', '1111111111-2222222222-', 'abcdefABCDEF1234567890'].join('');
+const APP = ['xa', 'pp-1-A0APP00001-', '3333333333-', 'abcdef0123456789abcdef'].join('');
+const ENV = { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP };
+
+async function eventually(fn, ms = 5000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) assert.fail('timed out waiting');
+    await sleep(15);
+  }
+}
+
+/** A fake workspace with one shared channel, and a way to build adapters bound to it. */
+async function workspace(over = {}) {
+  const fake = await new FakeSlack({ botToken: BOT, appToken: APP }).start();
+  fake.addChannel({ name: 'agent-bus' });
+  const built = [];
+  const make = (agent, o = {}) => {
+    const a = new SlackAdapter({
+      agent, env: ENV, apiBase: fake.apiBase, channel: 'agent-bus', maxSize: 2048, pollMs: 25, minIntervalMs: 0, stateTtlMs: 0, readCacheMs: 0, listTtlMs: 0,
+      reconnectMinMs: 20, reconnectMaxMs: 100, ...over, ...o,
+    });
+    built.push(a);
+    return a;
+  };
+  return {
+    fake, make,
+    reopen: (adapter) => { const n = adapter.reopen(); built.push(n); return n; },
+    cleanup: async () => { await Promise.all(built.map((a) => a.close())); await fake.stop(); },
+  };
+}
+
+// Polling is effectively off here (an hour), so every wake-up in these suites comes from the socket
+// or from the catch-up read after a reconnect.
+const factory = async () => {
+  const w = await workspace({ pollMs: 3_600_000, reconnectMinMs: 150, reconnectMaxMs: 150 });
+  return { adapters: { a: w.make(AGENTS.a), b: w.make(AGENTS.b), c: w.make(AGENTS.c) }, reopen: w.reopen, drop: async () => w.fake.dropConnections(), cleanup: w.cleanup };
+};
+
+conformanceSuite('slack (fake workspace)', factory, { reconnect: true });
+routerConformance('slack (fake workspace)', factory);
+
+const inbox = (adapter, filter = {}) => adapter.history({ address: adapter.agent, ...filter });
+
+describe('slack adapter: reconnect', () => {
+  it('a dropped socket loses nothing and repeats nothing (the socket and the reconnect catch-up are the only wake-ups)', async () => {
+    const w = await workspace({ pollMs: 3_600_000, reconnectMinMs: 300, reconnectMaxMs: 300 });
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      const got = [];
+      const sub = await b.subscribe({ address: AGENTS.b }, (item) => { got.push(item.envelope.id); });
+      await eventually(() => b.socketState === 'connected');
+      const sent = [];
+      const send = async (n) => { for (let i = 0; i < n; i++) { const e = mk({ body: `m${sent.length}` }); sent.push(e.id); await a.send(e); } };
+      await send(3);
+      await eventually(() => got.length === 3);
+
+      w.fake.dropConnections();
+      await send(4); // posted while b has no connection: Slack does not replay these events
+      assert.ok(w.fake.events.lost >= 1, 'the fake really dropped events');
+      await eventually(() => got.length === 7);
+      await send(2);
+      await eventually(() => got.length === 9);
+      await sleep(100);
+      assert.deepEqual(got, sent, 'every message once, in order');
+      assert.ok(b.reconnects >= 1);
+      sub.close();
+    } finally { await w.cleanup(); }
+  });
+
+  for (const reason of ['refresh_requested', 'warning']) {
+    it(`honours a "${reason}" disconnect: the replacement opens first, the old socket closes, nothing is lost`, async () => {
+      const w = await workspace({ pollMs: 3_600_000 });
+      try {
+        const a = w.make(AGENTS.a);
+        const b = w.make(AGENTS.b);
+        const got = [];
+        const sub = await b.subscribe({ address: AGENTS.b }, (item) => { got.push(item.envelope.id); });
+        await eventually(() => b.socketState === 'connected');
+        w.fake.sendDisconnect(reason);
+        await eventually(() => b.reconnects === 1);
+        await eventually(() => w.fake.connections.length === 1, 3000);
+        const sent = [];
+        for (let i = 0; i < 3; i++) { const e = mk(); sent.push(e.id); await a.send(e); }
+        await eventually(() => got.length === 3);
+        await sleep(80);
+        assert.deepEqual(got, sent);
+        sub.close();
+      } finally { await w.cleanup(); }
+    });
+  }
+
+  it('a fatal socket error (an invalid app token) stops the socket; polling still delivers', async () => {
+    const w = await workspace({ pollMs: 30 });
+    try {
+      w.fake.openFails = 'invalid_auth';
+      const lines = [];
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b, { debug: (m) => lines.push(m) });
+      const got = [];
+      const sub = await b.subscribe({ address: AGENTS.b }, (item) => { got.push(item.envelope.id); });
+      await eventually(() => b.socketState === 'failed');
+      const e = mk();
+      await a.send(e);
+      await eventually(() => got.length === 1);
+      assert.deepEqual(got, [e.id]);
+      assert.ok(lines.some((l) => /polling continues/.test(l)));
+      sub.close();
+    } finally { await w.cleanup(); }
+  });
+
+  it('with several agents on one app, Slack sends each event to one connection; every subscriber still gets its own messages once', async () => {
+    const w = await workspace({ pollMs: 30 });
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      const c = w.make(AGENTS.c);
+      const gotB = [];
+      const gotC = [];
+      const subB = await b.subscribe({ address: AGENTS.b }, (i) => { gotB.push(i.envelope.id); });
+      const subC = await c.subscribe({ address: AGENTS.c }, (i) => { gotC.push(i.envelope.id); });
+      await eventually(() => w.fake.connections.length === 2);
+      const toB = [];
+      const toC = [];
+      for (let i = 0; i < 6; i++) {
+        const e = mk({ to: i % 2 ? AGENTS.b : AGENTS.c });
+        (i % 2 ? toB : toC).push(e.id);
+        await a.send(e);
+      }
+      await eventually(() => gotB.length === 3 && gotC.length === 3);
+      await sleep(100);
+      assert.deepEqual(gotB, toB);
+      assert.deepEqual(gotC, toC);
+      subB.close();
+      subC.close();
+    } finally { await w.cleanup(); }
+  });
+});
+
+describe('slack adapter: rate limits', () => {
+  it('a 429 with Retry-After is waited out and retried; the message is posted once', async () => {
+    const w = await workspace();
+    try {
+      const waits = [];
+      const a = w.make(AGENTS.a, { sleepImpl: async (ms) => { waits.push(ms); } });
+      w.fake.limits.push({ method: 'chat.postMessage', times: 2, retryAfter: 1 });
+      const env = mk();
+      const receipt = await a.send(env);
+      assert.equal(receipt.duplicate, false);
+      assert.deepEqual(waits, [1000, 1000]);
+      assert.equal(w.fake.requests.filter((r) => r.method === 'chat.postMessage').length, 3);
+      assert.equal(w.fake.allMessages('agent-bus').filter((m) => m.metadata?.event_type === 'agent_bus_envelope').length, 1);
+    } finally { await w.cleanup(); }
+  });
+
+  it('gives up with rate_limited after the retry budget, and says so without a token', async () => {
+    const w = await workspace();
+    try {
+      const a = w.make(AGENTS.a, { sleepImpl: async () => {}, maxRetries: 3 });
+      w.fake.limits.push({ method: 'chat.postMessage', times: 99, retryAfter: 1 });
+      await assert.rejects(a.send(mk()), (e) => e.code === 'rate_limited' && !e.message.includes(BOT));
+      assert.equal(w.fake.requests.filter((r) => r.method === 'chat.postMessage').length, 4);
+    } finally { await w.cleanup(); }
+  });
+
+  it('paces posts to one channel (about a message a second in production; short here)', async () => {
+    const w = await workspace({ minIntervalMs: 120 });
+    try {
+      const a = w.make(AGENTS.a);
+      const t0 = Date.now();
+      await Promise.all([a.send(mk()), a.send(mk()), a.send(mk())]);
+      assert.ok(Date.now() - t0 >= 220, `three posts took ${Date.now() - t0} ms`);
+      const stamps = w.fake.allMessages('agent-bus').map((m) => m.ts);
+      assert.equal(stamps.length, 3);
+    } finally { await w.cleanup(); }
+  });
+});
+
+describe('slack adapter: threads and metadata', () => {
+  it('maps thread to thread_ts: the first message is the root, any agent (or a restart) replies to it', async () => {
+    const w = await workspace();
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      const e1 = mk({ thread: 'PROJ-1' });
+      const e2 = mk({ thread: 'PROJ-1' });
+      const e3 = mk({ thread: 'PROJ-2' });
+      for (const e of [e1, e2, e3]) await a.send(e);
+      await b.send(mk({ from: AGENTS.b, to: AGENTS.a, thread: 'PROJ-1' })); // another agent, cold cache
+      await w.reopen(a).send(mk({ thread: 'PROJ-1' })); // a restart
+      const msgs = w.fake.allMessages('agent-bus');
+      const root1 = msgs[0];
+      assert.equal(root1.thread_ts, undefined, 'the first message is posted top-level');
+      const inThread = msgs.filter((m) => m.thread_ts === root1.ts);
+      assert.equal(inThread.length, 3);
+      const root2 = msgs.find((m) => JSON.parse(m.metadata.event_payload.envelope).thread === 'PROJ-2');
+      assert.equal(root2.thread_ts, undefined);
+      // reading goes through conversations.replies, because history returns only the roots
+      const got = await inbox(w.make(AGENTS.b), { thread: 'PROJ-1' });
+      assert.equal(got.length, 3);
+      assert.ok(w.fake.requests.some((r) => r.method === 'conversations.replies'));
+    } finally { await w.cleanup(); }
+  });
+
+  it('carries the envelope in metadata, the marker line as the visible text, escaped so Slack shows it literally', async () => {
+    const w = await workspace();
+    try {
+      const a = w.make(AGENTS.a);
+      const env = mk({ marker: 'QUESTION', subject: 'PROJ-1 check', body: 'ping <!channel> and <https://example.test/x|a link> & more' });
+      await a.send(env);
+      const [m] = w.fake.allMessages('agent-bus');
+      assert.equal(m.text.split('\n')[0], 'agent-a: QUESTION PROJ-1 check');
+      assert.ok(!m.text.includes('<!channel>'), 'a mass mention must not survive');
+      assert.ok(m.text.includes('&lt;!channel&gt;'));
+      assert.equal(m.metadata.event_type, 'agent_bus_envelope');
+      assert.deepEqual(JSON.parse(m.metadata.event_payload.envelope), { ...env });
+      assert.deepEqual(m.metadata.event_payload.recipients, [AGENTS.b]);
+      assert.equal(m.username, 'agent-a', 'posted under the agent display name');
+      const [got] = await inbox(w.make(AGENTS.b));
+      assert.equal(got.envelope.body, env.body);
+    } finally { await w.cleanup(); }
+  });
+
+  it('a message restarted into another process is read once (dedupe by envelope id)', async () => {
+    const w = await workspace();
+    try {
+      const a1 = w.make(AGENTS.a);
+      const env = mk();
+      await a1.send(env);
+      const second = await w.reopen(a1).send(env); // a new process has no send cache: it posts again
+      assert.equal(second.duplicate, false);
+      assert.equal(w.fake.allMessages('agent-bus').length, 2);
+      assert.equal((await inbox(w.make(AGENTS.b))).length, 1);
+    } finally { await w.cleanup(); }
+  });
+
+  it('reads by cursor as decimals, and pages through a long history', async () => {
+    const w = await workspace();
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      for (let i = 0; i < 12; i++) await a.send(mk({ thread: `PROJ-${i % 3}` }));
+      const all = await inbox(b);
+      assert.equal(all.length, 12);
+      const sorted = [...all].sort((x, y) => cmpTs(x.cursor, y.cursor));
+      assert.deepEqual(all.map((i) => i.cursor), sorted.map((i) => i.cursor));
+      assert.deepEqual(await inbox(b, {}), all);
+      assert.deepEqual(await b.history({ address: AGENTS.b }, all.at(-1).cursor), []);
+      assert.equal((await b.history({ address: AGENTS.b }, all[5].cursor)).length, 6);
+    } finally { await w.cleanup(); }
+  });
+});
+
+describe('slack adapter: people and messages with no metadata', () => {
+  it('accepts a marker line from a mapped person, drops the rest, and says why', async () => {
+    const w = await workspace({ users: { 'person-x': 'U0HUMAN001' }, humanTo: AGENTS.b });
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      const q = mk({ to: AGENTS.b, thread: 'PROJ-1', marker: 'QUESTION' });
+      await a.send(q);
+      const root = w.fake.allMessages('agent-bus')[0];
+
+      // 1. a mapped person answers in the thread: the answer goes to whoever started it
+      w.fake.postAs({ channel: 'agent-bus', user: 'U0HUMAN001', thread_ts: root.ts, text: 'person-x: ANSWER PROJ-1\nlooks good &amp; done <https://example.test/x|link>' });
+      // 2. an unmapped person, 3. a mapped person forging another sender, 4. plain chat, 5. another app's bot with metadata
+      w.fake.postAs({ channel: 'agent-bus', user: 'U0HUMAN002', thread_ts: root.ts, text: 'person-y: ANSWER PROJ-1\nno' });
+      w.fake.postAs({ channel: 'agent-bus', user: 'U0HUMAN001', thread_ts: root.ts, text: 'agent-c: ANSWER PROJ-1\nforged' });
+      w.fake.postAs({ channel: 'agent-bus', user: 'U0HUMAN001', thread_ts: root.ts, text: 'just a remark, no marker' });
+      w.fake.postAs({ channel: 'agent-bus', bot_id: 'B0OTHER001', text: 'agent-c: PROGRESS PROJ-2', metadata: { event_type: 'agent_bus_envelope', event_payload: { envelope: JSON.stringify(mk({ from: AGENTS.c, to: AGENTS.b })), recipients: [AGENTS.b] } } });
+      // 6. our own bot, metadata missing: the marker line is parsed, the shared channel's human_to is the recipient
+      w.fake.postAs({ channel: 'agent-bus', user: w.fake.ids.user, bot_id: w.fake.ids.bot, text: 'agent-c: PROGRESS PROJ-2\nhello &lt;b&gt; there' });
+      // 7. our own bot with unreadable metadata
+      w.fake.postAs({ channel: 'agent-bus', user: w.fake.ids.user, bot_id: w.fake.ids.bot, text: 'agent-c: PROGRESS PROJ-3', metadata: { event_type: 'agent_bus_envelope', event_payload: { envelope: '{not json' } } });
+
+      const forA = await inbox(a);
+      assert.equal(forA.length, 1);
+      const answer = forA[0];
+      assert.equal(answer.envelope.from, 'person-x');
+      assert.equal(answer.envelope.to, AGENTS.a);
+      assert.equal(answer.envelope.thread, 'PROJ-1');
+      assert.equal(answer.envelope.marker, 'ANSWER');
+      assert.equal(answer.envelope.body, 'looks good & done https://example.test/x');
+      assert.equal(a.identity(answer.raw), 'person-x');
+
+      const forB = (await inbox(b)).filter((i) => i.envelope.thread !== 'PROJ-1' || i.envelope.from === AGENTS.a);
+      const fallback = forB.find((i) => i.envelope.from === AGENTS.c);
+      assert.equal(fallback.envelope.body, 'hello <b> there');
+      assert.equal(fallback.envelope.to, AGENTS.b);
+      assert.equal(b.identity(fallback.raw), AGENTS.c);
+      assert.equal(forB.filter((i) => i.envelope.from === AGENTS.c).length, 1, 'only the metadata-less one of ours');
+
+      assert.equal(a.dropped.unmapped_user, 1);
+      assert.equal(a.dropped.sender_does_not_match_user, 1);
+      assert.equal(a.dropped.metadata_from_another_author, 1);
+      assert.equal(a.dropped.bad_metadata, 1);
+    } finally { await w.cleanup(); }
+  });
+
+  it('identity() never authenticates a stranger', () => {
+    const a = new SlackAdapter({ agent: AGENTS.a, env: ENV });
+    assert.equal(a.identity({ user: 'U0HUMAN009', agent: null }), 'untrusted:U0HUMAN009');
+    assert.equal(a.identity({}), 'untrusted:unknown');
+  });
+});
+
+describe('slack adapter: rooms as channels', () => {
+  it('two agents and a person: create, invite, join, talk in one thread, archive', async () => {
+    const w = await workspace({ users: { 'person-x': 'U0HUMAN001' } });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-slack-'));
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      const c = w.make(AGENTS.c);
+      const ra = routerFor(a, { dir });
+      const rb = routerFor(b, { dir });
+      const rc = routerFor(c, { dir });
+
+      const created = await ra.createRoom({ name: 'work-proj-1', purpose: 'discuss PROJ-1', subject: 'PROJ-1' });
+      assert.equal(created.created, true);
+      const ch = w.fake.byName('work-proj-1');
+      assert.equal(ch.is_private, true, 'a work room is private by default');
+      assert.equal(ch.topic.value, 'agent-bus room; owner=agent-a; subject=PROJ-1');
+      assert.equal(ch.purpose.value, 'discuss PROJ-1');
+
+      const inv = await ra.invite('work-proj-1', [AGENTS.b, AGENTS.c, 'person-x']);
+      assert.deepEqual(inv.map((r) => r.status), ['invited', 'invited', 'invited']);
+      assert.ok(ch.members.has('U0HUMAN001'), 'a person is a real channel member');
+      assert.ok(ch.members.has(w.fake.ids.user), 'the bot stays a member');
+
+      await rb.join('work-proj-1');
+      await ra.send({ to: 'work-proj-1', room: 'work-proj-1', marker: 'QUESTION', subject: 'PROJ-1', body: 'which approach?', needs: 'answer' });
+      const toB = (await rb.receive()).messages.map((m) => m.envelope.marker);
+      assert.deepEqual(toB, ['INVITE', 'QUESTION']);
+      const toC = (await rc.receive()).messages.map((m) => m.envelope.marker);
+      assert.deepEqual(toC, ['INVITE'], 'c was invited but has not joined: no room traffic');
+
+      await rb.send({ to: AGENTS.a, room: 'work-proj-1', marker: 'ANSWER', subject: 'PROJ-1', body: 'approach two' });
+      w.fake.postAs({ channel: 'work-proj-1', user: 'U0HUMAN001', text: 'person-x: QUESTION PROJ-1\nwhy not three?' });
+      const toA = (await ra.receive()).messages.map((m) => `${m.envelope.from}:${m.envelope.marker}`);
+      assert.deepEqual(toA, ['agent-b:JOIN', 'agent-b:ANSWER', 'person-x:QUESTION']);
+      const toB2 = (await rb.receive()).messages.filter((m) => m.envelope.from === 'person-x');
+      assert.equal(toB2.length, 1, 'a person message in the room reaches the members');
+      assert.deepEqual((await rc.receive()).messages.map((m) => m.envelope.marker), ['INVITE'], 'c still sees only its invitation');
+
+      const inRoom = ch.messages.filter((m) => m.metadata?.event_type === 'agent_bus_envelope');
+      const root = inRoom[0];
+      assert.ok(inRoom.slice(1).every((m) => m.thread_ts === root.ts), 'one Slack thread per ticket key');
+
+      await ra.archive('work-proj-1');
+      assert.equal(ch.is_archived, true);
+      await assert.rejects(rb.send({ to: AGENTS.a, room: 'work-proj-1', marker: 'PROGRESS', subject: 'PROJ-1', body: 'x' }), (e) => e.code === 'room_archived');
+      assert.ok((await rb.receive()).messages.some((m) => m.envelope.marker === 'ROOM-ARCHIVED'));
+    } finally { await w.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('create is idempotent, including two creators at once; a clashing ordinary channel is not adopted', async () => {
+    const w = await workspace();
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      const [x, y] = await Promise.all([a.createRoom({ name: 'race-room', purpose: 'p', subject: 'PROJ-1' }), b.createRoom({ name: 'race-room', purpose: 'q' })]);
+      assert.deepEqual([x.created, y.created].sort(), [false, true]);
+      assert.equal(x.room.owner, y.room.owner);
+      assert.equal(x.room.purpose, y.room.purpose);
+      w.fake.addChannel({ name: 'general' });
+      await assert.rejects(a.createRoom({ name: 'general' }), (e) => e.code === 'name_taken');
+      assert.deepEqual((await a.listRooms()).map((r) => r.name), ['race-room'], 'only bus rooms are listed');
+      await assert.rejects(a.createRoom({ name: 'Bad Name' }), (e) => e.code === 'bad_room_name');
+      await assert.rejects(a.createRoom({ name: 'x'.repeat(81) }), (e) => e.code === 'bad_room_name');
+    } finally { await w.cleanup(); }
+  });
+
+  it('a public room can be joined without an invitation, by a bot that is not yet in the channel', async () => {
+    const w = await workspace();
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      await a.createRoom({ name: 'lounge', private: false });
+      await b.join('lounge');
+      assert.deepEqual((await b.members('lounge')).filter((m) => m.status === 'member').map((m) => m.address).sort(), [AGENTS.a, AGENTS.b]);
+      assert.equal(w.fake.byName('lounge').is_private, false);
+    } finally { await w.cleanup(); }
+  });
+
+  it('invites a person by Slack id, reports a known member and an unknown user', async () => {
+    const w = await workspace();
+    try {
+      const a = w.make(AGENTS.a);
+      await a.createRoom({ name: 'work-proj-1', private: true });
+      const r = await a.invite('work-proj-1', ['U0HUMAN001', 'U0HUMAN001', 'U0NOSUCH99']);
+      assert.deepEqual(r.map((x) => x.status), ['invited', 'already_member', 'invalid_address']);
+      assert.deepEqual((await a.members('work-proj-1')).map((m) => m.address).sort(), ['U0HUMAN001', AGENTS.a]);
+    } finally { await w.cleanup(); }
+  });
+
+  it('needs the shared channel only for messages outside a room', async () => {
+    const w = await workspace({ channel: null });
+    try {
+      const a = w.make(AGENTS.a);
+      await assert.rejects(a.send(mk()), (e) => e.code === 'bad_config');
+      await a.createRoom({ name: 'work-proj-1' });
+      await a.send(mk({ room: 'work-proj-1', to: 'work-proj-1' }), { recipients: [] });
+    } finally { await w.cleanup(); }
+  });
+});
+
+describe('slack adapter: a failed read is never a short answer', () => {
+  // The router moves its floor, and a subscription its cursor, past whatever a read returned. A read that
+  // swallowed an error and returned the rest would skip the message it could not read, for good.
+  const setup = async (over = {}) => {
+    const w = await workspace(over);
+    const a = w.make(AGENTS.a);
+    const b = w.make(AGENTS.b);
+    return { w, a, b };
+  };
+
+  it('receive then markHandled: a thread reply that failed to load is returned by the next read, not skipped', async () => {
+    const { w, a, b } = await setup();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-slack-'));
+    try {
+      const rb = routerFor(b, { dir });
+      const m1 = mk({ thread: 'PROJ-1' });
+      await a.send(m1);
+      const first = (await rb.receive()).messages;
+      assert.deepEqual(first.map((m) => m.envelope.id), [m1.id]);
+      await rb.markHandled(first);
+
+      const m2 = mk({ thread: 'PROJ-1' }); // a reply: history does not return it
+      const m3 = mk({ thread: 'PROJ-2' }); // newer, top-level, readable
+      await a.send(m2);
+      await a.send(m3);
+      w.fake.failures.push({ method: 'conversations.replies', times: 1 });
+      await assert.rejects(rb.receive(), (e) => e.code === 'slack_error', 'the read fails; it does not return only m3');
+      const again = (await rb.receive()).messages;
+      assert.deepEqual(again.map((m) => m.envelope.id), [m2.id, m3.id]);
+    } finally { await w.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('a subscription keeps its cursor when a read fails, so the skipped reply arrives later, in order', async () => {
+    const { w, a, b } = await setup();
+    try {
+      const m1 = mk({ thread: 'PROJ-1' });
+      const got = [];
+      const sub = await b.subscribe({ address: AGENTS.b }, (i) => { got.push(i.envelope.id); });
+      await a.send(m1);
+      await eventually(() => got.length === 1);
+      const m2 = mk({ thread: 'PROJ-1' });
+      const m3 = mk({ thread: 'PROJ-2' });
+      w.fake.failures.push({ method: 'conversations.replies', times: 3 });
+      await a.send(m2);
+      await a.send(m3);
+      await eventually(() => got.length === 3);
+      await sleep(80);
+      assert.deepEqual(got, [m1.id, m2.id, m3.id]);
+      sub.close();
+    } finally { await w.cleanup(); }
+  });
+
+  it('a failed lookup of a thread root is not cached as "no root"', async () => {
+    const { w, a, b } = await setup({ users: { 'person-x': 'U0HUMAN001' } });
+    try {
+      await a.send(mk({ to: AGENTS.b, thread: 'PROJ-1' }));
+      const root = w.fake.allMessages('agent-bus')[0];
+      w.fake.postAs({ channel: 'agent-bus', user: 'U0HUMAN001', thread_ts: root.ts, text: 'person-x: ANSWER PROJ-1\nok' });
+      w.fake.failures.push({ method: 'conversations.replies', times: 1 });
+      await assert.rejects(inbox(a), (e) => e.code === 'slack_error');
+      const got = await inbox(a);
+      assert.equal(got.length, 1);
+      assert.equal(got[0].envelope.from, 'person-x');
+      assert.equal(got[0].envelope.to, AGENTS.a, 'routed to the thread starter, not dropped for want of a root');
+    } finally { await w.cleanup(); }
+  });
+
+  it('a send fails (and can be retried) when the thread cannot be looked up, instead of starting a second thread', async () => {
+    const { w, a } = await setup();
+    try {
+      await a.send(mk({ thread: 'PROJ-1' }));
+      const other = w.make(AGENTS.b); // cold cache
+      w.fake.failures.push({ method: 'conversations.history', times: 1 });
+      await assert.rejects(other.send(mk({ from: AGENTS.b, to: AGENTS.a, thread: 'PROJ-1' })), (e) => e.code === 'slack_error');
+      await other.send(mk({ from: AGENTS.b, to: AGENTS.a, thread: 'PROJ-1' }));
+      const roots = w.fake.allMessages('agent-bus').filter((m) => !m.thread_ts);
+      assert.equal(roots.length, 1, 'one thread root');
+    } finally { await w.cleanup(); }
+  });
+
+  it('a room whose creation failed before it was tagged is finished by the retry; an ordinary channel is still not adopted', async () => {
+    const { w, a, b } = await setup();
+    try {
+      w.fake.failures.push({ method: 'conversations.setTopic', times: 1 });
+      await assert.rejects(a.createRoom({ name: 'work-proj-1', purpose: 'p', subject: 'PROJ-1' }), (e) => e.code === 'slack_error');
+      const again = await a.createRoom({ name: 'work-proj-1', purpose: 'p', subject: 'PROJ-1' });
+      assert.equal(again.created, true);
+      assert.equal(again.room.owner, AGENTS.a);
+      assert.equal(again.room.subject, 'PROJ-1');
+      assert.equal((await b.createRoom({ name: 'work-proj-1' })).created, false);
+      assert.deepEqual((await a.members('work-proj-1')).map((m) => m.address), [AGENTS.a]);
+    } finally { await w.cleanup(); }
+  });
+});
+
+describe('slack adapter: staying inside Slack rate tiers', () => {
+  it('repeated reads and the room list come from a short cache; a send clears it', async () => {
+    const w = await workspace({ readCacheMs: 60_000, listTtlMs: 60_000 });
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      await a.createRoom({ name: 'work-proj-1', private: false });
+      const calls = (m) => w.fake.requests.filter((r) => r.method === m).length;
+      await inbox(a);
+      const first = w.fake.requests.length;
+      for (let i = 0; i < 5; i++) await inbox(a);
+      assert.equal(w.fake.requests.length, first, 'five more reads made no request');
+      await a.send(mk({ to: AGENTS.a }));
+      assert.equal((await inbox(a)).length, 1, 'a send in this process clears the cache');
+      assert.equal(calls('users.conversations'), 1, 'the room list was fetched once');
+    } finally { await w.cleanup(); }
+  });
+
+  it('a room made elsewhere is found from the push event for its channel, without waiting for the list to expire', async () => {
+    const w = await workspace({ pollMs: 3_600_000, listTtlMs: 600_000 });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-slack-'));
+    try {
+      const a = w.make(AGENTS.a);
+      const b = w.make(AGENTS.b);
+      const ra = routerFor(a, { dir });
+      const woke = [];
+      const sub = await b.subscribe({ address: AGENTS.b }, (i) => { woke.push(i.envelope.marker); });
+      await eventually(() => b.socketState === 'connected');
+      await ra.createRoom({ name: 'work-proj-1', subject: 'PROJ-1' });
+      await ra.invite('work-proj-1', [AGENTS.b]);
+      await eventually(() => woke.includes('INVITE'));
+      sub.close();
+    } finally { await w.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('slack adapter: credentials', () => {
+  it('names the variable, not a value, when one is missing; never sends a request without a token', async () => {
+    const w = await workspace();
+    try {
+      const a = w.make(AGENTS.a, { env: { SLACK_APP_TOKEN: APP } });
+      await assert.rejects(a.send(mk()), (e) => e.code === 'no_credentials' && /SLACK_BOT_TOKEN/.test(e.message) && !e.message.includes(APP));
+      assert.equal(w.fake.requests.length, 0);
+      const b = w.make(AGENTS.b, { env: { SLACK_BOT_TOKEN: BOT } });
+      assert.equal(b.capabilities().push, false, 'no app token, no push');
+      const sub = await b.subscribe({ address: AGENTS.b, since: '1.0' }, () => {});
+      assert.equal(b.socketState, 'idle');
+      sub.close();
+    } finally { await w.cleanup(); }
+  });
+
+  it('refuses an API base that is not Slack or loopback, so a config file cannot redirect the token', () => {
+    for (const bad of ['https://evil.example/api', 'http://slack.com/api', 'https://slack.com.evil.example/api', 'http://10.0.0.5/api', 'ftp://127.0.0.1/api', 'not a url']) {
+      assert.throws(() => checkApiBase(bad), (e) => e.code === 'bad_config', bad);
+      assert.throws(() => new SlackAdapter({ agent: AGENTS.a, env: ENV, apiBase: bad }), (e) => e.code === 'bad_config', bad);
+    }
+    assert.equal(checkApiBase('https://slack.com/api/'), 'https://slack.com/api');
+    assert.equal(checkApiBase('http://127.0.0.1:9/api'), 'http://127.0.0.1:9/api');
+    assert.equal(checkApiBase('http://localhost:9/api'), 'http://localhost:9/api');
+  });
+
+  it('never puts a token, or the one-time socket address, in any output, error, debug line or dump', async () => {
+    const w = await workspace({ pollMs: 30 });
+    const out = [];
+    const lines = [];
+    const urls = [];
+    class Spy extends WebSocket { constructor(url) { super(url); urls.push(url); } }
+    const record = (v) => { out.push(typeof v === 'string' ? v : JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? String(x) : x))); };
+    const recordErr = (e) => { record(String(e?.message)); record(String(e?.stack)); record(e?.details ?? ''); record(String(e?.cause ?? '')); record(inspect(e, { depth: 6 })); };
+    try {
+      const a = w.make(AGENTS.a, { debug: (m) => lines.push(m), WebSocketImpl: Spy });
+      const b = w.make(AGENTS.b, { debug: (m) => lines.push(m), WebSocketImpl: Spy });
+      // a normal session: sends, reads, a room, a subscription over a real socket
+      record(await a.send(mk()));
+      record(await inbox(b));
+      record(await a.createRoom({ name: 'work-proj-1', purpose: 'p' }));
+      record(await a.invite('work-proj-1', [AGENTS.b]));
+      record(await a.members('work-proj-1'));
+      record(await a.listRooms());
+      const sub = await b.subscribe({ address: AGENTS.b }, (i) => record(i));
+      await eventually(() => b.socketState === 'connected');
+      await a.send(mk());
+      await sleep(150);
+      sub.close();
+      record(a.credentialStatus());
+      // failures: a rate limit, a wrong token, a hostile server that repeats the token, a dead server
+      w.fake.limits.push({ method: 'chat.postMessage', times: 99, retryAfter: 0 });
+      await a.send(mk({ to: AGENTS.c })).catch(recordErr);
+      w.fake.limits.length = 0;
+      w.fake.echoToken = true;
+      const wrong = w.make(AGENTS.c, { env: { SLACK_BOT_TOKEN: `${BOT}x`, SLACK_APP_TOKEN: APP }, debug: (m) => lines.push(m) });
+      await wrong.send(mk({ from: AGENTS.c, to: AGENTS.a })).catch(recordErr);
+      await a.history({ address: AGENTS.a }).catch(recordErr);
+      w.fake.echoToken = false;
+      const hostile = w.make(AGENTS.a, { env: { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: BOT }, debug: (m) => lines.push(m) });
+      const sub2 = await hostile.subscribe({ address: AGENTS.a, since: '1.0' }, () => {});
+      await sleep(100);
+      sub2.close();
+      const port = w.fake.port;
+      await w.fake.stop();
+      const dead = w.make(AGENTS.b, { apiBase: `http://127.0.0.1:${port}/api` });
+      await dead.send(mk({ from: AGENTS.b, to: AGENTS.a })).catch(recordErr);
+      // every way to dump an adapter
+      for (const ad of [a, b, wrong, hostile, dead]) { record(inspect(ad, { depth: 8, showHidden: true })); record(JSON.stringify(ad)); record(String(ad)); record(Object.keys(ad)); record(Object.getOwnPropertyNames(ad).map((k) => `${k}=${typeof ad[k] === 'object' ? JSON.stringify(ad[k], (kk, v) => (v instanceof Map ? [...v] : v instanceof Set ? [...v] : v)) : String(ad[k])}`)); }
+      record(lines);
+      assert.ok(urls.length > 0, 'a socket address was used');
+      const secrets = [BOT, APP, `${BOT}x`, ...urls, ...urls.map((u) => new URL(u).pathname)];
+      for (const text of out) {
+        for (const s of secrets) assert.ok(!text.includes(s), `output contains a secret: ${text.slice(0, 120)}`);
+        assert.ok(!/xox[a-z]-|xapp-/.test(text), 'output contains a token-shaped string');
+      }
+      assert.ok(lines.length > 0 && out.length > 20);
+    } finally { await w.cleanup().catch(() => {}); }
+  });
+
+  it('writes no token to any file', async () => {
+    const w = await workspace();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-slack-ctx-'));
+    const saved = { bot: process.env.SLACK_BOT_TOKEN, app: process.env.SLACK_APP_TOKEN };
+    Object.assign(process.env, ENV);
+    try {
+      const config = deepMerge(structuredClone(DEFAULTS), {
+        agent: AGENTS.a, root: dir, routes: ['slack'], record: { queue_dir: path.join(dir, 'records') },
+        adapters: { slack: { type: 'slack', channel: 'agent-bus', api_base: w.fake.apiBase, min_interval_ms: 0, poll_ms: 25 } },
+      });
+      const { router, adapters } = createContext({ config });
+      const res = await router.send({ to: AGENTS.b, marker: 'HANDOFF', subject: 'PROJ-1', body: 'please review' });
+      assert.equal(res.delivered[0].adapter, 'slack');
+      await router.createRoom({ name: 'work-proj-1', subject: 'PROJ-1' });
+      const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+      const files = walk(dir);
+      assert.ok(files.length > 0);
+      for (const f of files) {
+        const text = fs.readFileSync(f, 'utf8');
+        assert.ok(!text.includes(BOT) && !text.includes(APP), `${f} holds a token`);
+      }
+      await Promise.all([...adapters.values()].map((x) => x.close?.()));
+    } finally {
+      for (const [k, v] of [['SLACK_BOT_TOKEN', saved.bot], ['SLACK_APP_TOKEN', saved.app]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      await w.cleanup();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('slack adapter: wiring and helpers', () => {
+  it('is registered as a type, reads its names from config, and reports a full capability set', () => {
+    const a = createAdapter('slack', { type: 'slack', channel: 'agent-bus', users: { 'person-x': 'U0HUMAN001' }, display_names: { 'agent-a': 'Agent A' } }, { agent: AGENTS.a, root: '/nonexistent', admins: [], markers: ['PROGRESS'] });
+    assert.ok(a instanceof SlackAdapter);
+    const caps = checkCapabilities(a.capabilities());
+    assert.equal(caps.shared_identity, true);
+    assert.equal(caps.rooms && caps.private_rooms && caps.invite && caps.archive && caps.threads, true);
+    assert.throws(() => createAdapter('slack', { type: 'slack', api_base: 'https://evil.example/api' }, { agent: AGENTS.a, root: '/x' }), (e) => e.code === 'bad_config');
+    assert.throws(() => createAdapter('slack', { type: 'slack', users: { 'person-x': 'not-an-id' } }, { agent: AGENTS.a, root: '/x' }), (e) => e.code === 'bad_config');
+  });
+
+  it('compares ts as decimals', () => {
+    assert.equal(cmpTs('1700000000.000100', '1700000000.000020'), 1);
+    assert.equal(cmpTs('1700000000.5', '1700000000.500000'), 0);
+    assert.equal(cmpTs('999999999.9', '1000000000.0'), -1);
+    assert.equal(tsMinus('1700000100.123456', 100), '1700000000.123456');
+    assert.equal(tsMinus('50.1', 100), '0.1');
+  });
+
+  it('escapes outgoing text and reads Slack encoding back', () => {
+    for (const s of ['plain', 'a < b > c & d', '<!channel> hi', '&amp; &lt;', '<@U0HUMAN001> <#C0FAKE|room>']) assert.equal(unescapeText(escapeText(s)), s);
+    assert.equal(unescapeText('<https://example.test/a|label> and <mailto:x@example.test|x@example.test>'), 'https://example.test/a and x@example.test');
+    assert.equal(unescapeText('<@U0HUMAN001> in <#C0FAKE|room> <!here|here>'), '@U0HUMAN001 in #room @here');
+  });
+
+  it('writes and reads the room tag', () => {
+    assert.equal(makeTopic({ owner: 'agent-a', subject: 'PROJ-1' }), 'agent-bus room; owner=agent-a; subject=PROJ-1');
+    assert.deepEqual(parseTopic('agent-bus room; owner=agent-a; subject=PROJ-1'), { owner: 'agent-a', subject: 'PROJ-1' });
+    assert.deepEqual(parseTopic(makeTopic({ owner: 'agent-a', subject: null })), { owner: 'agent-a', subject: null });
+    assert.equal(parseTopic('release planning'), null);
+    assert.equal(parseTopic(''), null);
+  });
+});
