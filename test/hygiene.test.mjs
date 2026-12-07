@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { scan } from '../lib/secrets.mjs';
+
+// The plugin is generic: no programme, product-line, organisation or person names, no personal
+// paths, no ticket keys other than the made-up PROJ-n, and no secrets. The names are assembled
+// from pieces so this file does not contain them either.
+const ROOT = path.join(import.meta.dirname, '..');
+const j = (...p) => p.join('');
+const BANNED = [j('back', 'plane'), j('b', 'ms'), j('cs', 'ai'), j('ad', 'ag'), j('ni', 'ck'), j('klu', 'te'), j('atlassian', '.net'), j('wag', 'o'), j('codes', 'ys'), j('/Us', 'ers/'), j('/ho', 'me/'), j('C:', '\\\\Users')].map((w) => new RegExp(w.replace(/[.\\/]/g, '\\$&'), 'i'));
+const KEY_OK = new Set(['PROJ', 'UTF', 'ISO', 'SHA', 'RFC', 'AES', 'HTTP', 'TLS', 'IPV']);
+
+function files(dir, out = []) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.name === 'node_modules' || e.name === '.git') continue;
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) files(p, out); else out.push(p);
+  }
+  return out;
+}
+
+describe('plugin hygiene', () => {
+  const all = files(ROOT);
+  it('finds the plugin files', () => assert.ok(all.length > 20));
+
+  it('names nothing specific to a programme, organisation, person or machine', () => {
+    for (const f of all) {
+      const text = fs.readFileSync(f, 'utf8');
+      for (const re of BANNED) assert.ok(!re.test(text), `${path.relative(ROOT, f)} matches ${re}`);
+    }
+  });
+
+  it('uses only the made-up ticket key PROJ-n', () => {
+    for (const f of all) {
+      for (const m of fs.readFileSync(f, 'utf8').matchAll(/\b([A-Z]{2,10})-\d+\b/g)) {
+        assert.ok(KEY_OK.has(m[1]), `${path.relative(ROOT, f)} has a ticket-like key ${m[0]}`);
+      }
+    }
+  });
+
+  it('contains no secret-shaped text', () => {
+    for (const f of all) {
+      // the scanner's own rule table is patterns, not secrets
+      if (f.endsWith(path.join('lib', 'secrets.mjs'))) continue;
+      const hits = scan(fs.readFileSync(f, 'utf8'));
+      assert.deepEqual(hits, [], `${path.relative(ROOT, f)}: ${hits}`);
+    }
+  });
+
+  it('has no dependencies and loads nothing from the network', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    assert.equal(pkg.dependencies, undefined);
+    assert.equal(pkg.devDependencies, undefined);
+    for (const f of all.filter((x) => /\.(mjs|js)$/.test(x) && !x.includes(`${path.sep}test${path.sep}`))) {
+      const text = fs.readFileSync(f, 'utf8');
+      assert.ok(!/^(?:import|export)[^;\n]*from '(?!node:|\.)/m.test(text), `${f} imports a package`);
+      assert.ok(!/node:(http|https|net|tls|dgram|dns)'/.test(text), `${f} imports a network module`);
+      assert.ok(!/\bfetch\(/.test(text), `${f} calls fetch`);
+    }
+  });
+});

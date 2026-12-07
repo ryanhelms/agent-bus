@@ -1,0 +1,6 @@
+#!/usr/bin/env node
+// Entry point. It calls main() unconditionally: a "run only when executed directly" guard
+// breaks when the file is reached through a symlink (the script would exit 0 having done nothing).
+import { main } from '../lib/cli.mjs';
+
+await main(process.argv.slice(2));

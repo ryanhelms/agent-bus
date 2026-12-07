@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
+import { routerFor } from '../lib/conformance.mjs';
+
+let dir;
+let hub;
+beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-rooms-')); hub = new FakeHub(); });
+afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+const R = (agent, rooms = {}, over = {}, adapterOpts = {}) => routerFor(new FakeAdapter({ agent, hub, ...adapterOpts }), { dir, overrides: { rooms, ...over } });
+
+describe('rooms: policy', () => {
+  it('lets only listed agents (or a listed role) create rooms', async () => {
+    const registry = { agents: { 'agent-a': { may_send: '*' }, 'agent-b': { may_send: '*' } }, roles: { lead: 'agent-b' } };
+    const a = R('agent-a', { create_by: ['lead'] }, { registry });
+    await assert.rejects(a.createRoom({ name: 'work-x' }), (e) => e.code === 'forbidden');
+    const b = R('agent-b', { create_by: ['lead'] }, { registry });
+    assert.equal((await b.createRoom({ name: 'work-x' })).created, true);
+  });
+
+  it('enforces the name pattern and prefix, and can derive a name from the subject', async () => {
+    const a = R('agent-a', { name_prefix: 'work' });
+    await assert.rejects(a.createRoom({ name: 'other-x' }), (e) => e.code === 'bad_room_name');
+    await assert.rejects(a.createRoom({ name: 'work-Bad Name' }), (e) => e.code === 'bad_room_name');
+    const r = await a.createRoom({ subject: 'PROJ-7', purpose: 'p' });
+    assert.equal(r.room.name, 'work-proj-7');
+    assert.equal((await a.createRoom({ name: 'WORK-Upper' })).room.name, 'work-upper', 'lower-cased');
+  });
+
+  it('caps open rooms, but a repeated create of an existing room is still fine', async () => {
+    const a = R('agent-a', { max_open: 2 });
+    await a.createRoom({ name: 'r1' });
+    await a.createRoom({ name: 'r2' });
+    await assert.rejects(a.createRoom({ name: 'r3' }), (e) => e.code === 'too_many_rooms');
+    assert.equal((await a.createRoom({ name: 'r2' })).created, false);
+    await a.archive('r1');
+    assert.equal((await a.createRoom({ name: 'r3' })).created, true);
+  });
+
+  it('is private by default, and --public overrides', async () => {
+    const a = R('agent-a');
+    assert.equal((await a.createRoom({ name: 'r1' })).room.private, true);
+    assert.equal((await a.createRoom({ name: 'r2', private: false })).room.private, false);
+    assert.equal((await R('agent-a', { private_by_default: false }).createRoom({ name: 'r3' })).room.private, false);
+  });
+
+  it('reports an adapter that cannot do rooms instead of pretending', async () => {
+    const a = R('agent-a', {}, {}, { capabilities: { rooms: false } });
+    await assert.rejects(a.createRoom({ name: 'r1' }), (e) => e.code === 'rooms_unsupported');
+    const p = R('agent-a', {}, {}, { capabilities: { private_rooms: false } });
+    await assert.rejects(p.createRoom({ name: 'r1' }), (e) => e.code === 'rooms_unsupported');
+    assert.equal((await p.createRoom({ name: 'r2', private: false })).created, true);
+  });
+
+  it('archives by owner or admin only; an admin role may clean up any room', async () => {
+    const registry = { agents: { 'agent-a': { may_send: '*' }, 'agent-b': { may_send: '*' }, 'agent-c': { may_send: '*' } }, roles: { coordinator: 'agent-c' } };
+    const rooms = { admins: ['coordinator'] };
+    const adapterAdmins = { admins: ['agent-c'] };
+    const a = R('agent-a', rooms, { registry }, adapterAdmins);
+    await a.createRoom({ name: 'r1', private: false });
+    const b = R('agent-b', rooms, { registry }, adapterAdmins);
+    await assert.rejects(b.archive('r1'), (e) => e.code === 'forbidden');
+    const c = R('agent-c', rooms, { registry }, adapterAdmins);
+    assert.equal((await c.archive('r1')).state, 'archived');
+    assert.equal(c.state.getRoom('r1').archived_by, 'agent-c');
+  });
+
+  it('lists rooms for the coordinator, with idle ones flagged', async () => {
+    let t = Date.parse('2026-12-07T00:00:00Z');
+    const a = routerFor(new FakeAdapter({ agent: 'agent-a', hub }), { dir, overrides: { rooms: { max_idle_hours: 24 } }, now: () => new Date(t) });
+    await a.createRoom({ name: 'r1' });
+    t += 25 * 3600_000;
+    await a.createRoom({ name: 'r2' });
+    const list = a.listRooms({ state: 'open' });
+    assert.deepEqual(list.map((r) => [r.name, r.idle]), [['r1', true], ['r2', false]]);
+    assert.deepEqual(a.listRooms({ idle: true }).map((r) => r.name), ['r1']);
+  });
+});
+
+describe('rooms: invitations', () => {
+  const registry = { agents: { 'agent-a': { may_send: '*' }, 'agent-b': { may_send: '*', may_join: ['work-*'] }, 'agent-c': { may_send: '*' } } };
+
+  it('reports each invitee: unknown, refused by policy, invited, already invited', async () => {
+    const a = R('agent-a', {}, { registry });
+    await a.createRoom({ name: 'war-room' });
+    const res = await a.invite('war-room', ['agent-b', 'agent-c', 'agent-zz']);
+    assert.deepEqual(res.map((r) => r.status), ['refused_by_policy', 'invited', 'unknown_agent']);
+    assert.equal((await a.invite('war-room', ['agent-c']))[0].status, 'already_invited');
+    assert.equal(hub.box('agent-c').inbox.length, 1, 'one INVITE, not two');
+    assert.equal(hub.box('agent-b').inbox.length, 0);
+    await a.createRoom({ name: 'work-x' });
+    assert.equal((await a.invite('work-x', ['agent-b']))[0].status, 'invited');
+    await assert.rejects(R('agent-b', {}, { registry }).join('war-room'), (e) => e.code === 'forbidden');
+  });
+
+  it('reports an invitee with no address on the adapter, and does not drop it', async () => {
+    const reg = { agents: { 'agent-a': { may_send: '*', addresses: { fake: 'agent-a' } }, 'agent-b': { may_send: '*', addresses: { fake: 'agent-b' } }, 'agent-c': { may_send: '*' } } };
+    const a = R('agent-a', {}, { registry: reg }, { capabilities: { agent_id_addresses: false } });
+    await a.createRoom({ name: 'r1' });
+    const res = await a.invite('r1', ['agent-b', 'agent-c']);
+    assert.equal(res[0].status, 'invited');
+    assert.equal(res[1].status, 'no_address');
+    assert.deepEqual(res[1].adapters, { fake: 'no_address' });
+    assert.equal(res[1].invite_sent, false);
+  });
+
+  it('does not invite into an archived or missing room', async () => {
+    const a = R('agent-a');
+    await assert.rejects(a.invite('nope', ['agent-b']), (e) => e.code === 'no_room');
+    await a.createRoom({ name: 'r1' });
+    await a.archive('r1');
+    await assert.rejects(a.invite('r1', ['agent-b']), (e) => e.code === 'room_archived');
+  });
+});
+
+describe('rooms: records and hooks', () => {
+  it('posts ROOM-CREATED as a record for a ticket room, and not for other rooms', async () => {
+    const a = R('agent-a');
+    await a.createRoom({ name: 'work-proj-1', subject: 'PROJ-1', purpose: 'discuss' });
+    await a.createRoom({ name: 'chatter', subject: 'loose' });
+    await a.createRoom({ name: 'work-proj-1', subject: 'PROJ-1' }); // repeated: no second record
+    const recs = a.sink.list('pending');
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].marker, 'ROOM-CREATED');
+    assert.deepEqual(recs[0].target, { issue: 'PROJ-1' });
+    assert.ok(recs[0].envelope.refs.includes('room:work-proj-1'));
+  });
+
+  it('archives a ticket room when a configured marker closes its subject', async () => {
+    const a = R('agent-a', { archive_on_markers: ['MERGED'] });
+    await a.createRoom({ name: 'work-proj-1', subject: 'PROJ-1' });
+    await a.createRoom({ name: 'work-proj-2', subject: 'PROJ-2' });
+    const res = await a.send({ to: 'agent-b', marker: 'MERGED', subject: 'PROJ-1' });
+    assert.deepEqual(res.auto_archived, ['work-proj-1']);
+    assert.equal(a.state.getRoom('work-proj-1').state, 'archived');
+    assert.equal(a.state.getRoom('work-proj-2').state, 'open');
+  });
+
+  it('archives every room of a subject on request', async () => {
+    const a = R('agent-a');
+    await a.createRoom({ name: 'r1', subject: 'PROJ-1' });
+    await a.createRoom({ name: 'r2', subject: 'PROJ-1' });
+    const out = await a.archiveSubject('PROJ-1');
+    assert.deepEqual(out.map((o) => o.ok), [true, true]);
+    assert.equal(a.listRooms({ state: 'open' }).length, 0);
+  });
+
+  it('sends a bare "to" that names a room into that room', async () => {
+    const a = R('agent-a');
+    const b = R('agent-b');
+    await a.createRoom({ name: 'r1', private: false });
+    await b.join('r1');
+    await a.send({ to: 'r1', marker: 'PROGRESS', subject: 'PROJ-1', body: 'hi' });
+    const msgs = (await b.receive()).messages.filter((m) => m.envelope.marker === 'PROGRESS');
+    assert.equal(msgs[0].envelope.room, 'r1');
+    await assert.rejects(a.send({ to: 'agent-q', room: 'r1', marker: 'PROGRESS', subject: 'PROJ-1' }), (e) => e.code === 'not_member');
+  });
+});

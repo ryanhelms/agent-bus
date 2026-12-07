@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import { LocalAdapter } from '../lib/adapters/local.mjs';
+import { createEnvelope } from '../lib/envelope.mjs';
+import { listSeq } from '../lib/util.mjs';
+
+let root;
+beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-local-')); });
+afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+const lib = (f) => pathToFileURL(path.join(import.meta.dirname, '..', 'lib', f)).href;
+
+/** A separate OS process: only real processes exercise the write race. */
+function child(code, args) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(process.execPath, ['--input-type=module', '-e', code, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('close', (c) => (c === 0 ? resolve() : reject(new Error(`child exited ${c}: ${err}`))));
+  });
+}
+
+const SENDER = `
+import { LocalAdapter } from ${JSON.stringify(lib('adapters/local.mjs'))};
+import { createEnvelope } from ${JSON.stringify(lib('envelope.mjs'))};
+const [root, agent, n] = process.argv.slice(1);
+const a = new LocalAdapter({ agent, root });
+for (let i = 0; i < Number(n); i++) {
+  await a.send(createEnvelope({ from: agent, to: 'agent-c', marker: 'PROGRESS', subject: 'PROJ-1', body: agent + ':' + i }));
+}`;
+
+describe('local adapter: two sessions, one machine', () => {
+  it('two processes writing to one inbox lose nothing, duplicate nothing, and leave no gap', async () => {
+    const N = 40;
+    await Promise.all([child(SENDER, [root, 'agent-a', N]), child(SENDER, [root, 'agent-b', N])]);
+    const dir = path.join(root, 'agents', 'agent-c', 'inbox');
+    const files = listSeq(dir);
+    assert.equal(files.length, 2 * N);
+    assert.deepEqual(files.map((f) => f.seq), Array.from({ length: 2 * N }, (_, i) => i + 1), 'numbers are 1..80 with no gap');
+    const c = new LocalAdapter({ agent: 'agent-c', root });
+    const got = await c.history({ address: 'agent-c' });
+    assert.equal(new Set(got.map((g) => g.envelope.id)).size, 2 * N);
+    for (const who of ['agent-a', 'agent-b']) {
+      const mine = got.filter((g) => g.envelope.from === who).map((g) => Number(g.envelope.body.split(':')[1]));
+      assert.deepEqual(mine, Array.from({ length: N }, (_, i) => i), `${who} messages arrive in the order sent`);
+    }
+    assert.deepEqual(fs.readdirSync(path.join(dir, '.tmp')), [], 'no scratch files left behind');
+  });
+
+  it('two processes creating the same room agree on one owner', async () => {
+    const code = `
+import { LocalAdapter } from ${JSON.stringify(lib('adapters/local.mjs'))};
+const [root, agent] = process.argv.slice(1);
+const { created } = await new LocalAdapter({ agent, root }).createRoom({ name: 'work-x', private: true });
+console.log(created);`;
+    const out = [];
+    const run = (agent) => new Promise((resolve, reject) => {
+      const p = spawn(process.execPath, ['--input-type=module', '-e', code, root, agent]);
+      let s = '';
+      p.stdout.on('data', (d) => { s += d; });
+      p.on('close', (c) => (c === 0 ? resolve(s.trim()) : reject(new Error('child failed'))));
+    });
+    out.push(...(await Promise.all([run('agent-a'), run('agent-b')])));
+    assert.deepEqual(out.sort(), ['false', 'true']);
+    const room = (await new LocalAdapter({ agent: 'agent-a', root }).listRooms())[0];
+    assert.ok(['agent-a', 'agent-b'].includes(room.owner));
+    assert.equal((await new LocalAdapter({ agent: 'agent-a', root }).members('work-x')).length, 1);
+  });
+
+  it('ignores scratch files and half-named files, and skips an unreadable message', async () => {
+    const a = new LocalAdapter({ agent: 'agent-a', root });
+    const b = new LocalAdapter({ agent: 'agent-b', root });
+    await a.send(createEnvelope({ from: 'agent-a', to: 'agent-b', marker: 'PROGRESS', subject: 'PROJ-1' }));
+    const dir = path.join(root, 'agents', 'agent-b', 'inbox');
+    fs.writeFileSync(path.join(dir, '000000000009.json.tmp'), '{');
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'x');
+    fs.writeFileSync(path.join(dir, '000000000002.json'), '{not json');
+    assert.equal((await b.history({ address: 'agent-b' })).length, 1);
+  });
+
+  it('refuses an agent id or address that could leave the root', async () => {
+    assert.throws(() => new LocalAdapter({ agent: '../evil', root }), (e) => e.code === 'bad_config');
+    const a = new LocalAdapter({ agent: 'agent-a', root });
+    await assert.rejects(a.history({ address: '../agent-b' }), (e) => e.code === 'bad_address');
+    await assert.rejects(a.createRoom({ name: '../x' }), (e) => e.code === 'bad_room_name');
+    await assert.rejects(a.send(createEnvelope({ from: 'agent-a', to: 'agent-b', marker: 'PROGRESS', subject: 'PROJ-1' }), { recipients: ['../x'] }), (e) => e.code === 'bad_address');
+    assert.deepEqual(fs.readdirSync(root).sort(), [], 'nothing was written');
+  });
+
+  it('keeps files private to the owner', async () => {
+    const a = new LocalAdapter({ agent: 'agent-a', root });
+    await a.send(createEnvelope({ from: 'agent-a', to: 'agent-b', marker: 'PROGRESS', subject: 'PROJ-1' }));
+    const file = path.join(root, 'agents', 'agent-b', 'inbox', '000000000001.json');
+    assert.equal(fs.statSync(file).mode & 0o077, 0);
+  });
+});

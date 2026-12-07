@@ -1,0 +1,15 @@
+{
+  "name": "agent-bus",
+  "description": "A local message bus for agents: one envelope, swappable adapters, rooms, a router with allowlist and secret scan, and a watcher that wakes a Claude session only on a new message. No credentials, no network.",
+  "author": {
+    "name": "ryanhelms"
+  },
+  "keywords": [
+    "messaging",
+    "agents",
+    "bus",
+    "coordination",
+    "monitor"
+  ],
+  "license": "MIT"
+}

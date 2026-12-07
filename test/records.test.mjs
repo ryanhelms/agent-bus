@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import { createEnvelope } from '../lib/envelope.mjs';
+import { RecordSink } from '../lib/records.mjs';
+
+let dir;
+let sink;
+const env = (over = {}) => createEnvelope({ from: 'agent-a', to: 'agent-b', marker: 'EVIDENCE', subject: 'PROJ-1', body: 'ran the checks', ...over });
+beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-rec-')); sink = new RecordSink({ dir }); });
+afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+describe('record sink', () => {
+  it('queues a pending JSON record with the comment text and the ticket target', () => {
+    const e = env();
+    const r = sink.write(e);
+    assert.equal(r.queued, true);
+    assert.deepEqual(r.target, { issue: 'PROJ-1' });
+    const [rec] = sink.list('pending');
+    assert.equal(rec.id, e.id);
+    assert.ok(rec.text.startsWith('agent-a: EVIDENCE PROJ-1\nran the checks'));
+    assert.ok(rec.text.endsWith(`bus-id: ${e.id}`));
+  });
+
+  it('writes an envelope id once, in any state', () => {
+    const e = env();
+    assert.equal(sink.write(e).queued, true);
+    assert.deepEqual(sink.write(e), { queued: false, duplicate: true, state: 'pending', id: e.id });
+    sink.claim();
+    assert.equal(sink.write(e).state, 'claimed');
+    sink.done(e.id, { ref: 'comment-1' });
+    assert.equal(sink.write(e).state, 'done');
+    assert.equal(sink.list('pending').length, 0);
+  });
+
+  it('has no target when neither thread nor subject is a ticket key', () => {
+    assert.equal(sink.write(env({ subject: 'plain words', thread: 'misc' })).target, null);
+  });
+
+  it('claims each record once, and finishing needs a claim', () => {
+    const e = env();
+    sink.write(e);
+    assert.equal(sink.claim().length, 1);
+    assert.equal(sink.claim().length, 0);
+    assert.throws(() => sink.done('nope'), (x) => x.code === 'not_claimed');
+    const done = sink.done(e.id, { ref: 'c1' });
+    assert.equal(done.ref, 'c1');
+    assert.equal(sink.done(e.id).status, 'done', 'finishing twice is harmless');
+  });
+
+  it('fail returns the record to the queue, then gives up after five attempts', () => {
+    const e = env();
+    sink.write(e);
+    for (let i = 1; i <= 4; i++) { assert.equal(sink.claim().length, 1); sink.fail(e.id, 'jira down'); assert.equal(sink.list('pending').length, 1); }
+    sink.claim();
+    sink.fail(e.id, 'still down');
+    assert.equal(sink.list('failed').length, 1);
+    assert.equal(sink.list('pending').length, 0);
+  });
+
+  it('skip closes a record without posting', () => {
+    const e = env();
+    sink.write(e);
+    sink.claim();
+    const r = sink.skip(e.id, 'no ticket');
+    assert.equal(r.skipped, true);
+    assert.equal(sink.list('done').length, 1);
+  });
+
+  it('re-claims a claim that went stale', () => {
+    let t = Date.parse('2026-12-07T10:00:00Z');
+    const s = new RecordSink({ dir, now: () => new Date(t) });
+    const e = env();
+    s.write(e);
+    assert.equal(s.claim().length, 1);
+    t += 60_000;
+    assert.equal(s.claim().length, 0);
+    t += 20 * 60_000;
+    assert.equal(s.claim().length, 1);
+  });
+});

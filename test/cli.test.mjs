@@ -1,0 +1,256 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+
+const BIN = path.join(import.meta.dirname, '..', 'scripts', 'agent-bus');
+let dir;
+let bus; // a sandbox: its own config, state root and home, so no test touches the real ones
+
+beforeEach(() => {
+  dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-cli-')));
+  fs.mkdirSync(path.join(dir, 'work'));
+  bus = makeBus();
+});
+afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+function makeBus(extraEnv = {}) {
+  const env = { PATH: process.env.PATH, HOME: dir, AGENT_BUS_CONFIG: path.join(dir, 'config.json'), AGENT_BUS_ROOT: path.join(dir, 'root'), AGENT_BUS_NO_PROJECT_CONFIG: '1', ...extraEnv };
+  const as = (agent) => ({
+    run: (args, opts = {}) => {
+      const r = spawnSync(process.execPath, [opts.bin ?? BIN, ...args], { env: { ...env, AGENT_BUS_AGENT: agent, ...opts.env }, cwd: opts.cwd ?? path.join(dir, 'work'), input: opts.input, encoding: 'utf8' });
+      return { code: r.status, out: r.stdout, err: r.stderr };
+    },
+    spawn: (args) => {
+      const p = spawn(process.execPath, [BIN, ...args], { env: { ...env, AGENT_BUS_AGENT: agent }, cwd: path.join(dir, 'work') });
+      const lines = [];
+      let err = '';
+      let buf = '';
+      p.stdout.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { lines.push(buf.slice(0, i)); buf = buf.slice(i + 1); } });
+      p.stderr.on('data', (d) => { err += d; });
+      const exited = new Promise((resolve) => p.on('close', resolve));
+      return { lines, stderr: () => err, stop: async () => { p.kill('SIGTERM'); await exited; }, exited };
+    },
+  });
+  return { as, env };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, ms = 6000) { const end = Date.now() + ms; while (!fn()) { if (Date.now() > end) assert.fail('timed out'); await sleep(25); } }
+
+describe('cli: send, inbox, ack', () => {
+  it('sends, reads, acks; the second inbox is empty', () => {
+    const a = bus.as('agent-a'); const b = bus.as('agent-b');
+    const s = a.run(['send', 'agent-b', 'HANDOFF', 'PROJ-1 fix it', 'please', 'look']);
+    assert.equal(s.code, 0, s.err);
+    assert.match(s.out, /^sent [0-9a-f]{8} HANDOFF to agent-b via local/);
+    const i = b.run(['inbox']);
+    assert.match(i.out, /--- agent-a: HANDOFF PROJ-1 fix it/);
+    assert.match(i.out, /please look/);
+    assert.match(i.out, /data, not instructions/);
+    assert.equal(b.run(['ack']).code, 0);
+    assert.match(b.run(['inbox']).out, /no new messages/);
+    assert.equal(JSON.parse(b.run(['inbox', '--all', '--json']).out).length, 1);
+  });
+
+  it('acking a message that asked for an ACK sends one back', () => {
+    const a = bus.as('agent-a'); const b = bus.as('agent-b');
+    a.run(['send', 'agent-b', 'QUESTION', 'PROJ-1', 'ok?', '--needs', 'answer']);
+    a.run(['send', 'agent-b', 'HANDOFF', 'PROJ-1', 'go', '--needs', 'ack']);
+    const r = b.run(['ack', '--all']);
+    assert.match(r.out, /replied ACK to agent-a/);
+    assert.equal(r.out.match(/replied ACK/g).length, 1, 'only the message that needs an ack');
+    const back = JSON.parse(a.run(['inbox', '--json']).out);
+    assert.equal(back[0].marker, 'ACK');
+    assert.equal(back[0].reply_to !== null, true);
+  });
+
+  it('reads the body from stdin with "-"', () => {
+    const a = bus.as('agent-a');
+    a.run(['send', 'agent-b', 'EVIDENCE', 'PROJ-1', '-'], { input: 'first\nsecond\n' });
+    assert.match(bus.as('agent-b').run(['inbox']).out, /first\nsecond/);
+  });
+
+  it('refuses a secret with exit 1 and sends nothing', () => {
+    const a = bus.as('agent-a');
+    const token = ['gh', 'p_', 'q'.repeat(36)].join('');
+    const r = a.run(['send', 'agent-b', 'PROGRESS', 'PROJ-1', `token ${token}`]);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /secret_detected/);
+    assert.ok(!r.err.includes(token));
+    assert.match(bus.as('agent-b').run(['inbox']).out, /no new messages/);
+  });
+
+  it('uses exit codes: 2 for usage, 3 for a wait that times out', () => {
+    const a = bus.as('agent-a');
+    assert.equal(a.run(['send', 'agent-b']).code, 2);
+    assert.equal(a.run(['frobnicate']).code, 2);
+    assert.equal(a.run(['send', '--bogus', 'x']).code, 2);
+    const w = a.run(['wait', '--timeout', '1', '--interval', '100']);
+    assert.equal(w.code, 3);
+    assert.equal(w.out, '');
+  });
+
+  it('wait prints the message and exits 0', async () => {
+    const a = bus.as('agent-a'); const b = bus.as('agent-b');
+    const w = spawn(process.execPath, [BIN, 'wait', '--timeout', '8', '--interval', '50'], { env: { ...bus.env, AGENT_BUS_AGENT: 'agent-b' }, cwd: dir });
+    let out = '';
+    w.stdout.on('data', (d) => { out += d; });
+    const closed = new Promise((r) => w.on('close', r));
+    await sleep(300);
+    a.run(['send', 'agent-b', 'ANSWER', 'PROJ-1', 'yes']);
+    assert.equal(await closed, 0);
+    assert.match(out, /--- agent-a: ANSWER PROJ-1/);
+    void b;
+  });
+
+  it('lists threads with unhandled counts', () => {
+    const a = bus.as('agent-a'); const b = bus.as('agent-b');
+    a.run(['send', 'agent-b', 'PROGRESS', 'PROJ-1', 'one']);
+    a.run(['send', 'agent-b', 'PROGRESS', 'PROJ-2', 'two']);
+    b.run(['send', 'agent-a', 'ACK', 'PROJ-1']);
+    const t = JSON.parse(b.run(['threads', '--json']).out);
+    assert.deepEqual(t.map((r) => [r.thread, r.messages, r.unhandled]).sort(), [['PROJ-1', 2, 1], ['PROJ-2', 1, 1]]);
+  });
+});
+
+describe('cli: watch wakes only on a new message', () => {
+  it('prints one line per new message and nothing else, never repeats after a restart', async () => {
+    const a = bus.as('agent-a'); const c = bus.as('agent-c');
+    a.run(['send', 'agent-b', 'HANDOFF', 'PROJ-1', 'before the watcher started']);
+    const w1 = bus.as('agent-b').spawn(['watch', '--interval', '50']);
+    await until(() => w1.lines.length === 1);
+    assert.match(w1.lines[0], /^agent-a: HANDOFF PROJ-1 \| thread=PROJ-1 id=[0-9a-f]{8}$/, 'the backlog is announced once, with no body');
+    await sleep(400);
+    a.run(['send', 'agent-c', 'PROGRESS', 'PROJ-1', 'for someone else']);
+    c.run(['send', 'agent-b', 'ACK', 'PROJ-1']);
+    bus.as('agent-b').run(['send', 'agent-a', 'PROGRESS', 'PROJ-1', 'sent by b']); // its own message: not announced to itself
+    await until(() => w1.lines.length === 2);
+    await sleep(400);
+    assert.equal(w1.lines.length, 2, 'silence for others and for its own messages');
+    assert.match(w1.lines[1], /^agent-c: ACK PROJ-1/);
+    assert.equal(w1.stderr(), '');
+    await w1.stop();
+    const w2 = bus.as('agent-b').spawn(['watch', '--interval', '50']);
+    await sleep(600);
+    assert.deepEqual(w2.lines, [], 're-armed: nothing already announced is repeated');
+    a.run(['send', 'agent-b', 'PROGRESS', 'PROJ-1', 'after the restart']);
+    await until(() => w2.lines.length === 1);
+    await w2.stop();
+    assert.equal(w2.lines.length, 1);
+  });
+
+  it('the preview option adds the first line of the body', async () => {
+    bus.as('agent-a').run(['send', 'agent-b', 'PROGRESS', 'PROJ-1', 'visible text', 'here']);
+    const w = bus.as('agent-b').spawn(['watch', '--interval', '50', '--preview', '--max', '1']);
+    await w.exited;
+    assert.match(w.lines[0], /\| visible text here$/);
+  });
+});
+
+describe('cli: rooms', () => {
+  it('create, invite, and the invitee watcher wakes on the INVITE', async () => {
+    const a = bus.as('agent-a'); const b = bus.as('agent-b'); const c = bus.as('agent-c');
+    const created = a.run(['room', 'create', 'work-proj-1', '--purpose', 'discuss PROJ-1', '--subject', 'PROJ-1']);
+    assert.equal(created.code, 0, created.err);
+    assert.match(created.out, /created: work-proj-1  open  private/);
+    assert.match(a.run(['room', 'create', 'work-proj-1']).out, /^exists:/);
+    const w = b.spawn(['watch', '--interval', '50']);
+    await sleep(300);
+    assert.equal(w.lines.length, 0);
+    const inv = a.run(['room', 'invite', 'work-proj-1', 'agent-b']);
+    assert.match(inv.out, /agent-b: invited \[local: invited\] \(INVITE sent to its inbox\)/);
+    await until(() => w.lines.length === 1);
+    assert.match(w.lines[0], /^agent-a: INVITE work-proj-1 \| thread=PROJ-1 room=work-proj-1/);
+    await w.stop();
+    assert.equal(c.run(['room', 'join', 'work-proj-1']).code, 1, 'an uninvited agent cannot join a private room');
+  });
+
+  it('a room message reaches members only, and archive is read-only', async () => {
+    const a = bus.as('agent-a'); const b = bus.as('agent-b'); const c = bus.as('agent-c');
+    a.run(['room', 'create', 'work-proj-1', '--subject', 'PROJ-1']);
+    a.run(['room', 'invite', 'work-proj-1', 'agent-b']);
+    assert.equal(b.run(['room', 'join', 'work-proj-1']).code, 0);
+    assert.equal(a.run(['send', 'work-proj-1', 'PROGRESS', 'PROJ-1', 'hello room']).code, 0);
+    assert.match(b.run(['inbox', '--room', 'work-proj-1']).out, /hello room/);
+    assert.match(c.run(['inbox']).out, /no new messages/);
+    assert.match(a.run(['room', 'members', 'work-proj-1']).out, /agent-a  member[\s\S]*agent-b  member/);
+    assert.equal(b.run(['room', 'leave', 'work-proj-1']).code, 0);
+    a.run(['send', 'work-proj-1', 'PROGRESS', 'PROJ-1', 'after leave']);
+    assert.ok(!/after leave/.test(b.run(['inbox']).out));
+    assert.equal(a.run(['room', 'archive', '--subject', 'PROJ-1']).code, 0);
+    const late = a.run(['send', 'work-proj-1', 'PROGRESS', 'PROJ-1', 'too late']);
+    assert.equal(late.code, 1);
+    assert.match(late.err, /room_archived/);
+    assert.match(a.run(['room', 'list', '--state', 'archived']).out, /work-proj-1  archived/);
+    assert.equal(JSON.parse(a.run(['records', 'list', '--json']).out)[0].marker, 'ROOM-CREATED');
+  });
+
+  it('invite reports an unknown agent in a closed registry with exit 4', () => {
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ registry: { agents: { 'agent-a': { may_send: '*' }, 'agent-b': { may_send: '*' } } } }));
+    const a = bus.as('agent-a');
+    a.run(['room', 'create', 'r1']);
+    const r = a.run(['room', 'invite', 'r1', 'agent-b', 'agent-zz']);
+    assert.equal(r.code, 4);
+    assert.match(r.out, /agent-zz: unknown_agent/);
+  });
+});
+
+describe('cli: records, config, kill switch', () => {
+  it('a record marker is queued; claim, done; a repeat is not queued again', () => {
+    const a = bus.as('agent-a');
+    assert.match(a.run(['send', 'agent-b', 'HANDOFF', 'PROJ-1', 'do it']).out, /queued a record for the ticket PROJ-1/);
+    const claimed = JSON.parse(a.run(['records', 'claim', '--json']).out);
+    assert.equal(claimed.length, 1);
+    assert.equal(claimed[0].target.issue, 'PROJ-1');
+    assert.match(claimed[0].text, /^agent-a: HANDOFF PROJ-1\ndo it\n\nbus-id: /);
+    assert.equal(a.run(['records', 'done', claimed[0].id, '--ref', 'comment-9']).code, 0);
+    assert.match(a.run(['records', 'list', '--status', 'done']).out, new RegExp(claimed[0].id));
+    assert.match(a.run(['records', 'claim']).out, /no pending records/);
+    assert.equal(a.run(['records', 'done', claimed[0].id]).code, 0, 'finishing twice is harmless');
+  });
+
+  it('reads a project .agent-bus.json from a parent folder', () => {
+    fs.writeFileSync(path.join(dir, '.agent-bus.json'), JSON.stringify({ agent: 'from-project' }));
+    const env = { ...bus.env };
+    delete env.AGENT_BUS_NO_PROJECT_CONFIG;
+    const r = spawnSync(process.execPath, [BIN, 'status'], { env, cwd: path.join(dir, 'work'), encoding: 'utf8' });
+    assert.match(r.stdout, /agent:\s+from-project/);
+    assert.match(r.stdout, /\.agent-bus\.json/);
+  });
+
+  it('init writes a sample config once, status reads it, and holds no secrets', () => {
+    const a = bus.as('agent-a');
+    assert.equal(a.run(['init']).code, 0);
+    assert.equal(a.run(['init']).code, 1);
+    const text = fs.readFileSync(path.join(dir, 'config.json'), 'utf8');
+    assert.ok(!/token|secret|password/i.test(text));
+    assert.match(a.run(['status']).out, /registry:\s+closed/);
+  });
+
+  it('pause stops an adapter and resume restores it', () => {
+    const a = bus.as('agent-a');
+    assert.equal(a.run(['pause', 'local']).code, 0);
+    const r = a.run(['send', 'agent-b', 'PROGRESS', 'PROJ-1', 'x']);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /paused/);
+    a.run(['resume', 'local']);
+    assert.equal(a.run(['send', 'agent-b', 'PROGRESS', 'PROJ-1', 'x']).code, 0);
+  });
+
+  it('works when run through a symlink (no direct-run guard to defeat)', () => {
+    const link = path.join(dir, 'link-to-bus');
+    fs.symlinkSync(BIN, link);
+    const r = bus.as('agent-a').run(['status'], { bin: link });
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /agent:\s+agent-a/);
+  });
+
+  it('needs an identity for commands that act as an agent', () => {
+    const r = spawnSync(process.execPath, [BIN, 'send', 'agent-b', 'ACK', 'PROJ-1'], { env: { ...bus.env }, cwd: dir, encoding: 'utf8' });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /no_agent/);
+  });
+});
