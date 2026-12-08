@@ -35,10 +35,11 @@ Use the Agent Bus `status` tool to check the workspace identity, then `inbox`, `
 | Send | `send <to> <MARKER> <subject> <body...>` (body `-` reads stdin) |
 | Machine line first | add `--key PROJ-1 --state queued\|running\|pass\|fail\|ready\|merged` (and `--pr N`, `--head SHA`, `--asof`/`--re`/`--jira <comment id>`, `--turn <side\|none>`); never type the line by hand |
 | Ask for a reply | add `--needs answer`, or `--needs ack` |
-| Reply | `--reply-to <id>` and the same `--thread` |
-| Read what is new | `inbox` (`--thread T`, `--room R`, `--all`, `--json`) |
+| Reply | `reply <id> <body...>`: same sender, thread and subject, marker ANSWER (`--marker M` for another), and the original is marked handled (`--keep` leaves it open) |
+| Reply by hand | `send … --reply-to <id>`. The thread of the message you answer is kept unless you give `--thread` |
+| Read what is new | `inbox` (`--thread T`, `--room R`, `--all`, `--json`). What needs you comes first. An ANSWER or ACK to a message you sent is closed once shown; `--peek` leaves it open, `--all` shows it again |
 | Mark handled | `ack [id...]` (sends the ACK if the sender asked) |
-| Conversations | `threads` |
+| Conversations | `threads`. With no `--thread`, a new message's thread is the ticket key that starts its subject, or else its whole subject (`timing probe` is thread `timing-probe`) |
 | Rooms | `room create\|invite\|join\|leave\|archive\|list\|members` |
 | Status, kill switch | `status`, `pause <adapter>`, `resume <adapter>` |
 

@@ -53,7 +53,7 @@ it('discovers all tools from both plugin manifests and preserves CLI identity, p
   const direct=cliRun(['send','--submission-id','same-call','reader','PROGRESS','PROJ-1',send.body]);
   assert.equal(direct.code,0);
   assert.equal(direct.value.envelope.from,'sender');
-  const expected=['ack','identity_ensure','identity_join','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_switch','protocol_validate','protocol_versions','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
+  const expected=['ack','identity_ensure','identity_join','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_switch','protocol_validate','protocol_versions','reply','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
   for(const environment of [{CLAUDE_PLUGIN_ROOT:plugin},{}]) {
     const [started, catalog, sent, inbox, denied, injection, conflict]=rpc([
       init,req(2,'tools/list'),call(3,'send',send),call(4,'inbox'),
@@ -74,6 +74,22 @@ it('discovers all tools from both plugin manifests and preserves CLI identity, p
   assert.deepEqual(value(ack).acked,[direct.value.envelope.id]);
   assert.deepEqual(value(after),[]);
   assert.deepEqual(cliRun(['inbox','--all'],{AGENT_BUS_AGENT:'reader'}).value.map(e=>e.id),[direct.value.envelope.id]);
+});
+
+it('send needs no submission ID, and reply answers a message by its ID in the same thread', () => {
+  const [sent]=rpc([call(1,'send',{to:'reader',marker:'PROGRESS',subject:'which route now',body:'tell me'})]);
+  assert.equal(sent.result.isError,false);
+  const first=value(sent).envelope;
+  assert.equal(first.thread,'which-route-now');
+  const [replied,after]=rpc([call(2,'reply',{id:first.id,body:'noted',marker:'ACK'}),call(3,'inbox')],{AGENT_BUS_AGENT:'reader'});
+  assert.equal(replied.result.isError,false);
+  const answer=value(replied);
+  assert.deepEqual([answer.envelope.to,answer.envelope.marker,answer.envelope.subject,answer.envelope.thread,answer.envelope.reply_to],['sender','ACK',first.subject,first.thread,first.id]);
+  assert.deepEqual(answer.acked,[first.id]);
+  assert.deepEqual(value(after),[]);
+  const [back,again]=rpc([call(4,'inbox'),call(5,'inbox')]);
+  assert.deepEqual(value(back).map(m=>[m.marker,m.class,m.closed]),[['ACK','reply',true]]);
+  assert.deepEqual(value(again),[],'an answer to your own message is closed once read');
 });
 
 it('enforces private room visibility from the CLI-backed MCP entry points', () => {

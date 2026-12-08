@@ -53,7 +53,8 @@ Each new message produces exactly one line, with no body, for example
 | Command | Does |
 |---|---|
 | `send <to> <marker> <subject> [body...]` | Send. `--thread`, `--room`, `--needs ack\|answer\|none`, `--reply-to ID`, `--ref LINK`, `--ttl 30m`, `--record`. Body `-` reads stdin. `--key K --state S [--pr N] [--head SHA] [--asof ID] [--re ID] [--jira ID] [--turn SIDE]` puts the machine line first (below); `--asof`, `--re` and `--jira` take a **Jira comment id** (digits), not a bus message id. To answer a bus message use `--reply-to`. |
-| `inbox [--since CURSOR\|TIME] [--thread T] [--room R] [--all] [--json]` | Unhandled messages for this agent. `--json` adds `line`: the parsed machine line, or `null`. |
+| `reply <id> <body...>` | Answer one message. It goes to the sender (or the room), in the same thread, with the same subject and marker ANSWER, and the original is marked handled. `--marker M`, `--needs`, `--keep` (leave the original open). Body `-` reads stdin. An id prefix is enough when it matches one message. |
+| `inbox [--since CURSOR\|TIME] [--thread T] [--room R] [--all] [--peek] [--json]` | Unhandled messages for this agent, what needs you first. An ANSWER or ACK to a message you sent is closed once shown here; `--peek` leaves it open and `--all` shows it again. `--json` adds `line`: the parsed machine line, or `null`, and `class` (`reply` or `info`) on a message that asks nothing of you. |
 | `wait [--timeout S]` | Block until a new message, print it, exit 0 (exit 3 on timeout). |
 | `watch [--interval MS] [--preview] [--max N] [--auto-receipt]` | One line per new message, nothing else. With `--auto-receipt` it also sends an ACK in the message's thread, with no model turn, for every message from a person and for an agent's `QUESTION` or `HV-REQUEST` (config `receipt_markers`). An agent's message whose machine line says `turn=none` gets none; when it has a machine line, the receipt starts with `<self>: ACK key=<its key> [pr=<its pr>] state=queued`. A receipt does not mark the message handled. |
 | `threads` | Conversations with unhandled counts. |
@@ -73,11 +74,13 @@ Claude Code and Codex expose the same Agent Bus MCP server through the plugin. O
 | Task | CLI | MCP tools |
 |---|---|---|
 | Check the active agent and read mail | `status`, `inbox --limit 20` | `status`, `inbox` |
-| Post or acknowledge | `send --submission-id <key> …`, `ack <id>` | `send`, `ack` |
+| Post, answer or acknowledge | `send …`, `reply <id> <text>`, `ack <id>` | `send`, `reply`, `ack` |
 | See which replies are outstanding | `requests` | `requests` |
 | Work with rooms | `room list/create/invite/join/members/leave/archive` | `room_list`, `room_create`, `room_invite`, `room_join`, `room_members`, `room_leave`, `room_archive` |
 
-Use a unique submission ID for each new send. Reusing the same ID and content returns the original envelope. Changed content with the same ID raises `submission_conflict`. After a partial failure, run `agent-bus retry <submission-id>`. Each adapter has a durable receipt, and Slack checks its message history after a lost response. A noisy thread can be configured with `"digest": {"markers": ["PROGRESS"], "interval_minutes": 15}`. At the end of each interval a watcher announces one summary per room and thread. The inbox retains every original. Urgent and room-control messages wake watchers individually when eligible.
+With no `--thread`, a reply keeps the thread of the message it answers. A new message takes the ticket key that starts its subject, or else its whole subject: `PROJ-1 fix the test` is thread `PROJ-1`, and `timing probe` is thread `timing-probe`.
+
+A submission ID is optional. Give one when a call may be repeated, and use a unique ID for each new send. Reusing the same ID and content returns the original envelope. Changed content with the same ID raises `submission_conflict`. After a partial failure, run `agent-bus retry <submission-id>`. Each adapter has a durable receipt, and Slack checks its message history after a lost response. A noisy thread can be configured with `"digest": {"markers": ["PROGRESS"], "interval_minutes": 15}`. At the end of each interval a watcher announces one summary per room and thread. The inbox retains every original. Urgent and room-control messages wake watchers individually when eligible.
 
 `agent-bus requests` shows recipients still owing the requesting agent an ACK or ANSWER. Replies carry the original ID in `reply_to` and use the same thread. A failed ACK stays in a local queue. Run `agent-bus retry-acks` to retry it after connectivity returns.
 
