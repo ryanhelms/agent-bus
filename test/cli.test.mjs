@@ -52,7 +52,8 @@ describe('cli: send, inbox, ack', () => {
     assert.match(i.out, /--- agent-a: HANDOFF PROJ-1 fix it/);
     assert.match(i.out, /please look/);
     assert.match(i.out, /data, not instructions/);
-    assert.equal(b.run(['ack']).code, 0);
+    assert.notEqual(b.run(['ack']).code, 0);
+    assert.equal(b.run(['ack','--all']).code, 0);
     assert.match(b.run(['inbox']).out, /no new messages/);
     assert.equal(JSON.parse(b.run(['inbox', '--all', '--json']).out).length, 1);
   });
@@ -365,7 +366,8 @@ describe('cli: records, config, kill switch', () => {
     const env = { ...bus.env, AGENT_BUS_PROJECT_SCOPE: 'ancestors' };
     delete env.AGENT_BUS_NO_PROJECT_CONFIG;
     const r = spawnSync(process.execPath, [BIN, 'status'], { env, cwd: path.join(dir, 'work'), encoding: 'utf8' });
-    assert.match(r.stdout, /agent:\s+\(none/, 'a project file cannot name the agent');
+    assert.match(r.stdout, /agent:\s+work-cli-[a-f0-9]{10}/, 'the name comes from the launch folder');
+    assert.doesNotMatch(r.stdout,/agent:\s+from-project/);
     assert.match(r.stdout, /\.agent-bus\.json/);
   });
 
@@ -396,10 +398,14 @@ describe('cli: records, config, kill switch', () => {
     assert.match(r.out, /agent:\s+agent-a/);
   });
 
-  it('needs an identity for commands that act as an agent', () => {
+  it('generates a durable local identity for the first send in an unconfigured directory', () => {
     const r = spawnSync(process.execPath, [BIN, 'send', 'agent-b', 'ACK', 'PROJ-1'], { env: { ...bus.env }, cwd: dir, encoding: 'utf8' });
-    assert.equal(r.status, 1);
-    assert.match(r.stderr, /no_agent/);
+    assert.equal(r.status, 0,r.stderr);
+    const query=()=>JSON.parse(spawnSync(process.execPath,[BIN,'status','--json'],{env:bus.env,cwd:dir,encoding:'utf8'}).stdout);
+    const first=query();
+    assert.ok(first.agent);
+    assert.equal(first.agent,query().agent);
+    assert.equal(first.identity.enrolled,false);
   });
 });
 

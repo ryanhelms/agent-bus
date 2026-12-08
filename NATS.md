@@ -62,16 +62,24 @@ Use separate broker identities for the messaging authority and each agent. For t
 | Identity | Publish | Subscribe |
 | --- | --- | --- |
 | Alice, messaging | `bus.rpc.616c696365` | `bus.reply.616c696365.*`, `bus.wake.616c696365` |
-| Authority | Dedicated stream `ABUS_bus` management and reads, `bus.events`, `bus.reply.>`, `bus.wake.>` | `bus.rpc.*` and its own reply inbox |
+| Authority | Dedicated `ABUS_bus` and `ABNONCE_bus` stream management and reads, `bus.events`, `bus.nonces.*`, `bus.reply.>`, `bus.wake.>` | `bus.rpc.*` and its own reply inbox |
 | Mailbox owner | `$KV.<own-bucket>.>`, `$JS.API.STREAM.INFO.KV_<own-bucket>`, `$JS.API.STREAM.MSG.GET.KV_<own-bucket>`, `$JS.API.DIRECT.GET.KV_<own-bucket>.>` | `<own-inbox-prefix>.>` |
 
 Grant the authority only its namespace and stream. Ordinary messaging clients have no direct access to that stream, authority RPCs for other senders, or other agents' reply subjects. On shared infrastructure use preprovisioned resources and set `provision` to `false` in ordinary clients. The first authority startup with `provision: true` creates the immutable file-backed event stream. Keep that stream's history intact and monitor disk usage. Limit broker resource creation to the operator.
 
 An operator can create the exact mailbox and record queue bucket names with the command below. Use the same bucket base in the clients' configuration. Set a unique `mailbox.inbox_prefix` for each scoped mailbox login. The records bucket is shared across ticket workers. Grant read or write access to it only to the agents with that responsibility.
 
-```sh
+~~~sh
 agent-bus nats provision-mailbox --agent alice
-```
+~~~
+
+## Session credentials and protocol activation
+
+Named sessions use their enrolled principal's broker subjects. Each request signs its operation, endpoint, input, reply subject and an ephemeral NATS Curve response key. The authority reads the shared identity directory, verifies the enrolled device and live session lease, and seals the reply to that key. Other sessions sharing the broker login can receive the encrypted bytes. Their own keys cannot open the reply. Each request reserves its nonce once across authority replicas. The nonce stream `ABNONCE_bus` has subject `bus.nonces.*`, file storage, limits retention, `discard:new`, a 90-second maximum age, and denied delete/purge. Disable stream rollup, per-message TTL, mirrors and sources. A provisioning authority creates this stream on its first signed session request.
+
+Upgrade all messaging authorities before activating a new protocol. The publisher needs read and append access to every configured messaging journal as well as its signing key. The same JetStream sequence orders each protocol barrier, new message, and room mutation. A publisher that stops after installing a barrier can resume the signed change. During recovery, the service still returns history and existing delivery receipts. A request supplying new recipients needs the active revision. [Protocol configuration and recovery](PROTOCOL.md)
+
+NATS identifies historical deliveries by journal order. Slack and local files use their own admission times for older unversioned messages. A mapped Slack person's message uses the later of its Slack post and edit times. On the local adapter an explicitly configured person can bind an account using `registry.agents.<person>.identities.local` with a value such as `uid:501`. Every process with that operating-system identity shares its trust. Local history uses the latest file change and recorded transport time. Keep system clocks synchronized near cutover. Copying or editing a legacy file can change the evidence for its original admission.
 
 Each mailbox has its own bucket and revision-checked updates. Retries keep the original message ID and delivery receipts after a broker or agent restart. A new mailbox backend starts with its own state. Keep an existing deployment on its current backend until its pending deliveries are settled or migrated.
 

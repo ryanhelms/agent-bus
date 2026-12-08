@@ -96,7 +96,7 @@ suite('NATS private rooms, replay, and scoped accounts',()=>{
         agent:actor,routes:['nats'],adapters:{nats:{...f.configs,type:'nats'}},
         rooms:{adapters:['nats'],private_by_default:true,admins:['agent-d']},
       }));
-      const opts={cwd:home,env:{...process.env,...f.envFor(actor),HOME:home,AGENT_BUS_CONFIG:config,AGENT_BUS_ROOT:sharedRoot ?? path.join(home,'state')}};
+      const opts={cwd:home,env:{...process.env,...f.envFor(actor),HOME:home,AGENT_BUS_HOST:'cli',AGENT_BUS_SESSION_ID:'',AGENT_BUS_CONFIG:config,AGENT_BUS_ROOT:sharedRoot ?? path.join(home,'state')}};
       try {return JSON.parse((await promisify(execFile)(process.execPath,[cli,'--json',...args],opts)).stdout);}
       catch(e) {const failure=JSON.parse(e.stdout);throw Object.assign(Error(failure.message),{code:failure.code});}
     };

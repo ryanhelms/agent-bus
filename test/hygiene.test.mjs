@@ -49,7 +49,7 @@ describe('plugin hygiene', () => {
       let source = fs.readFileSync(f, 'utf8');
       if (f === path.join(ROOT, 'lib', 'vendor', 'nats-sdk.mjs')) {
         // These two assignments in the pinned upstream source obtain a token at runtime.
-        assert.equal(createHash('sha256').update(source).digest('hex'), 'fc2d7fa5caf3c6e405480908eae65542bf4a883170aab50e168c3822ab95d57a');
+        assert.equal(createHash('sha256').update(source).digest('hex'), 'd284fb01be1eef6462a91520a7e3635c2c0de800b8023d65c061a8515808e21c');
         source = source.replace(['const token', 'this.getToken(m);'].join(' = '), '').replace(['this.token', 'randomToken();'].join(' = '), '');
       }
       const hits = scan(source);

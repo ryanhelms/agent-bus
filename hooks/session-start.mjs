@@ -1,0 +1,43 @@
+import fs from 'node:fs';
+import {run} from '../lib/cli.mjs';
+
+// A startup event names a session. Trusted user configuration determines its
+// principal and bus. No transcript, prompts or repository config are published.
+let body='',size=0;
+const context=additionalContext=>console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'SessionStart',additionalContext}}));
+let failure='startup_input';
+try{
+  for await(const chunk of process.stdin){size+=chunk.length;if(size>65536)throw Error('large hook input');body+=chunk;}
+  const event=JSON.parse(body),host=process.argv[2];
+  if(!['claude','codex'].includes(host)||event.hook_event_name!=='SessionStart')throw Error('unsupported hook');
+  const session=event.session_id??event.thread_id;
+  if(typeof session!=='string'||!session.length||session.length>256)throw Error('missing session ID');
+  const cwd=typeof event.cwd==='string'?event.cwd:process.cwd();
+  const title=event.session_title??event.session_name??event.thread_title;
+  const args=['--json','identity','--host',host,'--session',session];
+  if(typeof title==='string'&&title.trim()&&title.length<=256)args.push('--title',title);
+  if(typeof event.repository_name==='string' && event.repository_name.length<=256)args.push('--repository',event.repository_name);
+  args.push('--','ensure');
+  let out='';
+  const code=await run(args,{cwd,env:{...process.env,AGENT_BUS_STARTUP_HOOK:'1'},io:{out:s=>out+=s,err:()=>{}}});
+  if(code!==0){
+    let reported;
+    try{reported=JSON.parse(out).code;}catch{}
+    failure=typeof reported==='string' && /^[a-z][a-z0-9_]{0,47}$/.test(reported)?reported:'registration_failed';
+    throw Error();
+  }
+  const id=JSON.parse(out);
+  // Claude uses this file for future Bash calls. Accept only an opaque host
+  // session ID in shell syntax; export no subject, user path or binding key.
+  if(host==='claude'&&process.env.CLAUDE_ENV_FILE&&/^[A-Za-z0-9._:-]{1,256}$/.test(session)){
+    fs.appendFileSync(process.env.CLAUDE_ENV_FILE,"\nexport AGENT_BUS_HOST=claude\nexport AGENT_BUS_SESSION_ID='"+session+"'\n");
+  }
+  const protocol=id.protocol_revision?'\nAgent Bus protocol revision: '+id.protocol_revision+(id.protocol_instructions?'\n'+id.protocol_instructions:''):'';
+  const note=id.needs_name?' A name collision requires agent-bus identity rename <name>.':
+    !id.online?' The identity directory is offline. Retry agent-bus identity ensure after reconnection.':
+    !id.writable?' Another connection holds the session lease. Reconnect before using the bus.':'';
+  context('Agent Bus session address: '+id.address+'.'+note+protocol);
+}catch{
+  // Forward only a bounded diagnostic code, never a path, key or unverified instructions.
+  context('Agent Bus startup failed ('+failure+'). Verified bus instructions are unavailable. Run agent-bus identity ensure or identity_ensure before using the bus.');
+}

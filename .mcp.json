@@ -6,10 +6,20 @@
       "args": [
         "-e",
         "// Inline in the host manifest so the CLI keeps the caller's working directory.\n// Only code matching the installed manifest may start the stdio server.\nconst fs = require('node:fs');\nconst path = require('node:path');\nconst os = require('node:os');\nconst crypto = require('node:crypto');\nconst { spawn } = require('node:child_process');\nconst [version, pin] = process.argv.slice(1);\n\nfunction verified(root) {\n  if (!root || !path.isAbsolute(root)) return false;\n  try {\n    const hash = crypto.createHash('sha256');\n    function walk(dir) {\n      return fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap(entry => {\n        const name = dir + '/' + entry.name;\n        return entry.isDirectory() ? walk(name) : [name];\n      });\n    }\n    const files = ['scripts/agent-bus', ...walk('lib').filter(file => file.endsWith('.mjs'))];\n    for (const file of files.sort()) {\n      hash.update(file + '\\0').update(fs.readFileSync(path.join(root, file))).update('\\0');\n    }\n    return hash.digest('hex') === pin;\n  } catch { return false; }\n}\n\nfunction installedRoot() {\n  const provided = [process.env.AGENT_BUS_PLUGIN_ROOT, process.env.CLAUDE_PLUGIN_ROOT,\n    process.env.CODEX_PLUGIN_ROOT, process.env.PLUGIN_ROOT].find(verified);\n  if (provided) return provided;\n  const homes = [\n    process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),\n    process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')\n  ];\n  for (const home of homes) {\n    const cache = path.join(home, 'plugins', 'cache');\n    let marketplaces;\n    try { marketplaces = fs.readdirSync(cache); }\n    catch (err) { if (err.code === 'ENOENT' || err.code === 'EACCES') continue; throw err; }\n    for (const market of marketplaces) {\n      const plugin = path.join(cache, market, 'agent-bus', version);\n      if (verified(plugin)) return plugin;\n    }\n  }\n}\n\nconst root = installedRoot();\nif (!root) {\n  console.error('Install the matching Agent Bus plugin or set AGENT_BUS_PLUGIN_ROOT to its absolute directory.');\n  process.exit(1);\n}\nconst entry = path.join(root, 'scripts', 'agent-bus');\nif (process.platform !== 'win32' && typeof process.execve === 'function') {\n  process.execve(process.execPath, [process.execPath, entry, 'mcp'], process.env);\n}\nconst child = spawn(process.execPath, [entry, 'mcp'], { stdio: 'inherit', windowsHide: true });\nchild.on('exit', code => { process.exitCode = code ?? 1; });\nchild.on('error', () => { process.exitCode = 1; });\nfor (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => child.kill(sig));\n",
-        "0.3.0",
-        "5d611a311a5c81cb6787336954b3ef263ee40a703e655a2050bbc3ef8fd632a7"
+        "0.4.0",
+        "713bd278a63900283d0bfa6264d84bad864365ff6ec7e66827d8c4e94ec0e393"
       ],
       "env_vars": [
+        "AGENT_BUS_HOST",
+        "AGENT_BUS_SESSION_ID",
+        "AGENT_BUS_SESSION_TITLE",
+        "AGENT_BUS_REPOSITORY",
+        "AGENT_BUS_CONNECTION_ID",
+        "CODEX_HOME",
+        "CODEX_THREAD_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_NAME",
         "AGENT_BUS_AGENT",
         "AGENT_BUS_CONFIG",
         "AGENT_BUS_ROOT",

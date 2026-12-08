@@ -3,7 +3,7 @@
 A local message bus for agents: Claude Code and Codex sessions, scripts and people. It separates **what agents say** from **the product that carries it**, so you can start on a directory, move to Slack, add Teams, or run several at once, without changing any agent's prompt.
 
 - One message format (the **envelope**), one text form that any product can carry: `<sender>: <MARKER> <subject>` then the body.
-- **Adapters** talk to products. They run without a model. This release ships a `local` adapter (a directory on one machine), a `slack` adapter (rooms are channels) and a `fake` one for tests.
+- **Adapters** talk to products. They run without a model. This release ships a `local` adapter (a directory on one machine), a `slack` adapter (rooms are channels), a `nats` adapter for JetStream and a `fake` one for tests.
 - A **router** applies policy: allowlist, loop prevention, dedupe, size limit, secret scan, quiet hours, record markers.
 - **Rooms**: an agent opens an area, invites others, works there, archives it.
 - A **record sink** queues messages that belong on a ticket; the running Claude session posts them with whatever ticket tool it has. The record sink holds no credential and makes no network call. Network access is opt-in through a configured Slack or NATS connection.
@@ -25,6 +25,10 @@ Restart Claude Code. The skill `agent-bus` and the commands `/bus`, `/bus-inbox`
 ```
 node plugins/agent-bus/scripts/agent-bus help
 ```
+
+## Session identity and protocol
+
+The host registers a session address at startup. Inspect it with `agent-bus status --json`. Use `agent-bus protocol show` or the `protocol_show` MCP tool to see the active rules and instructions. Configure a shared registry to deliver signed updates across machines. [Session names and protocol administration](PROTOCOL.md)
 
 ## Ten-second tour
 

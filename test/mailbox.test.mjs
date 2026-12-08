@@ -211,3 +211,19 @@ test('an expired outbox writer cannot overwrite a recovered journal or release a
   await assert.rejects(first, {code:'stale_lease'});
   assert.deepEqual((await box.get('opaque')).destinations.local,{confirmed:true});
 });
+
+test('sessions open their enrolled principal bucket and isolate floors, receipts and submission lists',async t=>{
+  const {ctx,config,mem}=mailboxFixture(t);
+  const get=mailbox=>ctx('alice',{identity:{principal:'alice',mailbox}});
+  const a=get('draft-one'),a2=get('draft-one'),b=get('draft-two');
+  await a.state.markHandled('draft-one','message-one','ack');
+  assert.equal(await a2.state.isHandled('draft-one','message-one'),true);
+  assert.equal(await b.state.isHandled('draft-two','message-one'),false);
+  await a.state.advanceFloor('draft-one','local',undefined,'cursor-one');
+  assert.ok(await a2.state.floor('draft-one','local'));
+  assert.notEqual(await b.state.floor('draft-two','local'),'cursor-one');
+  await a.state.outbox('draft-one').submit('submission-one',{}, {id:'message-one'},[],async r=>r);
+  assert.equal((await a2.state.outbox('draft-one').list()).length,1);
+  assert.equal((await b.state.outbox('draft-two').list()).length,0);
+  assert.deepEqual([...new Set(mem.opens.map(x=>x.name))],[mailboxBuckets(config.mailbox,'alice').mailbox]);
+});

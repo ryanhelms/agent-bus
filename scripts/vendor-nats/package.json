@@ -2,10 +2,13 @@
   "name": "agent-bus-nats-build",
   "version": "1.0.0",
   "private": true,
-  "scripts": {"build": "node build.mjs"},
+  "scripts": {
+    "build": "node build.mjs"
+  },
   "devDependencies": {
     "@nats-io/jetstream": "3.5.0",
     "@nats-io/kv": "3.5.0",
+    "@nats-io/nkeys": "2.1.0",
     "@nats-io/transport-node": "3.5.0",
     "esbuild": "0.28.2"
   }

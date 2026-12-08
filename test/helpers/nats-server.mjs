@@ -62,20 +62,20 @@ export async function natsFixture() {
   async function stopBroker() {
     if (proc) {proc.kill('SIGTERM');await exited;proc=undefined;}
   }
-  async function startReplica() {
+  async function startReplica(busConfig,protocol) {
     const controller=new AbortController();
     let ready;
     const started=new Promise(resolve=>{ready=resolve;});
-    const running=serveNatsAuthority({config:{...configs,provision:true,admins:['agent-d']},env:envFor('authority'),signal:controller.signal,onReady:ready});
+    const running=serveNatsAuthority({config:{...configs,provision:true,admins:['agent-d']},busConfig,protocol,env:envFor('authority'),signal:controller.signal,onReady:ready});
     await Promise.race([started,running.then(()=>{throw Error('authority stopped before startup');})]);
     return {controller,running};
   }
-  async function startAuthority() {
-    const primary=await startReplica();
+  async function startAuthority(busConfig,protocol) {
+    const primary=await startReplica(busConfig,protocol);
     control=primary.controller;
     served=primary.running;
   }
-  async function addReplica() {replicas.push(await startReplica());}
+  async function addReplica(busConfig,protocol) {replicas.push(await startReplica(busConfig,protocol));}
   async function stopAuthority() {
     for (const replica of replicas.splice(0)) {replica.controller.abort();await replica.running;}
     if (control) {control.abort();try {await served;} finally {control=undefined;}}

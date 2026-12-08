@@ -88,3 +88,20 @@ A new agent gets its credentials with `enroll request --to <approver>`, never by
 ## When something looks wrong
 
 `status` shows the config files, the routes, paused adapters and queue sizes. `inbox` prints a line on stderr when messages were refused, with the reason (`identity_mismatch`, `not_allowed`, `not_member`, `expired`, ...). Exit codes: 0 ok, 1 error, 2 usage, 3 wait timed out, 4 partly done.
+
+## Session addresses
+
+Run `agent-bus identity ensure --json` or the `identity_ensure` tool to see this chat’s durable address, display alias, configured principal, lease status and collision policy. Claude Code and Codex use a SessionStart hook. Review the installed hook in the host when required. Codex may run SessionStart at the first turn. For a named Codex chat, the plugin can use that exact thread’s entry in the host’s title index. A startup failure reports a diagnostic code. Retry `identity ensure` before using the bus. A resumed session keeps its address. A supplied chat title names it, followed by the repository or launch folder and host when no title is available. Plain CLI commands in one directory reuse the same binding. An integration can provide `AGENT_BUS_HOST` and `AGENT_BUS_SESSION_ID` when its host omits the session metadata. Keep both stable for the lifetime of the chat.
+
+The trusted user setting `identity.collision_policy` accepts `separate` (default), `shared` or `ask` for new sessions. Resolve an alias with `identity lookup NAME`. Use a full address when lookup reports alternatives. Use `identity rename NAME` when a name is requested, and `identity join NAME` only when deliberately joining an authorized shared mailbox. A display title confers no enrollment or room grants. Acknowledge a handled message by its ID. Shared sessions claim each delivery once. In protocol coverage, `lease_active` means its authorized session registration has an unexpired lease. A connected socket is not required.
+
+A private absolute `identity.directory` can point to a pre-existing shared filesystem with atomic hard-link support. The NATS form takes `{"type":"nats","bucket":"AGENT_BUS_IDENTITIES"}` and the trusted JetStream connection settings. Use `identity status` to inspect the device fingerprint. Register trusted remote fingerprints under `registry.agents.<principal>.identity_devices` before granting a remote session that principal’s permissions. On disconnect the local binding remains available. Shared claims and alias lookup require the authoritative directory.
+
+To explicitly resume a session on another device, use `identity export-binding /absolute/private/file`, transfer that private file securely, then run `identity import-binding /absolute/private/file` as the same configured principal on the receiving device. The binding contains a session signing key. Keep it outside chat and source control. `identity takeover` obtains the writable lease when another live connection still holds it.
+
+
+## Protocol updates
+
+Use `protocol_show` or `agent-bus protocol show` to read the active signed coordination instructions. On `protocol_context_required`, call `protocol_reload`, read the instructions returned to this session and retry the intended operation. A chat message with the marker `PROTOCOL CHANGE` may announce a change. Obtain the active instructions from the verified registry.
+
+To edit an authorized team protocol, fetch its current revision, edit the complete bundle, validate it with `protocol_validate` and publish with `protocol_publish` using that expected revision. Use `protocol_status` with `agents: true` to inspect adoption. [Protocol administration](../../PROTOCOL.md)
