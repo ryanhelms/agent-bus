@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: The MCP manifest matches the runtime
+        run: node scripts/build-mcp-manifest.mjs --check
+      - name: Tests (NATS tests skip without a nats-server binary)
+        run: npm test
+      - run: npm install -g @anthropic-ai/claude-code@2.1.339
+      - run: claude plugin validate --strict .

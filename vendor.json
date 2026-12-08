@@ -1,0 +1,23 @@
+{
+  "$comment": "Read by ryanhelms/marketplace's vendor workflow: test here, then copy the output paths to the marketplace's plugins/agent-bus/. keepVersion: the launcher in .mcp.json pins this version and a digest of the runtime, so plugin.json keeps its version. test/ is not shipped.",
+  "enabled": true,
+  "keepVersion": true,
+  "test": "node scripts/build-mcp-manifest.mjs --check && npm test",
+  "output": [
+    ".claude-plugin",
+    ".codex-plugin",
+    ".mcp.json",
+    "commands",
+    "deploy",
+    "hooks",
+    "lib",
+    "scripts",
+    "skills",
+    "LICENSE",
+    "NATS.md",
+    "PROTOCOL.md",
+    "PROTOCOL-STORAGE.md",
+    "README.md",
+    "package.json"
+  ]
+}

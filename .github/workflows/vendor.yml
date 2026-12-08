@@ -1,0 +1,20 @@
+# Vendors agent-bus into ryanhelms/marketplace when its version changes, through
+# the marketplace's shared workflow. Needs the MARKETPLACE_TOKEN secret.
+name: vendor
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  vendor:
+    uses: ryanhelms/marketplace/.github/workflows/vendor.yml@main
+    with:
+      plugin-path: .
+    secrets:
+      marketplace-token: ${{ secrets.MARKETPLACE_TOKEN }}

@@ -23,7 +23,7 @@ claude plugin install agent-bus@ryanhelms
 Restart Claude Code. The skill `agent-bus` and the commands `/bus`, `/bus-inbox`, `/bus-watch` and `/bus-room` become available. You can also run the command line directly:
 
 ```
-node plugins/agent-bus/scripts/agent-bus help
+node scripts/agent-bus help   # from a checkout of this repository
 ```
 
 ## Session identity and protocol
@@ -660,8 +660,7 @@ A registry backend extends `ProtocolStore` and a compile source extends `Protoco
 ## Development
 
 ```
-cd plugins/agent-bus
-node --test test/*.test.mjs
+npm test
 claude plugin validate . --strict
 ```
 
