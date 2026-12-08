@@ -1,0 +1,33 @@
+# One NATS broker with JetStream, and the messaging authority, for a shared Agent Bus.
+# Before the first start: make certificates, render nats-server.conf, and create broker.env (see README.md).
+services:
+  broker:
+    image: nats:2-alpine
+    command: ["-c", "/etc/nats/nats-server.conf"]
+    env_file: broker.env            # NATS_PASS_<LOGIN>=... for each login; keep this file private
+    ports:
+      - "${NATS_BIND:?set NATS_BIND to the host's tailnet address}:4222:4222"
+    volumes:
+      - ./nats-server.conf:/etc/nats/nats-server.conf:ro
+      - ./certs/server.pem:/certs/server.pem:ro
+      - ./certs/server.key:/certs/server.key:ro
+      - jetstream:/data
+    restart: unless-stopped
+  authority:
+    image: node:22-alpine
+    working_dir: /plugin
+    command: ["node", "scripts/agent-bus", "nats", "serve", "nats"]
+    depends_on: [broker]
+    env_file: authority.env         # AUTHORITY_NATS_PASSWORD=... only
+    environment:
+      AGENT_BUS_CONFIG: /config/agent-bus.json
+      AGENT_BUS_ROOT: /state
+    volumes:
+      - ../..:/plugin:ro
+      - ./authority-config:/config:ro
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - authority-state:/state
+    restart: unless-stopped
+volumes:
+  jetstream:
+  authority-state:

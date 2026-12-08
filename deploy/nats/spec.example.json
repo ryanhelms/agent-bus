@@ -1,0 +1,8 @@
+{
+  "namespace": "bus",
+  "tls": { "cert_file": "/certs/server.pem", "key_file": "/certs/server.key" },
+  "people": [
+    { "login": "alice", "agents": ["alice"], "publisher": true },
+    { "login": "bob", "agents": ["bob"] }
+  ]
+}

@@ -15,7 +15,7 @@ export const binary = process.env.AGENT_BUS_NATS_SERVER;
 export const actorNames = ['agent-a','agent-b','agent-c','agent-d'];
 const password = () => randomBytes(24).toString('hex');
 
-async function freePort() {
+export async function freePort() {
   const server=net.createServer();
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
@@ -112,4 +112,18 @@ export async function startJetStreamServer({users}={}) {
     servers:['nats://127.0.0.1:'+port],
     async stop() {proc.kill('SIGTERM');await exited;fs.rmSync(root,{recursive:true,force:true});},
   };
+}
+
+/** Start nats-server on a ready-made config file with extra environment variables (for `$VAR` passwords). */
+export async function startBrokerOnConfig(file,env={}) {
+  const proc=spawn(binary,['-c',file],{stdio:['ignore','ignore','pipe'],env:{...process.env,...env}});
+  const exited=once(proc,'exit');
+  let log='';
+  await new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(Error('test broker did not report ready: '+log)),6000);
+    proc.stderr.on('data',chunk=>{log+=chunk;if (chunk.toString().includes('Server is ready')) {clearTimeout(timer);resolve();}});
+    proc.once('exit',()=>{clearTimeout(timer);reject(Error('test broker stopped: '+log));});
+    proc.once('error',err=>{clearTimeout(timer);reject(err);});
+  });
+  return {async stop() {proc.kill('SIGTERM');await exited;}};
 }

@@ -54,9 +54,11 @@ agent-bus send --needs ack --fields '{"reviewer":"review-team"}' review-team HAN
 
 Fields support strings, booleans, integers and optional enumerations. Rules may require envelope properties, typed fields or parsed machine-line fields such as `machine.key` and `machine.state`. A rule may restrict permitted machine states and the reply obligation. An agent still needs permission for the recipient and marker. Enrollment and room administration keep their own access checks. Protocol bundles contain data and prose. The router directly enforces the declarative rules.
 
-## Publish a protocol from a wiki page
+## Import a protocol from a wiki page, and back it up to one
 
-`protocol compile` builds a bundle from a page that a session has already read. It does not fetch the page, holds no wiki credential and publishes nothing. A session reads the page with its own access (for Confluence, the Atlassian connector) and passes the text in.
+The registry is the source of truth for the rules. A wiki page is an import source and a backup copy, and editing the page changes nothing until a new revision is published.
+
+`protocol compile` imports a page: it builds a bundle from a page that a session has already read, usually once to seed the registry. It does not fetch the page, holds no wiki credential and publishes nothing. A session reads the page with its own access (for Confluence, the Atlassian connector) and passes the text in.
 
 ```sh
 agent-bus protocol compile --url https://wiki.example.test/wiki/spaces/TEAM/pages/42/Team+rules \
@@ -79,6 +81,9 @@ The MCP tool `protocol_compile` takes `url`, `page_version`, `title` and `markdo
 **What the page becomes.** The page text is the bundle's `instructions`, up to 96 KiB. The router enforces only what a rules block declares. Put one block on the page under a heading named "Agent Bus rules", or in a code block whose language is `agent-bus-protocol`. It is removed from the instructions.
 
 ````markdown
+
+`protocol export` is the reverse. It prints the active revision as page text with a header naming the revision, sequence and digest, then the instructions and the rules block. A session writes that text to a backup page with its own wiki access. `protocol compile` on that page gives back the same bundle, so the copy can restore the registry if its storage is lost. Export holds no wiki credential and writes nothing itself.
+
 ## Agent Bus rules
 
 ```json
