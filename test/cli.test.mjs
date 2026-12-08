@@ -176,6 +176,23 @@ describe('cli: watch --auto-receipt', () => {
     assert.equal(JSON.parse(a.run(['inbox', '--all', '--json']).out).filter((m) => m.marker === 'ACK').length, 1);
   });
 
+  it('a receipt carries the key of the original in a machine line, and turn=none gets no receipt', async () => {
+    const a = bus.as('agent-a'); const b = bus.as('agent-b');
+    a.run(['send', 'agent-b', 'QUESTION', 'PROJ-7 which head?', 'which?', '--thread', 'PROJ-7', '--needs', 'answer', '--key', 'PROJ-7', '--pr', '12', '--head', '0123456789abcdef', '--state', 'queued']);
+    a.run(['send', 'agent-b', 'QUESTION', 'PROJ-8 fyi', 'nothing owed', '--thread', 'PROJ-8', '--needs', 'answer', '--key', 'PROJ-8', '--state', 'ready', '--turn', 'none']);
+    a.run(['send', 'agent-b', 'QUESTION', 'PROJ-9 prose', 'no machine line', '--thread', 'PROJ-9', '--needs', 'answer']);
+    const w = b.spawn(['watch', '--interval', '50', '--auto-receipt']);
+    await until(() => w.lines.length === 3);
+    await sleep(400);
+    await w.stop();
+    const acks = JSON.parse(a.run(['inbox', '--all', '--json']).out).filter((m) => m.marker === 'ACK');
+    assert.deepEqual(acks.map((m) => m.thread).sort(), ['PROJ-7', 'PROJ-9'], 'no receipt for turn=none');
+    const k = acks.find((m) => m.thread === 'PROJ-7');
+    assert.match(k.body, /^agent-b: ACK key=PROJ-7 pr=12 state=queued\n\nReceipt only/);
+    assert.deepEqual(k.line, { sender: 'agent-b', marker: 'ACK', key: 'PROJ-7', pr: 12, head: null, state: 'queued', extra: {} });
+    assert.match(acks.find((m) => m.thread === 'PROJ-9').body, /^Receipt only/);
+  });
+
   it('without the flag a watcher sends nothing', async () => {
     const a = bus.as('agent-a');
     a.run(['send', 'agent-b', 'QUESTION', 'PROJ-1 which one?', '--needs', 'answer']);

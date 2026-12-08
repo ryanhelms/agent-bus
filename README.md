@@ -49,7 +49,7 @@ Each new message produces exactly one line, with no body, for example
 | `send <to> <marker> <subject> [body...]` | Send. `--thread`, `--room`, `--needs ack\|answer\|none`, `--reply-to ID`, `--ref LINK`, `--ttl 30m`, `--record`. Body `-` reads stdin. `--key K --state S [--pr N] [--head SHA] [--asof ID] [--re ID] [--jira ID] [--turn SIDE]` puts the machine line first (below). |
 | `inbox [--since CURSOR\|TIME] [--thread T] [--room R] [--all] [--json]` | Unhandled messages for this agent. `--json` adds `line`: the parsed machine line, or `null`. |
 | `wait [--timeout S]` | Block until a new message, print it, exit 0 (exit 3 on timeout). |
-| `watch [--interval MS] [--preview] [--max N] [--auto-receipt]` | One line per new message, nothing else. With `--auto-receipt` it also sends an ACK in the message's thread, with no model turn, for every message from a person and for an agent's `QUESTION` or `HV-REQUEST` (config `receipt_markers`). A receipt does not mark the message handled. |
+| `watch [--interval MS] [--preview] [--max N] [--auto-receipt]` | One line per new message, nothing else. With `--auto-receipt` it also sends an ACK in the message's thread, with no model turn, for every message from a person and for an agent's `QUESTION` or `HV-REQUEST` (config `receipt_markers`). An agent's message whose machine line says `turn=none` gets none; when it has a machine line, the receipt starts with `<self>: ACK key=<its key> [pr=<its pr>] state=queued`. A receipt does not mark the message handled. |
 | `threads` | Conversations with unhandled counts. |
 | `ack [ID...] [--all] [--no-reply]` | Mark handled; sends an ACK when the sender asked for one. |
 | `room create\|invite\|join\|leave\|archive\|list\|members` | Rooms (below). |
@@ -72,7 +72,7 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 wait timed out, 4 done in part (some invit
 | `subject`, `body` | The work item; plain text. |
 | `refs`, `reply_to`, `needs` | Links; the id answered; `ack`, `answer` or `none`. |
 | `ts`, `ttl`, `via` | Time sent; seconds it stays useful; the adapters it has crossed (loop prevention). |
-| `v` | Optional: the sender's plugin version, the 12-character commit its copy was installed from (the install directory's name; `AGENT_BUS_VERSION` overrides it). Absent when unknown, as from a source checkout. A reader whose own version differs gets a warning on standard error from `inbox`, a `version` note in `inbox --json` and a `v=... (yours ...)` tag in the text form; a message is never refused for it. `status` prints this copy's version. |
+| `v` | Optional: the sender's plugin version, 12 characters of a commit: `AGENT_BUS_VERSION` if set (`none` turns it off), else the install directory's name when it is a commit, else the HEAD commit of the git checkout the plugin runs from (such as the marketplace clone a PATH link points into), read from `.git` without running git. Absent when none of these gives one. A reader whose own version differs gets a warning on standard error from `inbox`, a `version` note in `inbox --json` and a `v=... (yours ...)` tag in the text form; a message is never refused for it. `status` prints this copy's version. |
 
 Text form: the first line is `<from>: <MARKER> <subject>`, then the body, then an optional footer (`bus-meta: {json}` carries the other fields, `bus-id: <id>` carries only the id). A person can write the first line by hand in any product and `parseText` accepts it.
 
