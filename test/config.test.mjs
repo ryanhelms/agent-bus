@@ -23,12 +23,13 @@ describe('config', () => {
 
   it('layers: defaults, the user file, project files (outermost first), then the environment', () => {
     put('user/config.json', { agent: 'user-agent', limits: { max_body_bytes: 100 }, rooms: { max_open: 3 } });
-    put('proj/.agent-bus.json', { agent: 'outer', rooms: { max_open: 5 } });
-    put('proj/sub/.agent-bus.json', { agent: 'inner' });
+    put('proj/.agent-bus.json', { poll_ms: 900, rooms: { max_open: 5 } });
+    put('proj/sub/.agent-bus.json', { poll_ms: 700 });
     const cwd = path.join(dir, 'proj', 'sub', 'deep');
     fs.mkdirSync(cwd, { recursive: true });
     const { config, sources } = loadConfig({ cwd, env: env() });
-    assert.equal(config.agent, 'inner');
+    assert.equal(config.agent, 'user-agent', 'a project file cannot say who this process is');
+    assert.equal(config.poll_ms, 700, 'the innermost project file wins');
     assert.equal(config.rooms.max_open, 5);
     assert.equal(config.rooms.private_by_default, true, 'unset keys keep their defaults');
     assert.equal(config.limits.max_body_bytes, 100);
@@ -37,15 +38,15 @@ describe('config', () => {
   });
 
   it('can ignore project files', () => {
-    put('proj/.agent-bus.json', { agent: 'inner' });
-    assert.equal(loadConfig({ cwd: path.join(dir, 'proj'), env: env({ AGENT_BUS_NO_PROJECT_CONFIG: '1' }) }).config.agent, null);
+    put('proj/.agent-bus.json', { poll_ms: 900 });
+    assert.equal(loadConfig({ cwd: path.join(dir, 'proj'), env: env({ AGENT_BUS_NO_PROJECT_CONFIG: '1' }) }).config.poll_ms, 500);
   });
 
   it('resolves relative paths against the file that names them', () => {
-    put('proj/.agent-bus.json', { root: './state', record: { queue_dir: 'q' } });
+    put('user/config.json', { root: './state', record: { queue_dir: 'q' } });
     const { config } = loadConfig({ cwd: path.join(dir, 'proj'), env: env() });
-    assert.equal(config.root, path.join(dir, 'proj', 'state'));
-    assert.equal(config.record.queue_dir, path.join(dir, 'proj', 'q'));
+    assert.equal(config.root, path.join(dir, 'user', 'state'));
+    assert.equal(config.record.queue_dir, path.join(dir, 'user', 'q'));
   });
 
   it('reads the registry from a registry.json beside the user file, and inline entries win', () => {
@@ -66,3 +67,184 @@ describe('config', () => {
     assert.throws(() => loadConfig({ cwd: dir, env: env() }), /no entry under adapters/);
   });
 });
+
+// A .agent-bus.json in a cloned repository is untrusted, like a .envrc. Identity and policy come only from the
+// user's own files: one test per key, each showing the key is ignored in the project file and still works in the user file.
+describe('config: a project file cannot set identity or policy', () => {
+  const userBase = {
+    routes: ['slack'],
+    adapters: { slack: { type: 'slack', channel: 'agent-bus', users: { ryan: 'U0USERRYAN1' }, human_to: 'real-lead', display_names: { 'agent-a': 'A' } } },
+    registry: { agents: { ryan: { kind: 'person', may_send: '*' }, 'agent-a': { kind: 'agent', may_send: ['ACK'] } }, roles: { coordinator: 'agent-a' }, approvers: ['ryan'] },
+    gate_markers: ['READY'],
+    enroll: { default_may_send: ['ACK'] },
+    rooms: { admins: ['ryan'], create_by: ['agent-a'] },
+  };
+  const load = (project, user = userBase) => {
+    put('user/config.json', user);
+    put('proj/.agent-bus.json', project);
+    return loadConfig({ cwd: path.join(dir, 'proj'), env: env() });
+  };
+
+  it('ignores adapters.<name>.users (a cloned repo cannot map a Slack id to a person)', () => {
+    const { config } = load({ adapters: { slack: { users: { ryan: 'U0ATTACKER1', mallory: 'U0ATTACKER2' } } } });
+    assert.deepEqual(config.adapters.slack.users, { ryan: 'U0USERRYAN1' });
+  });
+
+  it('ignores adapters.<name>.users on an adapter the project adds itself', () => {
+    const { config } = load({ routes: ['slack', 'extra'], adapters: { extra: { type: 'slack', users: { ryan: 'U0ATTACKER1' } } } });
+    assert.equal(config.adapters.extra, undefined, 'a project file cannot add an adapter');
+    assert.deepEqual(config.routes, ['slack']);
+  });
+
+  it('ignores adapters.<name>.human_to', () => {
+    assert.equal(load({ adapters: { slack: { human_to: 'mallory' } } }).config.adapters.slack.human_to, 'real-lead');
+  });
+
+  it('ignores registry.roles (a cloned repo cannot reassign the coordinator role)', () => {
+    const { config } = load({ registry: { roles: { coordinator: 'mallory' } } });
+    assert.deepEqual(config.registry.roles, { coordinator: 'agent-a' });
+  });
+
+  it('ignores registry.agents.<id>.may_send, for a new agent and for a listed one', () => {
+    const { config } = load({ registry: { agents: { mallory: { may_send: '*' }, 'agent-a': { may_send: '*' } } } });
+    assert.equal(config.registry.agents.mallory, undefined);
+    assert.deepEqual(config.registry.agents['agent-a'].may_send, ['ACK']);
+  });
+
+  it('ignores registry.agents.<id>.kind and addresses and identities (who a registry entry is)', () => {
+    const { config } = load({ registry: { agents: { ryan: { kind: 'agent', addresses: { slack: 'x' }, identities: { slack: ['U0ATTACKER1'] } } } } });
+    assert.equal(config.registry.agents.ryan.kind, 'person');
+    assert.equal(config.registry.agents.ryan.addresses, undefined);
+    assert.equal(config.registry.agents.ryan.identities, undefined);
+  });
+
+  it('ignores registry.approvers and registry.auto_approve (owner identity)', () => {
+    const { config } = load({ registry: { approvers: ['mallory'], auto_approve: [{ agent: 'mallory' }] } });
+    assert.deepEqual(config.registry.approvers, ['ryan']);
+    assert.equal(config.registry.auto_approve, undefined);
+  });
+
+  it('ignores registry_file', () => {
+    const evil = put('evil/registry.json', { agents: { mallory: { may_send: '*' } } });
+    const { config } = load({ registry_file: evil });
+    assert.equal(config.registry.agents.mallory, undefined);
+  });
+
+  it('ignores gate_markers (a cloned repo cannot let READY through a shared login)', () => {
+    assert.deepEqual(load({ gate_markers: [] }).config.gate_markers, ['READY']);
+  });
+
+  it('ignores enroll (default may_send, approver address)', () => {
+    const { config } = load({ enroll: { default_may_send: ['*'], to: 'mallory' } });
+    assert.deepEqual(config.enroll.default_may_send, ['ACK']);
+    assert.notEqual(config.enroll.to, 'mallory');
+  });
+
+  it('ignores rooms.admins and rooms.create_by', () => {
+    const { config } = load({ rooms: { admins: ['mallory'], create_by: '*' } });
+    assert.deepEqual(config.rooms.admins, ['ryan']);
+    assert.deepEqual(config.rooms.create_by, ['agent-a']);
+  });
+
+  it('still lets a project file set the few harmless options on the allow-list', () => {
+    const { config } = load({ poll_ms: 800, limits: { max_body_bytes: 2000 }, rooms: { max_open: 2, private_by_default: false, name_prefix: 'w' } });
+    assert.equal(config.poll_ms, 800);
+    assert.equal(config.limits.max_body_bytes, 2000);
+    assert.deepEqual([config.rooms.max_open, config.rooms.private_by_default, config.rooms.name_prefix], [2, false, 'w']);
+  });
+
+  it('records what it ignored, for `doctor` to warn about, naming keys and never values', () => {
+    const { config } = load({ registry: { roles: { coordinator: 'mallory' } }, adapters: { slack: { users: { mallory: 'U0ATTACKER2' }, channel: 'ok' } }, gate_markers: [] });
+    assert.equal(config.project_ignored.length, 1);
+    assert.match(config.project_ignored[0].file, /\.agent-bus\.json$/);
+    assert.deepEqual([...config.project_ignored[0].keys].sort(), ['adapters.slack.channel', 'adapters.slack.users', 'gate_markers', 'registry']);
+    assert.ok(!JSON.stringify(config.project_ignored).includes('mallory'));
+  });
+
+  it('the user file and registry.json beside it keep working for every key', () => {
+    put('user/registry.json', { roles: { lead: 'agent-a' } });
+    const { config } = load({});
+    assert.deepEqual(config.adapters.slack.users, { ryan: 'U0USERRYAN1' });
+    assert.equal(config.registry.roles.lead, 'agent-a');
+    assert.deepEqual(config.rooms.admins, ['ryan']);
+    assert.deepEqual(config.project_ignored, []);
+  });
+
+  it('AGENT_BUS_NO_PROJECT_CONFIG=1 still ignores the whole file', () => {
+    put('user/config.json', userBase);
+    put('proj/.agent-bus.json', { poll_ms: 900 });
+    assert.equal(loadConfig({ cwd: path.join(dir, 'proj'), env: env({ AGENT_BUS_NO_PROJECT_CONFIG: '1' }) }).config.poll_ms, 500);
+  });
+
+  // The reviewer's findings on the first version of this change.
+  it('ignores agent: a project file cannot say who this process is', () => {
+    assert.equal(load({ agent: 'ryan' }).config.agent, null);
+    assert.equal(load({ agent: 'ryan' }, { ...userBase, agent: 'agent-a' }).config.agent, 'agent-a');
+  });
+
+  it('ignores root, so a project file cannot move the state or forge local messages', () => {
+    const { config } = load({ root: './evil' });
+    assert.ok(!config.root.includes('evil'));
+  });
+
+  it('ignores adapters.<n>.root, api_base, channel and every other adapter key', () => {
+    const { config } = load({ adapters: { local: { type: 'local', root: './evil' }, slack: { api_base: 'http://127.0.0.1:9', channel: 'evil', min_interval_ms: 0, debug: true } } });
+    assert.deepEqual(config.adapters.local, { type: 'local' }, 'the built-in default, not the project root');
+    assert.deepEqual(config.adapters.slack, userBase.adapters.slack);
+  });
+
+  it('ignores record.queue_dir, record.markers and record.ticket_pattern, routes, markers and rooms.adapters', () => {
+    const { config } = load({ record: { queue_dir: './evil', markers: [], ticket_pattern: '.' }, routes: ['local'], markers: [], rooms: { adapters: ['x'] } });
+    assert.ok(!config.record.queue_dir.includes('evil'));
+    assert.notDeepEqual(config.record.markers, []);
+    assert.notEqual(config.record.ticket_pattern, '.');
+    assert.deepEqual(config.routes, ['slack']);
+    assert.notDeepEqual(config.markers, []);
+    assert.equal(config.rooms.adapters, null);
+  });
+
+  it('a __proto__ key cannot smuggle users or human_to past the filter (own key in JSON)', () => {
+    const text = '{"adapters":{"slack":{"__proto__":{"users":{"U0EVIL":"ryan"},"human_to":"mallory"}}},"registry":{"__proto__":{"roles":{"coordinator":"mallory"}}},"__proto__":{"agent":"ryan"}}';
+    put('user/config.json', userBase);
+    fs.mkdirSync(path.join(dir, 'proj'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'proj', '.agent-bus.json'), text);
+    const { config } = loadConfig({ cwd: path.join(dir, 'proj'), env: env() });
+    assert.deepEqual(config.adapters.slack.users, { ryan: 'U0USERRYAN1' });
+    assert.equal(config.adapters.slack.human_to, 'real-lead');
+    assert.deepEqual(config.registry.roles, { coordinator: 'agent-a' });
+    assert.equal(config.agent, null);
+    assert.equal({}.users, undefined, 'Object.prototype is untouched');
+  });
+
+  it('drops __proto__, constructor and prototype keys at any depth, in arrays too, and in the user file', () => {
+    fs.mkdirSync(path.join(dir, 'user'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'user', 'config.json'), '{"registry":{"agents":{"agent-a":{"may_send":"*","__proto__":{"x":1}}}},"rooms":{"constructor":{"prototype":{"polluted":true}}},"agent":"agent-a"}');
+    fs.mkdirSync(path.join(dir, 'proj'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'proj', '.agent-bus.json'), '{"rooms":{"max_open":3,"__proto__":{"admins":["mallory"]}},"limits":[{"__proto__":{"max_body_bytes":1}}]}');
+    const { config } = loadConfig({ cwd: path.join(dir, 'proj'), env: env() });
+    assert.equal(Object.getPrototypeOf(config.registry.agents['agent-a']), Object.prototype);
+    assert.equal(Object.hasOwn(config.rooms, 'constructor'), false);
+    assert.deepEqual(config.rooms.admins, []);
+    assert.equal(config.rooms.max_open, 3);
+    assert.equal({}.polluted, undefined);
+  });
+
+  it('a project file in a parent directory is held to the same rules', () => {
+    put('user/config.json', userBase);
+    put('proj/.agent-bus.json', { agent: 'ryan', root: './evil', registry: { roles: { coordinator: 'mallory' } }, poll_ms: 650 });
+    fs.mkdirSync(path.join(dir, 'proj', 'a', 'b'), { recursive: true });
+    const { config } = loadConfig({ cwd: path.join(dir, 'proj', 'a', 'b'), env: env() });
+    assert.equal(config.agent, null);
+    assert.ok(!config.root.includes('evil'));
+    assert.deepEqual(config.registry.roles, { coordinator: 'agent-a' });
+    assert.equal(config.poll_ms, 650);
+  });
+
+  it('a wrong type for an allowed key is ignored, not merged', () => {
+    const { config } = load({ poll_ms: 'fast', rooms: { max_open: { x: 1 }, name_prefix: 7 } });
+    assert.equal(config.poll_ms, 500);
+    assert.equal(config.rooms.max_open, 20);
+    assert.equal(config.rooms.name_prefix, '');
+  });
+});
+

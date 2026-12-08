@@ -147,7 +147,7 @@ A file you own, never committed, no secrets. Later layers win; objects merge, li
 
 A `registry.json` beside the user file (or `registry_file`) holds the agents and roles and is merged under the inline `registry`. Paths default under `$XDG_STATE_HOME/agent-bus` (or `~/.local/state/agent-bus`): `local/` for messages, `state/` for cursors and rooms, `records/` for the queue. Every programme value comes from here: sender names, thread keys, allowlist, quiet hours, queue paths.
 
-Trust: a `.agent-bus.json` in a cloned repository can change your allowlist and paths, so treat it like a `.envrc`. Set `AGENT_BUS_NO_PROJECT_CONFIG=1` to ignore project files.
+Trust: a `.agent-bus.json` in a cloned repository is untrusted, like a `.envrc`, so only an **allow-list** of harmless options is read from it: `poll_ms`, `limits.max_body_bytes`, `rooms.max_open`, `rooms.private_by_default` and `rooms.name_prefix` (each must have the right type). Everything else is dropped: who the agent is (`agent`), the registry, `registry_file`, `routes`, every adapter setting (`users`, `human_to`, `root`, `api_base`, `channel`), `root`, `record.*`, `markers`, `gate_markers`, `enroll`, `rooms.admins`. Those come only from your own config file and the `registry.json` beside it. Keys named `__proto__`, `constructor` or `prototype` are removed from every file. The loader lists what it dropped from a project file in `config.project_ignored` (key names only). Set `AGENT_BUS_NO_PROJECT_CONFIG=1` to ignore project files altogether.
 
 ## What the `local` adapter does and does not guarantee
 
@@ -451,7 +451,7 @@ The rule, in the approver's own config file (or the registry file beside it), un
 | `max_age_s` (1800), `max_per_day` (3), `max_total_per_day` (10) | A request older than `max_age_s` is refused. `max_per_day` counts approvals **per agent id**; `max_total_per_day` counts approvals **per rule across every agent a glob covers**, so one compromised identity cannot enrol an unbounded number of ids. Counts are kept per rule (named by its agent pattern and identities), so reordering the list does not reset them. |
 | `expires` | Optional date after which the rule is dead. At most 400 days away; the config is refused otherwise. Prefer 90 days and renew. |
 
-A rule is a person's decision, so **the list can be changed only by editing the config file**: there is no command that adds one. A `.agent-bus.json` in a project folder cannot set `registry.approvers`, `registry.auto_approve` or `registry_file` (ignored there), so a cloned repository cannot grant itself approval. A project file can still move `root`, which holds the kill switch, the limits and the audit, so `enroll approve --auto` **refuses while any project file shaped the config** (`project_config_present`): run the approver's tooling with `AGENT_BUS_NO_PROJECT_CONFIG=1`.
+A rule is a person's decision, so **the list can be changed only by editing the config file**: there is no command that adds one. A `.agent-bus.json` in a project folder is read only through an allow-list (see Config), so a cloned repository cannot grant itself approval, take a person's identity, move `root` or redirect a token. `enroll approve --auto` still **refuses while any project file shaped the config** (`project_config_present`): run the approver's tooling with `AGENT_BUS_NO_PROJECT_CONFIG=1`.
 
 The approver's tooling runs:
 

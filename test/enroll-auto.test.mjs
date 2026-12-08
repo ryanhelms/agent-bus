@@ -500,7 +500,7 @@ describe('standing approval: rules the config refuses', () => {
     const { config } = loadConfig({ cwd: project, env: { AGENT_BUS_CONFIG: userFile, HOME: home } });
     assert.deepEqual(config.registry.approvers, ['ryan']);
     assert.deepEqual(config.registry.auto_approve, [ok]);
-    assert.ok(config.registry.agents.mallory, 'the rest of a project file still applies, as before');
+    assert.equal(config.registry.agents.mallory, undefined, 'a project file cannot add a registry agent either (identity and policy come only from the user files)');
     fs.writeFileSync(path.join(home, 'registry.json'), JSON.stringify({ auto_approve: [{ ...ok, agent: 'from-registry-file' }] }));
     fs.writeFileSync(userFile, JSON.stringify({ registry: { agents: {}, roles: {} } }));
     assert.equal(loadConfig({ cwd: project, env: { AGENT_BUS_CONFIG: userFile, HOME: home } }).config.registry.auto_approve[0].agent, 'from-registry-file');

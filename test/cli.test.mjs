@@ -226,11 +226,11 @@ describe('cli: records, config, kill switch', () => {
   });
 
   it('reads a project .agent-bus.json from a parent folder', () => {
-    fs.writeFileSync(path.join(dir, '.agent-bus.json'), JSON.stringify({ agent: 'from-project' }));
+    fs.writeFileSync(path.join(dir, '.agent-bus.json'), JSON.stringify({ poll_ms: 700 }));
     const env = { ...bus.env };
     delete env.AGENT_BUS_NO_PROJECT_CONFIG;
     const r = spawnSync(process.execPath, [BIN, 'status'], { env, cwd: path.join(dir, 'work'), encoding: 'utf8' });
-    assert.match(r.stdout, /agent:\s+from-project/);
+    assert.match(r.stdout, /agent:\s+\(none/, 'a project file cannot name the agent');
     assert.match(r.stdout, /\.agent-bus\.json/);
   });
 
