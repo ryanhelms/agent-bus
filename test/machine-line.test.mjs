@@ -76,6 +76,9 @@ describe('machine line: format and parse', () => {
     assert.equal(formatLine('a', 'ACK', fields), 'a: ACK key=PROJ-1 state=ready asof=19357 jira=19390 turn=none');
     assert.throws(() => machineFields({ key: 'PROJ-1', state: 'ready', re: 'c19357' }), /comment id/);
     assert.throws(() => machineFields({ key: 'PROJ-1', state: 'ready', turn: 'two words' }), /side name/);
+    for (const k of ['asof', 're', 'jira']) {
+      assert.throws(() => machineFields({ key: 'PROJ-1', state: 'ready', [k]: '5b356d68-f2d2-4b06-a66d-87025182b4f7' }), /Jira comment id.*not a message id.*--reply-to/, `--${k} given a bus message id`);
+    }
     assert.throws(() => machineFields({ turn: 'none' }), /go together/);
   });
 

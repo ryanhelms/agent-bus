@@ -354,3 +354,12 @@ describe('cli: a person\'s message is marked in watch and inbox output', () => {
     assert.doesNotMatch(watchLine({ envelope: { ...env, from: 'agent-a' }, kind: 'agent' }), /kind=/);
   });
 });
+
+describe('cli: help', () => {
+  it('the help says --re, --asof and --jira take a Jira comment id, not a message id', () => {
+    const r = bus.as('agent-a').run(['send', '--help']);
+    assert.equal(r.code, 0);
+    assert.match(r.out, /--re[\s\S]*Jira comment id \(digits\),\s+not a message id/);
+    assert.match(r.out, /--reply-to/);
+  });
+});
