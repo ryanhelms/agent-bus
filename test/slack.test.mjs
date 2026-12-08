@@ -510,6 +510,20 @@ describe('human channel through the router: closed registry, receipts', () => {
     });
   });
 
+  it('a person message that was acked is handled everywhere: receive, the includeHandled read and the id lookup agree', async () => {
+    await withRouter(registry(), { 'person-x': PERSON }, async ({ router, post }) => {
+      post('please report status');
+      const first = (await router.receive()).messages;
+      assert.equal(first.length, 1);
+      assert.match(first[0].envelope.id, /^slack:/, 'a person message id comes from the channel and timestamp');
+      await router.markHandled(first);
+      assert.equal((await router.receive()).messages.length, 0, 'no longer unhandled');
+      const all = (await router.receive({ includeHandled: true })).messages;
+      assert.equal(all.length, 1);
+      assert.equal(all[0].handled, true, 'the full read must report it handled, or `threads` counts it as unhandled for ever');
+    });
+  });
+
   it('a person\'s gate marker over the shared bot is still refused', async () => {
     await withRouter(registry(), { 'person-x': PERSON }, async ({ router, post }) => {
       post('person-x: READY PROJ-1\nship it');

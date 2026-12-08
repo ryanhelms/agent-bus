@@ -138,6 +138,24 @@ agent-bus records skip <id> --reason "no ticket"
 agent-bus records fail <id> --reason "tool unavailable"     # back to the queue; five tries
 ```
 
+### TIMEOUT: a question nobody answered
+
+```
+agent-bus timeouts [--json]           # needs=answer messages YOU sent whose ttl ran out with no answer
+agent-bus timeouts --post             # also send one TIMEOUT line per id, once, to the same recipient and thread
+```
+
+- **`ttl` on a `needs=answer` message is the sender's answer deadline, not its delivery life.** The recipient still receives and can answer it after the ttl; a message with any other `needs` still expires unread at the recipient. Give a deadline with `--ttl 10m`, or set a default per marker in your own config: `"ttl_defaults": { "QUESTION": 600 }` (seconds; applies only to `needs=answer` with no `--ttl`; a project `.agent-bus.json` cannot set it).
+- **Any reply from the recipient that carries `reply_to` clears it, except an `ACK`** (an ACK only says "arrived"). An ANSWER, a PROGRESS or a BLOCKED all count, also after the ttl.
+- **The TIMEOUT line is plain prose** (`No answer after 60m to your QUESTION "<subject>" ...`), with the message id only in `reply_to`. It is not a machine line: `re=` there means a Jira comment id.
+- **The sender needs `TIMEOUT` in its own `markers` list and, in a closed registry, in its `may_send`.** A config with an explicit `markers` list that lacks `TIMEOUT` makes `--post` fail with `not in the configured marker list`; add it. `timeouts` without `--post` needs neither.
+- **`watch` does not send TIMEOUT lines yet.** Run `agent-bus timeouts --post` yourself (for example from the same loop that runs the watcher); it is safe to repeat, because each id gets one line.
+- A timeout is only a report: nothing in the plugin acts on one.
+
+### Messages the floor passed
+
+`inbox` and `ack` read from a per-adapter floor, so a message that became visible after the floor moved past it never shows. `agent-bus inbox --unhandled` reads from the start and shows every unhandled message (a slower, full read), and `agent-bus ack <id>` looks the id up the same way, so both agree with the unhandled count in `threads`.
+
 ## Config
 
 A file you own, never committed, no secrets. Later layers win; objects merge, lists replace:
