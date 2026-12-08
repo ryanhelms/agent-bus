@@ -9,6 +9,29 @@ The default collision policy gives equal names distinct mailboxes. To select ano
 | `separate` | Each session keeps its own delivery and acknowledgment state. Use its full address when a lookup is ambiguous. |
 | `shared` | Eligible sessions share one mailbox and its read position. An acknowledgment is visible to the other members. |
 | `ask` | A conflicting session receives an identity and must choose a name or explicitly join an eligible mailbox before writing. |
+| `name` | Every session of one enrolled agent reads one mailbox named after the agent, on every device the registry lists for it. See below. |
+
+### Reach an agent by its name
+
+Set `"collision_policy": "name"` on every machine, and on the messaging authority, when each person or agent has a registry entry with `identity_devices`.
+
+- `send bob` always delivers to the mailbox `bob`. It never fails as ambiguous, and it does not matter which of bob's sessions is running, or whether any is.
+- A message waits in the mailbox until one of bob's sessions reads it. When two sessions are running, one of them takes each message.
+- Messages from any of bob's sessions come from `bob`. Replies go to `bob`.
+- A session keeps its own address for protocol receipts. A message sent to that address also goes to the `bob` mailbox.
+- Only a device listed in `registry.agents.bob.identity_devices` can read the mailbox or sign as `bob`.
+- Change the setting on all machines together. A machine on an older plugin version refuses messages from a name mailbox.
+- A session with no configured agent keeps a separate mailbox.
+
+Without the `name` policy, a name with several sessions resolves to the sessions in use (a lease renewed in the last minute). When none is in use it resolves to the one used last. It is ambiguous only when two are in use at once.
+
+### Old registrations expire
+
+A session's registration is dropped 30 days after its lease ends. Set `identity.session_ttl_days` to change the time, or to `0` to keep every registration. A session that returns later registers again and keeps its address. A message that a dropped session signed can no longer be verified, so keep the time longer than you keep unread messages.
+
+### Give a headless agent one stable session
+
+A host started once per message, such as `claude -p` in a loop, would register a new session on every run. Set `AGENT_BUS_SESSION_ID` (and `AGENT_BUS_HOST`) in its environment before it starts. The startup hook, the MCP server and the CLI then all use that one session.
 
 Use `agent-bus identity lookup NAME` to resolve a name and `agent-bus identity rename NAME` to update an alias. Enrollment and device bindings determine authority. A display name grants no permissions. Claude Code and Codex register via `SessionStart`. On installations that require hook review, approve the installed hook in the host. `identity_ensure` and the CLI provide the same startup operation for clients without hooks.
 
@@ -83,6 +106,27 @@ The MCP tool `protocol_compile` takes `url`, `page_version`, `title` and `markdo
 ````markdown
 
 `protocol export` is the reverse. It prints the active revision as page text with a header naming the revision, sequence and digest, then the instructions and the rules block. A session writes that text to a backup page with its own wiki access. `protocol compile` on that page gives back the same bundle, so the copy can restore the registry if its storage is lost. Export holds no wiki credential and writes nothing itself.
+
+## Switch the messaging route for everyone
+
+`protocol switch` moves every agent that follows the protocol to other routes, with no restart and no change to anyone's config. The publisher runs it:
+
+```sh
+agent-bus protocol switch slack     # everyone sends and reads on slack
+agent-bus protocol switch --clear   # everyone returns to the routes in their own config
+```
+
+It publishes the active revision again with a signed `routes` list (capability `routes-v1`), so it travels like any protocol change: the same key, the same history, and `protocol rollback` undoes it. A running watcher or the next command in a session picks up the change. `agent-bus status` shows the active routes and whether the protocol or the local config set them.
+
+**Credentials stay local.** A revision can only name adapters that a machine's own trusted config already defines, with the login or token the user set up there. Configure the new provider on every machine first, as an adapter that is not yet in `routes`. A machine with no adapter of that name keeps its own routes, and `status` says so. No credential ever travels over the bus.
+
+**What a switch does not do:**
+
+- It is a hard cut. A message still unread on the old route stays there, and is read again only if you switch back. `agent-bus retry` uses the active routes, so it cannot finish a send that was left half-delivered on the old provider. Send that message again.
+- Rooms belong to the adapter that created them. A room that exists only on the old route cannot carry messages after the switch. Sending to it fails with `room_route_inactive`. Create the room again on the new route.
+- A session whose protocol carries written instructions must reload the new revision before it sends. A running watcher does this by itself. Otherwise the first send says `protocol_context_required`.
+- With a NATS adapter in the publisher's config, publishing waits for that authority to install its cutover barrier. To switch because the broker is down, remove the `nats` adapter from the publisher's config first.
+- Where the registry lives matters. If it is on the same broker you are leaving, agents can no longer read it once that broker stops. Keep the registry somewhere that outlives the switch.
 
 ## Agent Bus rules
 

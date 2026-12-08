@@ -8,6 +8,8 @@ The broker configuration is generated from a small spec, so each login gets exac
 
 1. **Write the spec.** Copy `spec.example.json` to `spec.json`. List each person's login name, their agent IDs, and mark one person as `"publisher": true` (the holder of the protocol signing key).
 
+   To keep a standby messaging provider ready for `protocol switch`, replace `"namespace": "bus"` with `"namespaces": ["bus", "standby"]`. Every login then gets the grants for each namespace, so run one authority per namespace and provision each one (step 6, once per namespace).
+
 2. **Make the certificates.** Give every name or address that clients will use to reach the broker.
 
    ```sh
@@ -58,6 +60,7 @@ The broker configuration is generated from a small spec, so each login gets exac
 | `user_env`, `password_env` | the names of two environment variables that hold the login and its password |
 | `inbox_prefix` | the value for that login, such as `_INBOX.alice`. Without it the broker refuses the client's reply subscription |
 | `provision` | `false` |
+| `identity.collision_policy` | `name`, so each person is reached by their agent ID whichever session is running. Set it on the authority too |
 
 Set these in trusted user configuration. Project config files cannot set them.
 

@@ -32,6 +32,19 @@ test('the rendered configuration names no password and every login has a variabl
   assert.deepEqual(clientSettings(spec('/tmp/x')).bob,{inbox_prefix:'_INBOX.bob',agents:{bob:'626f62'}});
 });
 
+test('a spec with several namespaces gives every login the grants for each, and refuses a repeated or malformed name',()=>{
+  const two={...spec('/tmp/x'),namespace:undefined,namespaces:['bus','standby']};
+  const text=renderBrokerConfig(two);
+  for (const ns of ['bus','standby']) {
+    assert.match(text,new RegExp(ns+'\\.rpc\\.'),'the authority may read '+ns+' requests');
+    assert.match(text,new RegExp(ns+'\\.wake\\.626f62'),'bob hears wake-ups on '+ns);
+    assert.match(text,new RegExp('ABNONCE_'+ns),'the authority reaches the '+ns+' nonce stream');
+  }
+  assert.equal(checkSpec(two).namespace,'bus','the first namespace stays the default');
+  assert.throws(()=>checkSpec({...two,namespaces:['bus','bus']}),/different names/);
+  assert.throws(()=>checkSpec({...two,namespaces:['bad name']}),/not a valid name/);
+});
+
 test('a spec with a duplicate login, a reserved login, two publishers or a relative path is refused',()=>{
   const base=spec('/tmp/x');
   assert.throws(()=>checkSpec({...base,people:[...base.people,{login:'bob',agents:['bob2']}]}),/twice/);
