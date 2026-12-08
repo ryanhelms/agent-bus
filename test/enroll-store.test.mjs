@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { EnvStore, FileStore, KeychainStore, credentialDir, insideRepo, openStore } from '../lib/enroll-store.mjs';
+import { B64_MARKER, EnvStore, FileStore, KeychainStore, credentialDir, decodeLegacyHex, insideRepo, keychainAvailable, needsMarker, openStore } from '../lib/enroll-store.mjs';
 
 const SENTINEL = ['store-', 'sentinel-', '0004'].join('');
 const dirs = [];
@@ -87,5 +89,144 @@ describe('credential stores', () => {
     assert.ok(openStore({ env, platform: 'darwin', run: () => ({ status: 0, stdout: '' }), home }) instanceof KeychainStore);
     assert.ok(openStore({ env: { ...env, AGENT_BUS_CREDENTIAL_STORE: 'file' }, platform: 'darwin', run: () => assert.fail('must not look for security'), home }) instanceof FileStore);
     assert.throws(() => openStore({ env: { ...env, AGENT_BUS_CREDENTIAL_STORE: 'cloud' }, home }), (e) => e.code === 'bad_config');
+  });
+});
+
+/**
+ * A stand-in for `security` that behaves as macOS does: `-w` prints a value as it is when every byte is printable
+ * ASCII, and as a lower-case hex string when any byte is not (a newline, a tab, an accent). `items` holds raw bytes.
+ */
+function macLikeSecurity() {
+  const items = new Map();
+  const calls = [];
+  const run = (args, input) => {
+    calls.push({ args, input });
+    if (args[0] === '-i') { const m = /-s (\S+) -X ([0-9a-f]+)/.exec(input); items.set(m[1], Buffer.from(m[2], 'hex')); return { status: 0, stdout: '' }; }
+    const svc = args[args.indexOf('-s') + 1];
+    if (args[0] === 'find-generic-password') {
+      if (!items.has(svc)) return { status: 44, stdout: '' };
+      const b = items.get(svc);
+      return { status: 0, stdout: `${b.every((c) => c >= 0x20 && c <= 0x7e) ? b.toString('latin1') : b.toString('hex')}\n` };
+    }
+    if (args[0] === 'delete-generic-password') { items.delete(svc); return { status: 0, stdout: '' }; }
+    return { status: 1, stdout: '' };
+  };
+  return { items, calls, run };
+}
+
+const newPem = () => crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
+
+describe('keychain store: values that macOS prints as hex', () => {
+  it('a multi-line value (a PEM private key) comes back exactly, and is stored in the b64 form', () => {
+    const mac = macLikeSecurity();
+    const s = new KeychainStore({ run: mac.run, account: 'tester' });
+    const pem = newPem();
+    assert.ok(pem.includes('\n'), 'positive control: the key has newlines');
+    s.set('enroll-key/agent-n', pem);
+    const stored = mac.items.get('agent-bus/enroll-key/agent-n').toString('utf8');
+    assert.ok(stored.startsWith(B64_MARKER) && /^b64:[A-Za-z0-9+/]+=*$/.test(stored), 'one printable line, so macOS prints it as it is');
+    assert.equal(s.get('enroll-key/agent-n'), pem);
+    assert.equal(crypto.createPrivateKey(s.get('enroll-key/agent-n')).asymmetricKeyType, 'ed25519', 'and it still parses');
+  });
+
+  it('what the stub does to the old store: it really prints a raw multi-line value as hex (so the test means something)', () => {
+    const mac = macLikeSecurity();
+    const pem = newPem();
+    mac.items.set('agent-bus/enroll-key/agent-n', Buffer.from(pem)); // written by the version before the marker
+    const printed = mac.run(['find-generic-password', '-a', 't', '-s', 'agent-bus/enroll-key/agent-n', '-w']).stdout.trim();
+    assert.notEqual(printed, pem);
+    assert.equal(printed, Buffer.from(pem).toString('hex'));
+    // the fix: a key stored the old way, as raw bytes, is read back from its hex print
+    assert.equal(new KeychainStore({ run: mac.run, account: 'tester' }).get('enroll-key/agent-n'), pem);
+  });
+
+  it('a value with a tab, an accent, a carriage return or a trailing newline round-trips', () => {
+    const mac = macLikeSecurity();
+    const s = new KeychainStore({ run: mac.run, account: 'tester' });
+    for (const v of ['a\tb', 'caf\u00e9', 'a\rb', 'abc\n', '\nlead', 'tail \n\n', 'two\nlines', 'smile \u{1F600}']) {
+      s.set('x/Value', v);
+      assert.equal(s.get('x/Value'), v, JSON.stringify(v));
+    }
+  });
+
+  it('a single-line value that merely looks like hex is not decoded', () => {
+    const mac = macLikeSecurity();
+    const s = new KeychainStore({ run: mac.run, account: 'tester' });
+    const looksHex = [crypto.randomBytes(32).toString('hex'), crypto.randomBytes(16).toString('hex').toUpperCase(), crypto.randomBytes(20).toString('hex'), crypto.randomBytes(3).toString('hex')];
+    for (const v of looksHex) {
+      s.set('x/Token', v);
+      assert.equal(mac.items.get('agent-bus/x/Token').toString(), v, 'stored as it is: other tools read it with `security -w`');
+      assert.equal(s.get('x/Token'), v);
+      // and a store written before the fix (the same bytes) reads the same
+      assert.equal(new KeychainStore({ run: mac.run, account: 'tester' }).get('x/Token'), v);
+    }
+    // hex that is text but has no newline, or is not text at all, is left alone
+    assert.equal(decodeLegacyHex(Buffer.from('plain words').toString('hex')), undefined);
+    assert.equal(decodeLegacyHex('ff'.repeat(16)), undefined);
+    assert.equal(decodeLegacyHex(Buffer.from('a\u0001b\nc').toString('hex')), undefined, 'a control character other than CR, LF and tab');
+    assert.equal(decodeLegacyHex('abc'), undefined, 'odd length');
+    assert.equal(decodeLegacyHex(Buffer.from('two\nlines').toString('hex')), 'two\nlines');
+    assert.equal(decodeLegacyHex(Buffer.from('two\nlines').toString('hex').toUpperCase()), 'two\nlines');
+  });
+
+  it('a plain value that would be mistaken for old-style hex, or starts with the marker, is stored in the b64 form and comes back', () => {
+    const mac = macLikeSecurity();
+    const s = new KeychainStore({ run: mac.run, account: 'tester' });
+    const trap = Buffer.from('two\nlines').toString('hex'); // printable, but decodes to text with a newline
+    for (const v of [trap, `${B64_MARKER}Zm9v`, B64_MARKER]) {
+      assert.equal(needsMarker(v), true, v);
+      s.set('x/Trap', v);
+      assert.equal(s.get('x/Trap'), v, v);
+    }
+    assert.equal(needsMarker(['xo', 'xb-plain-', 'token'].join('')), false);
+    assert.equal(needsMarker(crypto.randomBytes(32).toString('hex')), false);
+  });
+
+  it('a b64: print that is not base64 is returned as it is', () => {
+    const run = () => ({ status: 0, stdout: `${B64_MARKER}not base64!\n` });
+    assert.equal(new KeychainStore({ run, account: 'tester' }).get('x/Y'), `${B64_MARKER}not base64!`);
+  });
+
+  it('the value is still never in a command line', () => {
+    const mac = macLikeSecurity();
+    const s = new KeychainStore({ run: mac.run, account: 'tester' });
+    const pem = newPem();
+    s.set('enroll-key/agent-n', pem);
+    s.get('enroll-key/agent-n');
+    for (const c of mac.calls) {
+      const line = c.args.join(' ');
+      assert.ok(!line.includes(pem.split('\n')[1]) && !line.includes(Buffer.from(pem).toString('hex')) && !line.includes(Buffer.from(pem).toString('base64')));
+    }
+  });
+});
+
+describe('keychain store: the real macOS keychain (throwaway items only)', () => {
+  const real = process.platform === 'darwin' && keychainAvailable();
+  it('round-trips a real PEM private key, an old-form PEM and a hex-looking value through `security`, then deletes every item', { skip: real ? false : 'needs macOS and the `security` tool' }, () => {
+    const id = crypto.randomBytes(6).toString('hex');
+    const account = 'bp118-selftest'; // not the user's account: nothing real can share the item
+    const store = new KeychainStore({ account });
+    const keys = ['new', 'old', 'hex', 'tab'].map((n) => `bp118-selftest/${id}-${n}`);
+    try {
+      const pem = newPem();
+      store.set(keys[0], pem);
+      assert.equal(store.get(keys[0]), pem, 'a new PEM, through the real tool');
+      // what the printed value looks like when the value is stored raw (the version before the marker): macOS prints hex, and the fix reads it
+      const rawHex = Buffer.from(pem, 'utf8').toString('hex');
+      const w = spawnSync('security', ['-i'], { input: `add-generic-password -U -a ${account} -s agent-bus/${keys[1]} -X ${rawHex}\n`, encoding: 'utf8' });
+      assert.equal(w.status, 0);
+      const printed = spawnSync('security', ['find-generic-password', '-a', account, '-s', `agent-bus/${keys[1]}`, '-w'], { encoding: 'utf8' }).stdout.trim();
+      assert.equal(printed, rawHex, 'positive control: the real tool prints a multi-line value as hex');
+      assert.equal(store.get(keys[1]), pem, 'an old-form PEM, through the real tool');
+      assert.equal(crypto.createPrivateKey(store.get(keys[1])).asymmetricKeyType, 'ed25519');
+      const hexValue = crypto.randomBytes(32).toString('hex');
+      store.set(keys[2], hexValue);
+      assert.equal(store.get(keys[2]), hexValue, 'a hex-looking single-line value is not decoded');
+      store.set(keys[3], 'a\tb caf\u00e9');
+      assert.equal(store.get(keys[3]), 'a\tb caf\u00e9');
+    } finally {
+      for (const k of keys) store.delete(k);
+    }
+    for (const k of keys) assert.equal(store.get(k), undefined, `${k} is deleted`);
   });
 });

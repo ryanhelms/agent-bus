@@ -130,8 +130,35 @@ describe('cli: standing approval', () => {
     assert.equal(r.code, 1);
     assert.match(r.err, /no_rule: automatic approval is not configured/);
     assert.match(A.run('coord', ['enroll', 'auto-status'], secretEnv).out, /off: no rules/);
-    const words = /fingerprint: (\S+)/.exec(R.run('agent-n', ['enroll', 'request', '--to', 'ryan', '--out', '-']).err)[1];
+    const words = /fingerprint: (\S+)/.exec(R.run('agent-n', ['enroll', 'request', '--to', 'ryan', '--out', '-', '--replace']).err)[1];
     assert.equal(A.run('coord', ['enroll', 'approve', words], secretEnv).code, 1, 'an automated session is still refused on the human path');
+  });
+
+  it('auto-release: an approver frees the hold, a non-approver is refused, and a second release says nothing is held', () => {
+    const { A, R, secretEnv } = machines();
+    const line = request(R);
+    assert.equal(A.run('coord', AUTO, secretEnv, line).code, 0);
+    const refused = A.run('coord', ['enroll', 'auto-release', 'agent-n']);
+    assert.equal(refused.code, 1);
+    assert.match(refused.err, /not_approver/);
+    const again = R.run('agent-n', ['enroll', 'request', '--to', 'coord', '--adapters', 'slack', '--out', '-', '--replace']); // a different key for the same agent
+    assert.equal(again.code, 0, again.err);
+    const rival = again.out.trim();
+    assert.notEqual(rival, line);
+    const blocked = A.run('coord', AUTO, secretEnv, rival);
+    assert.equal(blocked.code, 1);
+    assert.match(blocked.err, /competing_key/);
+    const ok = A.run('ryan', ['enroll', 'auto-release', 'agent-n']);
+    assert.equal(ok.code, 0, ok.err);
+    assert.match(ok.out, /released the hold on agent-n: grant [0-9a-f-]{36}/);
+    assert.match(ok.out, /not cancelled/);
+    assert.equal(A.run('coord', AUTO, secretEnv, rival).code, 0, 'the new key is approved after the release');
+    assert.match(A.run('coord', ['enroll', 'auto-status']).out, /last releases of the one-live-grant hold:\n  \S+  agent-n  grant \S+  by ryan/);
+    const none = A.run('ryan', ['enroll', 'auto-release', 'agent-q', '--json']);
+    assert.equal(none.code, 0);
+    assert.deepEqual(JSON.parse(none.out), { agent: 'agent-q', released: null });
+    assert.match(A.run('ryan', ['enroll', 'auto-release', 'agent-q']).out, /nothing to release/);
+    assert.equal(A.run('ryan', ['enroll', 'auto-release']).code, 2);
   });
 
   it('the kill switch: pause by anyone, resume by an approver, and the environment switch', () => {

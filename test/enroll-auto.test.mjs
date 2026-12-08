@@ -8,7 +8,7 @@ import { DEFAULTS, loadConfig, validateConfig } from '../lib/config.mjs';
 import { normalizeRule, parseIdentity, ruleTemplate, selectRule, validateRule } from '../lib/enroll-auto.mjs';
 import { decodeGrant, decodeRequest, encodeBlob } from '../lib/enroll-blob.mjs';
 import { generateKeyPair } from '../lib/enroll-crypto.mjs';
-import { Enroller } from '../lib/enroll.mjs';
+import { Enroller, noticeOf } from '../lib/enroll.mjs';
 import { deepMerge } from '../lib/util.mjs';
 import { BOT, WHO, cleanup, files, hubText, secretsOf, tmp, world } from './helpers/enroll-world.mjs';
 
@@ -22,7 +22,8 @@ async function refused(promise, code) {
 const fence = (b) => `Posted by the new agent:\n\`\`\`\n${b}\n\`\`\`\n`;
 const RULE = { agent: 'agent-n', identity: WHO, adapters: ['slack', 'vault'], role: 'worker', ticket_pattern: '^PROJ-108$', max_per_day: 2 };
 const idOf = (rule) => normalizeRule(rule, 0).id;
-const ask = (R, to = 'coord', adapters = ['slack', 'vault']) => R.enr.request({ to, adapters, post: false });
+// replace: these tests ask again after a grant that was never accepted; the refusal of that is tested in enroll.test.mjs
+const ask = (R, to = 'coord', adapters = ['slack', 'vault']) => R.enr.request({ to, adapters, post: false, replace: true });
 const clean = (w, agent) => {
   assert.equal(w.A.router.agents[agent], undefined, 'no registry entry was added');
   assert.equal(w.A.enr.auto.lastAudit().length, 0, 'nothing was audited as approved');
@@ -41,6 +42,12 @@ describe('standing approval: the flow with no person', () => {
     assert.equal(w.A.router.agents['agent-n'].may_send.includes('ACK'), true);
     assert.deepEqual(w.A.router.roles.worker, ['agent-n']);
     assert.equal(w.A.router.agents.coord.kind, 'agent', 'the automated approver is not written in as a person');
+
+    // standing approval answers with a pasted grant, and tells the agent on the bus where it was posted (no ciphertext)
+    const notices = w.hub.box('agent-n').inbox.map((m) => m.envelope).filter((e) => e.marker === 'ENROLL-GRANT');
+    assert.equal(notices.length, 1);
+    assert.deepEqual([noticeOf(notices[0]).where, noticeOf(notices[0]).grant_id, res.notice], ['PROJ-108', res.grant_id, { delivered: ['fake'] }]);
+    assert.ok(!notices[0].body.includes('agent-bus-enroll-grant/1') && JSON.parse(notices[0].body).ct === undefined);
 
     const secrets = secretsOf(w, { header: decodeGrant(res.blob).h });
     assert.ok(R.store.get('enroll-key/agent-n').includes('PRIVATE KEY'), 'positive control');
@@ -226,6 +233,64 @@ describe('standing approval: one live grant per agent', () => {
     assert.equal(w.A.enr.auto.usedTodayByRule(idOf(RULE)), 1, 'the refused rival took no slot');
     w.clock.t += 16 * 60_000;
     assert.equal((await w.A.enr.autoApprove({ request: second.blob, identity: WHO, where: 'PROJ-108' })).agent, 'agent-n');
+  });
+});
+
+describe('standing approval: releasing the one-live-grant hold', () => {
+  const asApprover = (w, self = 'ryan') => new Enroller({ router: Object.assign(Object.create(Object.getPrototypeOf(w.A.router)), w.A.router, { self }), store: w.A.store, registryPath: w.A.registryPath, env: w.approverEnv, now: w.now });
+
+  it('a listed approver releases the hold; the next request with a different key is approved by the matching rule; the line is audited', async () => {
+    const w = world({ rules: [RULE] });
+    const real = w.R('agent-n');
+    const rival = w.R('agent-n', tmp('auto-rival'));
+    const first = await ask(real);
+    const second = await ask(rival);
+    const grant = await w.A.enr.autoApprove({ request: first.blob, identity: WHO, where: 'PROJ-108' });
+    await refused(w.A.enr.autoApprove({ request: second.blob, identity: WHO, where: 'PROJ-108' }), 'competing_key');
+
+    w.clock.t += 60_000;
+    const ryan = asApprover(w);
+    const out = ryan.autoRelease('agent-n');
+    assert.deepEqual(out.released, { grant_id: grant.grant_id, fingerprint: grant.hash, expires_at: grant.expires_at });
+    assert.equal(out.by, 'ryan');
+    assert.equal(w.A.enr.auto.outstanding('agent-n'), null, 'the hold is gone');
+
+    // the audit line: agent, grant id, who, when; no secret and no grant line
+    const lines = fs.readFileSync(path.join(w.dirA, 'state', 'enroll', 'auto', 'releases.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines.length, 1);
+    assert.deepEqual(lines[0], { at: new Date(w.clock.t).toISOString(), agent: 'agent-n', grant_id: grant.grant_id, fingerprint: grant.hash, grant_expires_at: grant.expires_at, released_by: 'ryan' });
+    assert.equal(w.A.enr.auto.lastAudit().length, 1, 'a release is not an approval: the approvals list is unchanged');
+    assert.ok(!fs.readFileSync(path.join(w.dirA, 'state', 'enroll', 'auto', 'releases.jsonl'), 'utf8').includes(grant.blob));
+
+    // a new request with a different key is now approved by the matching rule, and is the new hold
+    const again = await w.A.enr.autoApprove({ request: second.blob, identity: WHO, where: 'PROJ-108' });
+    assert.notEqual(again.hash, grant.hash);
+    assert.equal(w.A.enr.auto.outstanding('agent-n').grant_id, again.grant_id);
+    assert.equal((await w.A.enr.autoStatus()).last_releases.length, 1);
+  });
+
+  it('refuses an agent that is not a listed approver, and does nothing', async () => {
+    const w = world({ rules: [RULE] });
+    const grant = await w.A.enr.autoApprove({ request: (await ask(w.R())).blob, identity: WHO, where: 'PROJ-108' });
+    const e = (() => { try { w.A.enr.autoRelease('agent-n'); } catch (err) { return err; } return null; })();
+    assert.equal(e?.code, 'not_approver', 'coord is an automated session, not a listed approver');
+    assert.throws(() => asApprover(w, 'agent-n').autoRelease('agent-n'), (err) => err.code === 'not_approver');
+    assert.equal(w.A.enr.auto.outstanding('agent-n').grant_id, grant.grant_id, 'the hold is still there');
+    assert.equal(fs.existsSync(path.join(w.dirA, 'state', 'enroll', 'auto', 'releases.jsonl')), false);
+    assert.throws(() => asApprover(w).autoRelease('../x'), (err) => err.code === 'bad_agent');
+  });
+
+  it('says so when nothing is held: never granted, already released, or expired; and writes no audit line', async () => {
+    const w = world({ rules: [RULE] });
+    const ryan = asApprover(w);
+    assert.deepEqual(ryan.autoRelease('agent-n'), { agent: 'agent-n', released: null });
+    await w.A.enr.autoApprove({ request: (await ask(w.R())).blob, identity: WHO, where: 'PROJ-108' });
+    assert.ok(ryan.autoRelease('agent-n').released);
+    assert.equal(ryan.autoRelease('agent-n').released, null, 'a second release is a no-op');
+    await w.A.enr.autoApprove({ request: (await ask(w.R())).blob, identity: WHO, where: 'PROJ-108' });
+    w.clock.t += 16 * 60_000;
+    assert.equal(ryan.autoRelease('agent-n').released, null, 'an expired hold is nothing to release');
+    assert.equal(fs.readFileSync(path.join(w.dirA, 'state', 'enroll', 'auto', 'releases.jsonl'), 'utf8').trim().split('\n').length, 1);
   });
 });
 

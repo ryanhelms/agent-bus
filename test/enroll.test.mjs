@@ -9,7 +9,7 @@ import { Adapter, checkCredentialSpec, checkEnrollContract } from '../lib/adapte
 import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
 import { SlackAdapter } from '../lib/adapters/slack.mjs';
 import { DEFAULTS, validateConfig } from '../lib/config.mjs';
-import { Enroller } from '../lib/enroll.mjs';
+import { Enroller, noticeOf } from '../lib/enroll.mjs';
 import { generateKeyPair, fingerprintHash, fingerprintWords, open, publicFromPrivate, seal, sealKey } from '../lib/enroll-crypto.mjs';
 import { FileStore } from '../lib/enroll-store.mjs';
 import { createEnvelope } from '../lib/envelope.mjs';
@@ -114,7 +114,9 @@ function secretsOf(w, req) {
 const hubText = (hub) => JSON.stringify([...hub.boxes].map(([agent, b]) => [agent, b.inbox, b.outbox]))
   + JSON.stringify([...hub.rooms].map(([name, r]) => [name, r.room, [...r.members]]));
 
-const grantFrom = (hub, agent = 'agent-n') => hub.box(agent).inbox.map((m) => m.envelope).filter((e) => e.marker === 'ENROLL-GRANT').at(-1);
+const grantsTo = (hub, agent = 'agent-n') => hub.box(agent).inbox.map((m) => m.envelope).filter((e) => e.marker === 'ENROLL-GRANT');
+const grantFrom = (hub, agent = 'agent-n') => grantsTo(hub, agent).filter((e) => !noticeOf(e)).at(-1); // the sealed grant
+const noticeFrom = (hub, agent = 'agent-n') => grantsTo(hub, agent).filter((e) => noticeOf(e)).at(-1); // the "grant posted" notice
 
 describe('enrollment: the key and the grant', () => {
   it('a grant opens only with the private key it was sealed to', () => {
@@ -457,6 +459,175 @@ describe('enrollment: refusals', () => {
   });
 });
 
+describe('enrollment: a second request while the first has no accepted grant', () => {
+  it('is refused, and the first request, its key and its pending file are untouched', async () => {
+    const w = world();
+    const R = w.R();
+    const first = await R.enr.request({ to: 'ryan' });
+    const keyBefore = R.store.get('enroll-key/agent-n');
+    const pendingBefore = fs.readFileSync(path.join(R.router.state.dir, 'enroll', 'pending', 'agent-n.json'), 'utf8');
+    w.clock.t += 20 * 60_000;
+    const e = await refused(R.enr.request({ to: 'ryan' }), 'request_pending');
+    assert.match(e.message, new RegExp(first.words));
+    assert.match(e.message, /enroll accept/, 'says to accept a grant that may have arrived');
+    assert.match(e.message, /--replace/);
+    assert.match(e.message, /can no longer be opened/, 'says what replacing costs');
+    assert.match(e.message, /auto-release agent-n/);
+    assert.equal(R.store.get('enroll-key/agent-n'), keyBefore, 'the private key is not replaced');
+    assert.equal(fs.readFileSync(path.join(R.router.state.dir, 'enroll', 'pending', 'agent-n.json'), 'utf8'), pendingBefore);
+    assert.equal((await w.A.enr.requests()).length, 1, 'nothing was posted');
+    // the outstanding grant still opens
+    await w.A.enr.approve(first.words, { adapters: ['fake'] });
+    assert.equal((await R.enr.accept()).agent, 'agent-n');
+  });
+
+  it('--replace asks anyway: a new key, the old grant can no longer be opened, the new one can', async () => {
+    const w = world();
+    const R = w.R();
+    const first = await R.enr.request({ to: 'ryan' });
+    const oldKey = R.store.get('enroll-key/agent-n');
+    const oldGrant = (await w.A.enr.approve(first.words, { adapters: ['fake'] })).grant_id;
+    assert.equal(first.replaced, null);
+    const second = await R.enr.request({ to: 'ryan', replace: true });
+    assert.deepEqual(second.replaced, { fingerprint: first.words, to: 'ryan', created_at: first.created_at, forced: true });
+    assert.notEqual(second.words, first.words);
+    assert.notEqual(R.store.get('enroll-key/agent-n'), oldKey);
+    await refused(R.enr.accept(), 'grant_wrong_recipient'); // the grant issued for the first request
+    assert.ok(oldGrant);
+    await w.A.enr.approve(second.words, { adapters: ['fake'] });
+    assert.equal((await R.enr.accept()).agent, 'agent-n');
+  });
+
+  it('is allowed after the grant was accepted, and after the first request can no longer be granted and opened', async () => {
+    const w = world();
+    const R = w.R();
+    const first = await R.enr.request({ to: 'ryan' });
+    await w.A.enr.approve(first.words, { adapters: ['fake'] });
+    await R.enr.accept();
+    const again = await R.enr.request({ to: 'ryan' });
+    assert.equal(again.replaced, null, 'accepted: nothing pending, nothing replaced');
+
+    // never granted: refused until the request lifetime (1 hour) plus a grant lifetime (15 minutes) has passed
+    w.clock.t += 74 * 60_000;
+    await refused(R.enr.request({ to: 'ryan' }), 'request_pending');
+    w.clock.t += 2 * 60_000;
+    const later = await R.enr.request({ to: 'ryan' });
+    assert.equal(later.replaced.forced, false);
+    assert.equal(later.replaced.fingerprint, again.words);
+  });
+
+  it('enroll.replace_after_s sets the age (a shorter wait here), and the config check refuses a bad value', async () => {
+    const w = world();
+    const R = w.R();
+    R.router.config.enroll.replace_after_s = 1800;
+    await R.enr.request({ to: 'ryan' });
+    w.clock.t += 29 * 60_000;
+    await refused(R.enr.request({ to: 'ryan' }), 'request_pending');
+    w.clock.t += 2 * 60_000;
+    assert.ok((await R.enr.request({ to: 'ryan' })).words);
+    const cfg = (v) => deepMerge(structuredClone(DEFAULTS), { registry: { approvers: [] }, ...(v === undefined ? {} : { enroll: { replace_after_s: v } }) });
+    for (const bad of [-1, 1.5, '30m', 100_000]) assert.throws(() => validateConfig(cfg(bad)), (e) => e.code === 'bad_config', String(bad));
+    assert.ok(validateConfig(cfg(0)));
+    assert.ok(validateConfig(cfg()));
+  });
+
+  it('a blob-mode request (nothing posted) is held the same way', async () => {
+    const w = world();
+    const R = w.R('agent-n', undefined, { offline: true });
+    await R.enr.request({ to: 'ryan', post: false });
+    await refused(R.enr.request({ to: 'ryan', post: false }), 'request_pending');
+  });
+});
+
+describe('enrollment: the "grant posted" notice', () => {
+  const sealedFields = ['ct', 'epk', 'tag', 'nonce', 'h'];
+
+  it('a grant carried as text is announced on the bus; the requester receives it, it is not a grant, and the pasted line still works', async () => {
+    const w = world();
+    const R = w.R();
+    const req = await R.enr.request({ to: 'ryan', adapters: ['vault'], post: false });
+    const res = await w.A.enr.approve(req.words, { request: req.blob, blob: true, ticket: 'PROJ-1' });
+    assert.deepEqual(res.notice, { delivered: ['fake'] });
+    // positive control: the requester's own router really receives it (a check of the hub alone would pass if it were dropped)
+    const { messages } = await R.router.receive();
+    // a requester with an empty (open) registry also gets the ENROLL-APPROVED record, which says nothing about where the grant is
+    assert.deepEqual(messages.map((m) => m.envelope.marker), ['ENROLL-GRANT', 'ENROLL-APPROVED']);
+    const got = messages.filter((m) => m.envelope.marker === 'ENROLL-GRANT');
+    assert.equal(got.length, 1, 'the notice reaches the requester');
+    const e = got[0].envelope;
+    assert.equal(e.from, 'ryan');
+    assert.equal(e.subject, 'agent-n grant posted');
+    const n = noticeOf(e);
+    assert.deepEqual([n.grant_id, n.where, n.expires_at], [res.grant_id, 'PROJ-1', res.expires_at]);
+    assert.match(n.text, /^grant issued: it will be posted in ticket or channel PROJ-1, expires 2026-12-07T10:15:00.000Z/);
+    // no ciphertext, no grant line, nothing the scanner would stop
+    for (const f of sealedFields) assert.equal(JSON.parse(e.body)[f], undefined, f);
+    assert.ok(!e.body.includes('agent-bus-enroll-grant/1') && !e.body.includes(res.blob));
+    assert.deepEqual(scan(`${e.subject}\n${e.body}`), []);
+    for (const s of secretsOf(w, { header: decodeGrant(res.blob).h })) assert.ok(!e.body.includes(s), 'a secret is in the notice');
+    assert.ok(e.ttl <= 900, 'the notice lives no longer than the grant');
+    assert.equal(e.needs, 'none');
+    assert.equal(w.A.router.sink.list('pending').some((r) => r.marker === 'ENROLL-GRANT'), false, 'never in the record queue');
+
+    // accept() on the bus: the notice is not a grant. Not refused, not counted as refused; "not yet", and it says where to look
+    assert.equal(await R.enr.accept(), null);
+    assert.deepEqual(R.enr.lastNotice, { approver: 'ryan', where: 'PROJ-1', expires_at: res.expires_at });
+    assert.equal((await R.router.receive()).messages.filter((m) => m.envelope.marker === 'ENROLL-GRANT').length, 0, 'and it is marked handled');
+    assert.equal(R.router.state.hasEnrollPending('agent-n'), true, 'the request is still pending');
+    assert.equal((await R.enr.accept({ blob: res.blob })).agent, 'agent-n');
+  });
+
+  it('a requester whose registry is already closed to the approver still receives the notice (intake admits it), and not the ENROLL-APPROVED record', async () => {
+    const w = world();
+    const R = w.R();
+    R.router.config.registry.agents = { 'someone-else': { may_send: '*' } }; // closed registry that does not list ryan
+    assert.equal(R.router.closed, true);
+    const req = await R.enr.request({ to: 'ryan', adapters: ['vault'], post: false });
+    await w.A.enr.approve(req.words, { request: req.blob, blob: true });
+    const all = (await R.router.receive()).messages;
+    // ENROLL-APPROVED is dropped there (unknown_sender): the notice is the only signal this requester gets
+    assert.deepEqual(all.map((m) => m.envelope.marker), ['ENROLL-GRANT']);
+    assert.ok(noticeOf(all[0].envelope));
+  });
+
+  it('a grant posted on the bus is not announced twice, and a real grant that follows a notice is accepted', async () => {
+    const w = world();
+    const R = w.R();
+    const req = await R.enr.request({ to: 'ryan', adapters: ['vault'], post: false });
+    const viaBus = await w.A.enr.approve(req.words, { request: req.blob, blob: true, post: true });
+    assert.equal(viaBus.notice, null, 'the grant itself is the signal');
+    assert.equal(w.hub.box('agent-n').inbox.filter((m) => m.envelope.marker === 'ENROLL-GRANT').length, 1);
+    assert.equal(noticeFrom(w.hub), undefined, 'and it is a grant, not a notice');
+    // a notice first, then a real grant: the real one wins
+    const w2 = world();
+    const R2 = w2.R();
+    const req2 = await R2.enr.request({ to: 'ryan', adapters: ['vault'], post: false });
+    await w2.A.enr.approve(req2.words, { request: req2.blob, blob: true });
+    await w2.A.enr.approve(req2.words, { request: req2.blob, blob: true, post: true, force: true });
+    const joined = await R2.enr.accept();
+    assert.equal(joined.agent, 'agent-n');
+  });
+
+  it('a message that only looks like a notice is not one: the body must say so and carry no grant', () => {
+    assert.equal(noticeOf({ body: 'grant posted' }), null);
+    assert.equal(noticeOf({ body: JSON.stringify({ v: 1, h: '{}', ct: 'x' }) }), null);
+    assert.equal(noticeOf({ body: JSON.stringify({ v: 1, notice: 'grant_posted', h: '{}' }) }), null, 'a grant that claims to be a notice');
+    assert.ok(noticeOf({ body: JSON.stringify({ v: 1, notice: 'grant_posted' }) }));
+  });
+
+  it('when the notice cannot be sent, the approval still stands and says so', async () => {
+    const w = world();
+    const R = w.R();
+    const req = await R.enr.request({ to: 'ryan', adapters: ['vault'], post: false });
+    w.A.router.config.routes = []; // the approver has no way to reach the requester
+    const res = await w.A.enr.approve(req.words, { request: req.blob, blob: true, ticket: 'PROJ-1' });
+    assert.equal(res.notice, null);
+    assert.ok(res.blob.startsWith('agent-bus-enroll-grant/1 '));
+    assert.ok(res.notes.some((n) => /"grant posted" notice could not be sent to agent-n \(no_adapter\): tell agent-n where the grant line is/.test(n)), res.notes.join('|'));
+    assert.equal((await R.enr.accept({ blob: res.blob })).agent, 'agent-n');
+  });
+});
+
 describe('enrollment: revoke', () => {
   it('removes the registry entry and lists, per adapter, who holds what and what to rotate', async () => {
     const w = world();
@@ -510,6 +681,12 @@ describe('enrollment: no secret appears anywhere', () => {
 
     await refused(w.A.enr.approve('amber anchor apple arrow aspen atlas', {}), 'no_such_request');
     snapshot();
+    // the same request answered a second time with a pasted grant: the "grant posted" notice goes on the bus, and must carry no secret either
+    const asText = await w.A.enr.approve(req.words, { request: req.blob, blob: true, force: true, ticket: 'PROJ-1' });
+    snapshot(JSON.stringify(asText), JSON.stringify(noticeFrom(w.hub)));
+    assert.ok(noticeFrom(w.hub), 'positive control: the notice is in the captured traffic');
+    seen.push(asText.blob); // the pasted grant line is ciphertext
+    secrets.push(...secretsOf(w, { header: decodeGrant(asText.blob).h }));
     const joined = await R.enr.accept();
     snapshot(JSON.stringify(joined), JSON.stringify(R.enr.status()), JSON.stringify(w.A.enr.status()));
     // the secrets are in exactly one place on the requester's machine: its store
@@ -673,7 +850,13 @@ describe('enrollment blob transport: the flow with no connectivity for the reque
     assert.deepEqual(Object.keys(res.adapters), ['slack', 'vault'], 'the requested adapters are the default');
     assert.ok(res.blob.startsWith('agent-bus-enroll-grant/1 '));
     assert.ok(res.blob_bytes < 3000 && res.blob_bytes === Buffer.byteLength(res.blob) && res.blob_limit === 3000);
-    assert.equal(grantFrom(w.hub), undefined, 'a pasted request is answered with a pasted grant: nothing went over the bus');
+    // a pasted request is answered with a pasted grant: no ciphertext goes over the bus, only the short "grant posted" notice
+    assert.equal(grantFrom(w.hub), undefined, 'no sealed grant went over the bus');
+    const posted = noticeFrom(w.hub);
+    assert.equal(noticeOf(posted)?.grant_id, res.grant_id, 'the only ENROLL-GRANT on the bus is the notice');
+    assert.deepEqual(res.notice, { delivered: ['fake'] });
+    assert.equal(JSON.parse(posted.body).h, undefined);
+    assert.ok(!posted.body.includes(res.blob) && !posted.body.includes('agent-bus-enroll-grant/1'));
 
     const header = decodeGrant(res.blob).h;
     const secrets = secretsOf(w, { header });
@@ -724,7 +907,7 @@ describe('enrollment blob transport: the flow with no connectivity for the reque
     await refused(m.enr.accept({ blob: grantN }), 'grant_wrong_recipient');
     assert.equal(m.store.get('vault/ROLE_KEY'), undefined);
     // the same agent asks again: the first grant no longer matches its key
-    await n.enr.request({ to: 'ryan', adapters: ['vault'], post: false });
+    await n.enr.request({ to: 'ryan', adapters: ['vault'], post: false, replace: true });
     await refused(n.enr.accept({ blob: grantN }), 'grant_wrong_recipient');
     assert.equal(n.store.get('vault/ROLE_KEY'), undefined);
   });

@@ -19,6 +19,6 @@ Pick the first word of the arguments:
 - **`send`**: pass the rest to `send`. Report the result line.
 - **`watch`**: start the watcher with the Monitor tool: command `AGENT_BUS_AGENT=<name> node "${CLAUDE_PLUGIN_ROOT}/scripts/agent-bus" watch`, the maximum timeout. Re-arm it when it expires.
 - **`status`**: run `status` and show it.
-- **`enroll`**: pass the rest to `enroll` (`request`, `pending`, `accept`, `exec`). Never run `enroll approve` or `enroll revoke` unless the user, as a listed approver, asked for that exact command with the fingerprint they read from the new agent's screen. Never print a credential.
+- **`enroll`**: pass the rest to `enroll` (`request`, `pending`, `accept`, `exec`). Never run `enroll approve`, `enroll revoke` or `enroll auto-release` unless the user, as a listed approver, asked for that exact command with the fingerprint they read from the new agent's screen. Never print a credential.
 
 With no arguments, run `status` and `inbox` and report briefly.

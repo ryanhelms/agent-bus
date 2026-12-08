@@ -107,6 +107,60 @@ describe('cli: enroll', () => {
   });
 });
 
+describe('cli: the grant notice and the polling pattern', () => {
+  it('a grant carried as text is announced on the bus: accept on the bus says where to look, and accept --in then enrols', () => {
+    const { A, R, secretEnv } = machines(); // one shared local bus
+    const req = R.run('agent-n', ['enroll', 'request', '--to', 'ryan', '--adapters', 'slack', '--out', '-']); // not posted: the line is carried by hand
+    assert.equal(req.code, 0, req.err);
+    const words = /^fingerprint: (\S+)$/m.exec(req.err)[1];
+    const ok = A.run('ryan', ['enroll', 'approve', ...words.split('-'), '--in', '-', '--thread', 'PROJ-1'], secretEnv, req.out);
+    assert.equal(ok.code, 0, ok.err);
+    assert.match(ok.err, /notice: told agent-n the grant was posted \(no ciphertext in it\), via local/);
+    const grant = ok.out.trim();
+    assert.match(grant, /^agent-bus-enroll-grant\/1 /);
+
+    // the waiting agent's watcher wakes on one line, and the line is not a grant
+    const watch = R.run('agent-n', ['inbox']);
+    assert.match(watch.out, /ENROLL-GRANT agent-n grant posted/);
+    assert.ok(!watch.out.includes('agent-bus-enroll-grant/1'), 'no grant line on the bus');
+    // accept --timeout is the documented way to wait on the bus: the notice must end the wait at once, with the hint, not be lost on the next poll
+    const t0 = Date.now();
+    const poll = R.run('agent-n', ['enroll', 'accept', '--timeout', '20']);
+    assert.ok(Date.now() - t0 < 10_000, 'it did not wait out the timeout');
+    assert.equal(poll.code, 3, 'not on the bus');
+    assert.match(poll.err, /the grant is not on the bus/);
+    assert.match(poll.err, /ryan says the grant was issued and will be posted in PROJ-1, and expires/);
+    assert.match(poll.err, /enroll accept --in/);
+    const again = R.run('agent-n', ['enroll', 'accept']);
+    assert.equal(again.code, 3, 'the notice was handled: a later poll just says no grant yet');
+    const done = R.run('agent-n', ['enroll', 'accept', '--in', '-'], {}, `Posted by the approver:\n${grant}\n`);
+    assert.equal(done.code, 0, done.err);
+    assert.match(done.out, /enrolled agent-n/);
+    for (const text of [...A.log, ...R.log].join('\n').split('\n')) assert.ok(!text.includes(BOT), 'a credential is in the output');
+  });
+});
+
+describe('cli: a second enroll request', () => {
+  it('is refused with the cost while the first has no accepted grant, and --replace says what it threw away', () => {
+    const { R } = machines();
+    const first = R.run('agent-n', ['enroll', 'request', '--to', 'ryan']);
+    assert.equal(first.code, 0, first.err);
+    const words = /^fingerprint: (\S+)$/m.exec(first.out)[1];
+    const key = fs.readFileSync(path.join(R.home, 'creds', 'enroll-key', 'agent-n'), 'utf8');
+    const again = R.run('agent-n', ['enroll', 'request', '--to', 'ryan']);
+    assert.equal(again.code, 1);
+    assert.match(again.err, /request_pending/);
+    assert.match(again.err, new RegExp(words));
+    assert.match(again.err, /--replace/);
+    assert.equal(fs.readFileSync(path.join(R.home, 'creds', 'enroll-key', 'agent-n'), 'utf8'), key, 'the key is unchanged');
+    const forced = R.run('agent-n', ['enroll', 'request', '--to', 'ryan', '--replace']);
+    assert.equal(forced.code, 0, forced.err);
+    assert.match(forced.out, new RegExp(`replaced the earlier request \\(fingerprint ${words}`));
+    assert.match(forced.out, /can no longer be opened/);
+    assert.notEqual(fs.readFileSync(path.join(R.home, 'creds', 'enroll-key', 'agent-n'), 'utf8'), key);
+  });
+});
+
 describe('cli: enroll over pasted text (two machines, no shared bus at all)', () => {
   it('request --out, approve --in, accept --in: lines carried by hand, noisy pasting, refusals, and no secret in any output', () => {
     const { A, R, shared, secretEnv } = machines({ isolated: true });
