@@ -5,15 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { createEnvelope, parseText, problems, toText } from '../lib/envelope.mjs';
-import { pluginVersion, versionNote } from '../lib/version.mjs';
+import { gitCommit, pluginVersion, versionNote } from '../lib/version.mjs';
 
 describe('plugin version', () => {
   it('is the install directory name (a 12-character commit)', () => {
     assert.equal(pluginVersion({ env: {}, root: '/x/cache/market/agent-bus/aa81e4dd50b3' }), 'aa81e4dd50b3');
   });
 
-  it('is null for a checkout that is not an install', () => {
-    assert.equal(pluginVersion({ env: {}, root: '/x/src/plugins/agent-bus' }), null);
+  it('is null for a directory that is neither an install nor in a git checkout', () => {
+    assert.equal(pluginVersion({ env: {}, root: '/nonexistent/src/plugins/agent-bus' }), null);
+  });
+
+  it('AGENT_BUS_VERSION=none means no version, even in a checkout', () => {
+    assert.equal(pluginVersion({ env: { AGENT_BUS_VERSION: 'none' }, root: import.meta.dirname }), null);
   });
 
   it('AGENT_BUS_VERSION overrides it, lower case, 12 characters; a bad value is ignored', () => {
@@ -56,7 +60,7 @@ describe('version on the wire (CLI, local adapter)', () => {
   beforeEach(() => { dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-ver-'))); fs.mkdirSync(path.join(dir, 'work')); });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
   const as = (agent, version) => (args) => {
-    const env = { PATH: process.env.PATH, HOME: dir, AGENT_BUS_CONFIG: path.join(dir, 'config.json'), AGENT_BUS_ROOT: path.join(dir, 'root'), AGENT_BUS_NO_PROJECT_CONFIG: '1', AGENT_BUS_AGENT: agent, ...(version ? { AGENT_BUS_VERSION: version } : {}) };
+    const env = { PATH: process.env.PATH, HOME: dir, AGENT_BUS_CONFIG: path.join(dir, 'config.json'), AGENT_BUS_ROOT: path.join(dir, 'root'), AGENT_BUS_NO_PROJECT_CONFIG: '1', AGENT_BUS_AGENT: agent, AGENT_BUS_VERSION: version ?? 'none' };
     const r = spawnSync(process.execPath, [BIN, ...args], { env, cwd: path.join(dir, 'work'), encoding: 'utf8' });
     return { code: r.status, out: r.stdout, err: r.stderr };
   };
@@ -86,5 +90,78 @@ describe('version on the wire (CLI, local adapter)', () => {
   it('status shows the version of this copy', () => {
     assert.match(as('agent-a', 'aa81e4dd50b3')(['status']).out, /version: {3}aa81e4dd50b3/);
     assert.match(as('agent-a')(['status']).out, /version: {3}\(not an installed copy: none sent\)/);
+  });
+});
+
+describe('version from a git checkout, read without git', () => {
+  const A = 'a'.repeat(8) + '0123456789abcdef0123456789abcdef';
+  const B = 'b'.repeat(40);
+  let t;
+  beforeEach(() => { t = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-git-'))); });
+  afterEach(() => fs.rmSync(t, { recursive: true, force: true }));
+  const w = (p, text) => { fs.mkdirSync(path.dirname(path.join(t, p)), { recursive: true }); fs.writeFileSync(path.join(t, p), text); };
+  const plugin = () => { fs.mkdirSync(path.join(t, 'repo/plugins/agent-bus'), { recursive: true }); return path.join(t, 'repo/plugins/agent-bus'); };
+
+  it('a loose branch ref, found from the plugin directory two levels down', () => {
+    const root = plugin();
+    w('repo/.git/HEAD', 'ref: refs/heads/main\n');
+    w('repo/.git/refs/heads/main', A + '\n');
+    assert.equal(gitCommit(root), A.slice(0, 12));
+    assert.equal(pluginVersion({ env: {}, root }), A.slice(0, 12));
+  });
+
+  it('a packed ref, and a detached HEAD', () => {
+    const root = plugin();
+    w('repo/.git/HEAD', 'ref: refs/heads/main\n');
+    w('repo/.git/packed-refs', `# pack-refs with: peeled\n${B} refs/heads/other\n${A} refs/heads/main\n`);
+    assert.equal(gitCommit(root), A.slice(0, 12));
+    w('repo/.git/HEAD', B + '\n');
+    assert.equal(gitCommit(root), B.slice(0, 12));
+  });
+
+  it('a linked worktree: .git file -> <repo>/.git/worktrees/<name>, refs from the common directory', () => {
+    w('main/.git/refs/heads/feat', A + '\n');
+    w('main/.git/worktrees/wt/HEAD', 'ref: refs/heads/feat\n');
+    w('main/.git/worktrees/wt/commondir', '../..\n');
+    fs.mkdirSync(path.join(t, 'wt/plugins/agent-bus'), { recursive: true });
+    w('wt/.git', `gitdir: ${path.join(t, 'main/.git/worktrees/wt')}\n`);
+    assert.equal(gitCommit(path.join(t, 'wt/plugins/agent-bus')), A.slice(0, 12));
+  });
+
+  it('refuses a .git file whose gitdir is not a worktrees entry, or whose commondir points elsewhere', () => {
+    fs.mkdirSync(path.join(t, 'wt'), { recursive: true });
+    w('elsewhere/HEAD', A + '\n');
+    w('wt/.git', `gitdir: ${path.join(t, 'elsewhere')}\n`);
+    assert.equal(gitCommit(path.join(t, 'wt')), null);
+    w('main/.git/worktrees/wt/HEAD', A + '\n');
+    w('main/.git/worktrees/wt/commondir', '../../../other/.git\n');
+    fs.mkdirSync(path.join(t, 'other/.git'), { recursive: true });
+    w('wt/.git', `gitdir: ${path.join(t, 'main/.git/worktrees/wt')}\n`);
+    assert.equal(gitCommit(path.join(t, 'wt')), null);
+  });
+
+  it('refuses a ref that climbs out, and a ref file that links outside the git directory', () => {
+    const root = plugin();
+    w('secret', A + '\n');
+    w('repo/.git/HEAD', 'ref: refs/../../secret\n');
+    assert.equal(gitCommit(root), null);
+    w('repo/.git/HEAD', 'ref: refs/heads/main\n');
+    fs.mkdirSync(path.join(t, 'repo/.git/refs/heads'), { recursive: true });
+    fs.symlinkSync(path.join(t, 'secret'), path.join(t, 'repo/.git/refs/heads/main'));
+    assert.equal(gitCommit(root), null);
+  });
+
+  it('gives null for a HEAD that is not a commit or a ref, and when no .git is near', () => {
+    const root = plugin();
+    w('repo/.git/HEAD', 'garbage\n');
+    assert.equal(gitCommit(root), null);
+    assert.equal(gitCommit(path.join(t, 'nothing-here')), null);
+  });
+
+  it('matches git itself on this checkout, when git is there', (ctx) => {
+    const here = path.join(import.meta.dirname, '..');
+    const r = spawnSync('git', ['-C', here, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+    if (r.status !== 0) return ctx.skip('no git checkout here');
+    assert.equal(gitCommit(here), r.stdout.trim().slice(0, 12));
   });
 });
