@@ -80,7 +80,7 @@ describe('record sink', () => {
     t += 1000;
     s.write(e2);
     const n = s.next();
-    assert.deepEqual(Object.keys(n).sort(), ['attempts', 'body', 'id', 'issue', 'lease_until', 'marker']);
+    assert.deepEqual(Object.keys(n).sort(), ['attempts', 'body', 'id', 'issue', 'lease', 'lease_until', 'marker']);
     assert.equal(n.id, e1.id, 'oldest first');
     assert.equal(n.issue, 'PROJ-1');
     assert.ok(n.body.startsWith('agent-a: EVIDENCE PROJ-1\nfirst') && n.body.endsWith(`bus-id: ${e1.id}`), 'the body is the exact comment text');
@@ -117,4 +117,28 @@ describe('record sink', () => {
     t += 20 * 60_000;
     assert.equal(s.claim().length, 1);
   });
+});
+
+it('recovers an interrupted claim, then fences stale workers and leases after reclamation', () => {
+  const e = env();
+  const start = Date.parse('2026-12-08T09:00:00Z');
+  let time = start;
+  const now = () => new Date(time);
+  const original = new RecordSink({dir,owner:'original',now});
+  const replacement = new RecordSink({dir,owner:'replacement',now});
+  original.write(e);
+  const interrupted = {
+    ...original.list()[0], status:'claimed', attempts:1, claimed_by:'original', lease:'initial-lease',
+    claimed_at:now().toISOString(), lease_until:new Date(start+900000).toISOString()
+  };
+  fs.writeFileSync(path.join(dir,'.transition.json'),JSON.stringify({from:'pending',to:'claimed',record:interrupted}));
+  assert.equal(replacement.list('pending').length,0);
+  assert.equal(replacement.list('claimed')[0].lease,'initial-lease');
+  assert.equal(replacement.claim().length,0);
+  time += 900001;
+  const [next] = replacement.claim();
+  assert.notEqual(next.lease,interrupted.lease);
+  assert.throws(()=>original.done(e.id,{lease:interrupted.lease}),err=>err.code==='stale_lease');
+  assert.throws(()=>replacement.fail(e.id,'stale',interrupted.lease),err=>err.code==='stale_lease');
+  assert.equal(replacement.done(e.id,{lease:next.lease}).status,'done');
 });

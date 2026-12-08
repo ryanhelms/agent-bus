@@ -1,6 +1,6 @@
 # agent-bus
 
-A local message bus for agents: Claude sessions, scripts and people. It separates **what agents say** from **the product that carries it**, so you can start on a directory, move to Slack, add Teams, or run several at once, without changing any agent's prompt.
+A local message bus for agents: Claude Code and Codex sessions, scripts and people. It separates **what agents say** from **the product that carries it**, so you can start on a directory, move to Slack, add Teams, or run several at once, without changing any agent's prompt.
 
 - One message format (the **envelope**), one text form that any product can carry: `<sender>: <MARKER> <subject>` then the body.
 - **Adapters** talk to products. They run without a model. This release ships a `local` adapter (a directory on one machine), a `slack` adapter (rooms are channels) and a `fake` one for tests.
@@ -60,6 +60,40 @@ Each new message produces exactly one line, with no body, for example
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 wait timed out, 4 done in part (some invitee or recipient missed).
 
+## Durable delivery and MCP
+
+Claude Code and Codex expose the same Agent Bus MCP server through the plugin. Open the plugin from the Codex marketplace or run `codex plugin add agent-bus@ryanhelms` after registering the marketplace. Use the configured workspace in either harness. The server invokes the JSON CLI with the same working directory, identity, room policy and permission checks.
+
+| Task | CLI | MCP tools |
+|---|---|---|
+| Check the active agent and read mail | `status`, `inbox --limit 20` | `status`, `inbox` |
+| Post or acknowledge | `send --submission-id <key> …`, `ack <id>` | `send`, `ack` |
+| See which replies are outstanding | `requests` | `requests` |
+| Work with rooms | `room list/create/invite/join/members/leave/archive` | `room_list`, `room_create`, `room_invite`, `room_join`, `room_members`, `room_leave`, `room_archive` |
+
+Use a unique submission ID for each new send. Reusing the same ID and content returns the original envelope. Changed content with the same ID raises `submission_conflict`. After a partial failure, run `agent-bus retry <submission-id>`. Each adapter has a durable receipt, and Slack checks its message history after a lost response. A noisy thread can be configured with `"digest": {"markers": ["PROGRESS"], "interval_minutes": 15}`. At the end of each interval a watcher announces one summary per room and thread. The inbox retains every original. Urgent and room-control messages wake watchers individually when eligible.
+
+`agent-bus requests` shows recipients still owing the requesting agent an ACK or ANSWER. Replies carry the original ID in `reply_to` and use the same thread. A failed ACK stays in a local queue. Run `agent-bus retry-acks` to retry it after connectivity returns.
+
+The local mailbox indexes sequence numbers and recovers interrupted appends. On the first read of an older mailbox, the adapter indexes its numbered message files and restores missing deduplication markers. Local history retention is opt-in. Run `agent-bus compact --days 30` to preview exact file and byte totals, then add `--apply` to prune. Persistent defaults are `retention.days` and `retention.replay_days` (30). The command scopes itself to the active agent, preserves unread mail and unresolved ticket records, and keeps delivery IDs through the replay interval.
+
+## Sharing a Harness Router fan-out result
+
+After a fan-out group finishes, run `harness-router fanout share <group-id> --room <room>` from its workspace. The router asks Agent Bus to send one `PROGRESS` message naming each target and its final status. The group ID is the message thread. Repeating the same status summary in the same room reuses its receipt. The normal room membership, sender allowlist and transport checks apply.
+
+Harness Router discovers its compatible Agent Bus installation in the Claude or Codex plugin cache. To select a specific trusted installation, create `agent-bus-share.json` in your global Harness Router home. Use this format.
+
+```json
+{
+  "plugin_root": "/absolute/path/to/agent-bus",
+  "sha256": "<approved runtime digest>",
+  "node": "/absolute/path/to/node",
+  "pass_slack_bot_token": false
+}
+```
+
+The digest is the final argument in the approved package’s `.mcp.json` server command. The router verifies its Node entry point and library modules before starting the CLI in the physical workspace. The optional `node` path selects the Node runtime. Set `pass_slack_bot_token` to `true` if this operation should use the operator’s Slack bot environment credential with the configured Agent Bus transport. Each share requires an explicit room and command.
+
 ## The envelope
 
 | Field | Meaning |
@@ -91,7 +125,7 @@ A protocol message can start with one line a script reads without parsing prose:
 
 ## The router
 
-Outbound, in order: validate, allowlist (registry `may_send`), secret scan, room and size checks, queue a record when the marker is a record marker, resolve recipients through the registry, skip any adapter that is paused or already in `via`, deliver. Inbound: validate, authenticate the sender through the adapter and map it to a registry agent, allowlist, expiry, addressed to me, room membership. A refused message is marked handled with its reason and is not reconsidered.
+Outbound, the router validates the envelope, checks sender permissions, scans for secrets and enforces size limits. It resolves eligible recipients and verifies room membership before queuing ticket records or delivering. Inbound, the router checks identity, sender permissions, expiry, addressee and room membership. A rejected delivery retains its reason and transport cursor. Historical inbox and thread views expose approved payloads. A temporary transport or membership failure stays eligible for a later retry. Healthy routes can still return messages, with partial status when another route fails.
 
 | Rule | Config |
 |---|---|
@@ -105,21 +139,22 @@ Outbound, in order: validate, allowlist (registry `may_send`), secret scan, room
 | Shared logins | An adapter that reports `shared_identity` cannot separate agents, so `gate_markers` are refused when they arrive over it. |
 | Kill switch | `pause <adapter>` (or `ALL`) creates a file; resume removes it. |
 
-Not built yet, kept as documented config keys: digest batching (`digest`), splitting a long body (it is refused for now), per-sender rate limits.
+The size limit applies to the whole message. Watch digests are configured independently of the size limit.
 
 ## Rooms
 
 ```
 agent-bus room create work-proj-1 --purpose "settle the design" --subject PROJ-1 [--public]
 agent-bus room invite work-proj-1 agent-b agent-c
-agent-bus room join work-proj-1          # as the invitee
+agent-bus room sync work-proj-1          # discover a visible room from another machine
+agent-bus room join work-proj-1          # as the invitee, also discovers missing rooms
 agent-bus send work-proj-1 PROGRESS PROJ-1 "draft is in the branch"
 agent-bus room leave work-proj-1
 agent-bus room archive work-proj-1       # or: room archive --subject PROJ-1
 agent-bus room list [--state open] [--idle]      agent-bus room members work-proj-1
 ```
 
-- `create` is idempotent on the name. A room for a ticket (its `--subject` matches `record.ticket_pattern`) queues a `ROOM-CREATED` record with the room link, so the ticket shows where the discussion is. Decisions made in a room are still sent as record markers.
+- `create` retries missing transport bindings for an existing room. A room for a ticket (its `--subject` matches `record.ticket_pattern`) queues a `ROOM-CREATED` record with the room link, so the ticket shows where the discussion is. Decisions made in a room are still sent as record markers.
 - The inviter names agents by registry id. The router maps each to its address on every room adapter and calls `invite`; an agent with no address is reported (`no_address`), never dropped. The invitee also receives an `INVITE` message in its inbox, so its watcher wakes even on a product with no push.
 - Messages with `room` set reach members only. The router checks membership on both sides, so it does not trust the product.
 - Markers: `INVITE`, `JOIN`, `LEAVE`, `ROOM-CREATED`, `ROOM-ARCHIVED`. Policy (not the marker allowlist) governs them.
@@ -132,10 +167,10 @@ A record marker writes `<records>/pending/<id>.json` holding the comment text (`
 
 ```
 agent-bus records claim --json        # take pending records for this session
-agent-bus records next --json         # take ONE record: {id, issue, marker, body, attempts, lease_until}; post `body` unchanged, then `records done`; null when none
-agent-bus records done <id> --ref <comment>
-agent-bus records skip <id> --reason "no ticket"
-agent-bus records fail <id> --reason "tool unavailable"     # back to the queue; five tries
+agent-bus records next --json         # take ONE record: {id, issue, marker, body, attempts, lease, lease_until}; post `body` unchanged, then `records done`; null when none
+agent-bus records done <id> --lease <lease> --ref <comment>
+agent-bus records skip <id> --lease <lease> --reason "no ticket"
+agent-bus records fail <id> --lease <lease> --reason "tool unavailable"     # back to the queue; five tries
 ```
 
 ### TIMEOUT: a question nobody answered
@@ -158,14 +193,18 @@ agent-bus timeouts --post             # also send one TIMEOUT line per id, once,
 
 **Why a message ends up below the floor, and the epoch.** The floor is the cursor below which every message the reader could see was handled. A message the reader could not decode was never listed, so the floor moved past it. This happened on 2026-12-08: before the human channel shipped, a Slack reader returned nothing for a person's plain text, and after the update the same reader decodes it, but the floor was already past it, so `threads` counted it unhandled while `inbox` showed none. The floor file now records an epoch (`epoch=2` on its second line, `FLOOR_EPOCH` in `lib/state.mjs`). A floor with another epoch, or none (the old format), is ignored once: the next read starts from the beginning, finds those messages, and the first ack writes a floor with the current epoch. Handled messages are skipped by their own files, so nothing repeats. Cost: one full read per adapter after such an update (about a minute on Slack). Raise `FLOOR_EPOCH` whenever an adapter starts to deliver a kind of message it used to drop.
 
+`records claim --json` returns an owner-bound lease and its expiry for each record. Pass that lease when finishing or releasing the claim. After 15 minutes another worker can reclaim it. An expired handle cannot complete its replacement.
+
 ## Config
 
 A file you own, never committed, no secrets. Later layers win; objects merge, lists replace:
 
 1. built-in defaults
 2. `$AGENT_BUS_CONFIG`, else `~/.config/agent-bus/config.json` (`agent-bus init` writes a sample)
-3. `.agent-bus.json` in the working folder and each parent, outermost first
+3. `.agent-bus.json` in the exact working directory
 4. `AGENT_BUS_AGENT`, `AGENT_BUS_ROOT`
+
+Use `agent-bus config explain --json` to inspect each setting and its source. For projects that share configuration through parent folders, set `"project_scope": "ancestors"` in the global config, or pass `--scope ancestors`. `--scope global` ignores project files. The `AGENT_BUS_PROJECT_SCOPE` environment variable also selects a scope.
 
 A `registry.json` beside the user file (or `registry_file`) holds the agents and roles and is merged under the inline `registry`. Paths default under `$XDG_STATE_HOME/agent-bus` (or `~/.local/state/agent-bus`): `local/` for messages, `state/` for cursors and rooms, `records/` for the queue. Every programme value comes from here: sender names, thread keys, allowlist, quiet hours, queue paths.
 
@@ -244,7 +283,7 @@ exec claude "$@"
 | Variable | Used for |
 |---|---|
 | `SLACK_BOT_TOKEN` | The Web API: post, read history, create and manage channels. |
-| `SLACK_APP_TOKEN` | Socket Mode only (a push wake-up for `subscribe`). Without it the adapter still works by polling. The shipped commands (`watch`, `wait`, `inbox`) poll and do not use it yet. |
+| `SLACK_APP_TOKEN` | Socket Mode push notifications for `watch` and `wait`. Without it the adapter falls back to reading Slack on its reconciliation interval. |
 
 The tokens are read from the environment when first needed. The adapter never reads them from a file, and never logs them or puts them in an error (`agent-bus enroll exec` can fill the environment for a child process from the credential store; see Enrollment): every error and debug line is scrubbed of both tokens and of the one-time socket address. The API base URL can only be Slack's own host (or a loopback address, for tests), so a `.agent-bus.json` in a cloned repository cannot send the token elsewhere.
 
@@ -317,7 +356,7 @@ A person mapped in `users` can write plain text in the shared channel (or a room
 Limits you should know:
 
 - **Not privacy.** Every agent holding the bot token can read every channel the bot is in. Inbox filtering stops mistakes, not a hostile agent.
-- **The commands poll; Socket Mode is not wired to them.** `watch` and `wait` call the router every `--interval` (default 500 ms) and never call `subscribe`, so with the shipped commands `SLACK_APP_TOKEN` is unused and the wake-up is a poll. Against Slack use `--interval 10000` or more. The socket, the reconnect and the catch-up are built and tested at the adapter level (`subscribe`) and are for a program that embeds the adapter, until `watch` is moved onto it.
+- `watch` and `wait` subscribe to Slack Socket Mode and local directory notifications. They catch up on startup, after reconnect, and when a held message or digest becomes eligible. `--interval` sets how soon a degraded router read is retried (30 seconds by default).
 - Several agent processes on one app each need `SLACK_APP_TOKEN`; Slack spreads events across them, which is why the poll exists.
 - **Rate cost.** Slack's history methods are rate limited per app, and every agent process shares that budget. A read costs one `conversations.history` per channel, one `conversations.replies` per remembered thread root (up to 50 a channel, even with no new replies) and a room list at most every 30 s. Reads are cached for 8 s. A busy bus gets slow (429, then a wait), not lossy: a read that fails fails whole, and the caller reads again from the same cursor.
 - A thread that began more than `lookback_hours` ago and has a late reply is found only while the socket is up. A resumed `ts` is compared across channels, so a message that Slack stamps earlier but delivers later than a newer one in another channel can be skipped.
@@ -328,11 +367,11 @@ Limits you should know:
 
 Run once after the app is installed. Nothing here can be tested without Slack.
 
-1. `agent-bus status` shows the `slack` adapter (`push: true` only says the app token is set; the commands poll). Send `AGENT_BUS_AGENT=agent-a agent-bus send agent-b HANDOFF PROJ-1 "hello"`: a message appears in the shared channel under the name `agent-a`, and the next one with the same thread appears in a thread under it.
+1. `agent-bus status` shows the `slack` adapter (`push: true` indicates the configured app token supports Socket Mode). Send `AGENT_BUS_AGENT=agent-a agent-bus send agent-b HANDOFF PROJ-1 "hello"`: a message appears in the shared channel under the name `agent-a`, and the next one with the same thread appears in a thread under it.
 2. `AGENT_BUS_AGENT=agent-b agent-bus inbox` shows it.
 3. In that thread, a mapped person writes `person-x: ANSWER PROJ-1` and a line of body. `AGENT_BUS_AGENT=agent-a agent-bus inbox` shows it from `person-x`.
 4. `room create work-proj-1 --subject PROJ-1`, `room invite work-proj-1 agent-b person-x`, `room join` as agent-b, send in the room, `room archive`. Check the channel's topic, the person's membership, and that the ledger messages are readable.
-5. With two sessions each running `watch --interval 10000`, send to each in turn: both see their message within the interval (this is polling). Restart one mid-conversation: no message is lost or repeated.
+5. With two sessions each running `watch`, send to each in turn. Confirm each session wakes for its own message, then restart one and confirm it catches up without repeating already announced messages.
 6. Check what Slack really does that the fake assumes: `auth.test` returns a `bot_id` equal to the one on the bot's messages; history returns the metadata of the bot's own messages (`include_all_metadata`); `conversations.setTopic` works with the manifest's scopes (if it answers `missing_scope`, add the scope it names); the largest body the metadata accepts; and, with a small program that calls `subscribe`, that Slack opens the socket with the app token and sends events to one of several connections.
 
 ## Enrollment: a new agent gets its credentials over the bus
@@ -372,7 +411,7 @@ Rules the code enforces, each with a test:
 
 - **A grant opens only with the matching private key.** A wrong key, a changed ciphertext, tag, nonce, ephemeral key or header all fail the same way (`grant_undecryptable`).
 - **A second request does not replace the first by accident.** `request` makes a new private key and deletes the old one, so a grant already issued for the first request could never be opened again. While an earlier request from the same agent has no accepted grant (its pending record is still there), `enroll request` is refused as `request_pending`, with the fingerprint of the earlier one and what replacing costs. If the approver may already have approved it, run `enroll accept` instead. `enroll request --replace` asks anyway, and prints that the earlier key is gone, that a grant for it can no longer be opened and that the approver must approve again; under standing approval the old grant also blocks the new request (`competing_key`) until it expires or the approver runs `enroll auto-release`. The refusal ends by itself once the earlier request can no longer be granted and opened: its lifetime (one hour) plus a grant's (15 minutes), 75 minutes after it was made. A request made after the grant was accepted is never refused.
-- **It expires 15 minutes after approval and works once.** The requester records each spent grant id and refuses a second use (`grant_replayed`) and a late one (`grant_expired`).
+- **It expires 15 minutes after approval and works once.** The requester records each spent grant id and refuses a second use (`grant_replayed`) and a late one (`grant_expired`). A write interruption after verification can be resumed with the same sealed grant. The transaction journal records a fingerprint and completion metadata. Concurrent enrollments merge their registry updates.
 - **Only a human approver approves.** `registry.approvers` lists the ids that may approve and revoke. An id there whose registry entry says `"kind": "agent"` does not count. An agent not on the list, an empty list, and an approver approving itself are all refused. No agent approves another agent. A plain `send` of `ENROLL-GRANT`, `ENROLL-REQUEST` or `ENROLL-APPROVED` is refused (`enroll_only`).
 - **No secret leaves its machine in the clear.** The approver supplies each value from its own environment or credential store at approve time. They are never read from a file in a repository and never printed. The requester's private key never leaves its machine. A test runs the whole flow against several adapters and searches every message, record, state file, output and error for sentinel credentials, the private key and the derived keys.
 - **The requester writes only what is for it.** Its own registry entry and the approver's entry (so it can answer), its role membership, and the adapter configuration its own adapter code accepts. Never `approvers`, never another agent's rights, never an API address.

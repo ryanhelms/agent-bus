@@ -1,5 +1,8 @@
 {
   "name": "agent-bus",
+  "version": "0.2.0",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
   "description": "A local message bus for agents: one envelope, swappable adapters, rooms, a router with allowlist and secret scan, and a watcher that wakes a Claude session only on a new message. Local and fake adapters need no credentials; the optional Slack adapter reads its tokens from environment variables.",
   "author": {
     "name": "ryanhelms"

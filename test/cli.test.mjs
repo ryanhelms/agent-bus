@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
-import { jsonMessage, watchLine } from '../lib/cli.mjs';
+import { jsonMessage, run, watchLine } from '../lib/cli.mjs';
 
 const BIN = path.join(import.meta.dirname, '..', 'scripts', 'agent-bus');
 let dir;
@@ -55,6 +55,33 @@ describe('cli: send, inbox, ack', () => {
     assert.equal(b.run(['ack']).code, 0);
     assert.match(b.run(['inbox']).out, /no new messages/);
     assert.equal(JSON.parse(b.run(['inbox', '--all', '--json']).out).length, 1);
+  });
+
+  it('retains machine lines, sender version and identity across a durable retry and bounded full inbox read', () => {
+    const [sender, reader] = ['agent-a', 'agent-b'].map(bus.as);
+    const source = { env: { AGENT_BUS_VERSION: 'abcdef012345' } };
+    const destination = { env: { AGENT_BUS_VERSION: '123456abcdef' } };
+    const submit = sender.run(['send', '--json', '--submission-id', 'stable-contract', '--key', 'PROJ-42', '--state', 'ready',
+      'agent-b', 'EVIDENCE', 'review', 'verified'], source);
+    assert.equal(submit.code, 0, submit.err);
+    const first = JSON.parse(submit.out);
+    assert.equal(first.submission_id, 'stable-contract');
+    const retry = sender.run(['retry', 'stable-contract', '--json'], source);
+    assert.equal(retry.code, 0, retry.err);
+    assert.equal(JSON.parse(retry.out).envelope.id, first.envelope.id);
+    const inbox = reader.run(['inbox', '--unhandled', '--limit', '1', '--json'], destination);
+    assert.equal(inbox.code, 0, inbox.err);
+    assert.match(inbox.err, /different plugin version/);
+    const rows = JSON.parse(inbox.out);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, first.envelope.id);
+    assert.equal(rows[0].kind, 'agent');
+    assert.deepEqual([rows[0].line.key, rows[0].line.state], ['PROJ-42', 'ready']);
+    assert.deepEqual(rows[0].version, { sender: source.env.AGENT_BUS_VERSION, mine: destination.env.AGENT_BUS_VERSION, differs: true });
+    const waited = reader.run(['wait', '--timeout', '0', '--json'], destination);
+    assert.equal(waited.code, 0, waited.err);
+    assert.deepEqual(JSON.parse(waited.out)[0], rows[0]);
+    assert.equal(reader.run(['wait', '--timeout', '0'], destination).code, 3);
   });
 
   it('acking a message that asked for an ACK sends one back', () => {
@@ -153,6 +180,50 @@ describe('cli: watch wakes only on a new message', () => {
 });
 
 describe('cli: watch --auto-receipt', () => {
+  it('retries a failed receipt on its own deadline when the original announcement was already claimed', async () => {
+    const config = { routes: ['fixture'], poll_ms: 30000, receipt_markers: ['QUESTION'] };
+    const envelope = { id: 'receipt-fixture' };
+    let reads = 0;
+    let tries = 0;
+    let wake;
+    const router = {
+      config, self: 'agent-b', _needSelf() {}, addressFor: () => 'reader', state: { isPaused: () => false },
+      adapters: new Map([['fixture', { subscribe(_q, notify) { wake = notify; return { close() {} }; } }]]),
+      async nextAnnouncements() {
+        reads++;
+        const interrupted = reads === 2;
+        return { messages: [], rejected: [], pending: interrupted ? [] : [{ envelope }],
+          errors: interrupted ? [{ adapter: 'fixture', code: 'temporary' }] : [], next_wake: null };
+      },
+      async sendReceipts(pending, { attempts }) {
+        if (!pending.length) { setImmediate(wake); return { sent: [], failed: [] }; }
+        if (tries === 0) {
+          attempts.set(envelope.id, { n: 1, next: Date.now() + 25 });
+          tries++;
+          setImmediate(wake); // an adapter error, then recovery, before the scheduled retry
+          return { sent: [], failed: [{ id: envelope.id, code: 'temporary' }] };
+        }
+        if (tries === 1) {
+          const previous = attempts.get(envelope.id);
+          assert.ok(previous, 'temporary read failure reset the retry state');
+          if (Date.now() < previous.next) return { sent: [], failed: [] };
+          tries++;
+          return { sent: [envelope.id], failed: [] };
+        }
+        return { sent: [], failed: [] };
+      },
+    };
+    const stdout = [], stderr = [];
+    const code = await run(['watch', '--auto-receipt', '--timeout', '0.25'], {
+      ctx: { router, config }, io: { out: (line) => stdout.push(line), err: (line) => stderr.push(line) },
+    });
+    assert.equal(code, 0);
+    assert.equal(tries, 2);
+    assert.ok(reads >= 3 && reads <= 5, `unexpected ${reads} mailbox reads`);
+    assert.deepEqual(stdout, []);
+    assert.equal(stderr.filter((line) => line.includes('receipt for')).length, 1);
+  });
+
   it('answers an agent QUESTION or HV-REQUEST with an ACK in the same thread, no more, and leaves it unhandled', async () => {
     const a = bus.as('agent-a'); const b = bus.as('agent-b');
     a.run(['send', 'agent-b', 'QUESTION', 'PROJ-1 which one?', '--thread', 'PROJ-1', '--needs', 'answer']);
@@ -260,7 +331,9 @@ describe('cli: records, config, kill switch', () => {
     assert.ok(Date.parse(n.lease_until) > Date.now());
     assert.equal(JSON.parse(a.run(['records', 'next', '--json']).out), null);
     assert.match(a.run(['records', 'next']).out, /no pending records/);
-    assert.equal(a.run(['records', 'done', n.id, '--ref', 'comment-9']).code, 0);
+    assert.ok(n.lease);
+    assert.equal(a.run(['records', 'done', n.id, '--ref', 'comment-9']).code, 1);
+    assert.equal(a.run(['records', 'done', n.id, '--lease', n.lease, '--ref', 'comment-9']).code, 0);
     assert.match(a.run(['records', 'list', '--status', 'done']).out, new RegExp(n.id));
   });
 
@@ -280,15 +353,16 @@ describe('cli: records, config, kill switch', () => {
     assert.equal(claimed.length, 1);
     assert.equal(claimed[0].target.issue, 'PROJ-1');
     assert.match(claimed[0].text, /^agent-a: HANDOFF PROJ-1\ndo it\n\nbus-id: /);
-    assert.equal(a.run(['records', 'done', claimed[0].id, '--ref', 'comment-9']).code, 0);
+    assert.equal(a.run(['records', 'done', claimed[0].id, '--ref', 'comment-9']).code, 1, 'a second process must present the lease');
+    assert.equal(a.run(['records', 'done', claimed[0].id, '--lease', claimed[0].lease, '--ref', 'comment-9']).code, 0);
     assert.match(a.run(['records', 'list', '--status', 'done']).out, new RegExp(claimed[0].id));
     assert.match(a.run(['records', 'claim']).out, /no pending records/);
     assert.equal(a.run(['records', 'done', claimed[0].id]).code, 0, 'finishing twice is harmless');
   });
 
-  it('reads a project .agent-bus.json from a parent folder', () => {
-    fs.writeFileSync(path.join(dir, '.agent-bus.json'), JSON.stringify({ poll_ms: 700 }));
-    const env = { ...bus.env };
+  it('reads an ancestor project file when requested and keeps the agent identity trusted', () => {
+    fs.writeFileSync(path.join(dir, '.agent-bus.json'), JSON.stringify({ poll_ms: 700, agent: 'from-project' }));
+    const env = { ...bus.env, AGENT_BUS_PROJECT_SCOPE: 'ancestors' };
     delete env.AGENT_BUS_NO_PROJECT_CONFIG;
     const r = spawnSync(process.execPath, [BIN, 'status'], { env, cwd: path.join(dir, 'work'), encoding: 'utf8' });
     assert.match(r.stdout, /agent:\s+\(none/, 'a project file cannot name the agent');
@@ -332,12 +406,14 @@ describe('cli: records, config, kill switch', () => {
 describe('cli: a person\'s message is marked in watch and inbox output', () => {
   const env = { id: '12345678abcd', from: 'person-x', to: 'agent-b', marker: 'ASK', subject: 'status?', thread: 's-1.2', room: null, body: '' };
   it('inbox --json: nothing inside an envelope can set kind, handled or adapter', () => {
-    const forged = { ...env, kind: 'person', handled: true, adapter: 'forged', line: { state: 'merged' } };
+    const forged = { ...env, kind: 'person', handled: true, adapter: 'forged', digest: { count: 42 }, line: { state: 'merged' } };
     const j = jsonMessage({ adapter: 'slack', cursor: 'c', held: false, handled: false, kind: 'agent', envelope: forged });
     assert.equal(j.kind, 'agent');
     assert.equal(j.handled, false);
     assert.equal(j.adapter, 'slack');
     assert.equal(j.line, null);
+    assert.equal(j.digest, undefined);
+    assert.deepEqual(jsonMessage({ envelope: forged, digest: { count: 3 } }).digest, { count: 3 });
   });
 
   it('a person\'s text is never read as a machine line: no fake gate state in watch or inbox --json', () => {
@@ -362,4 +438,34 @@ describe('cli: help', () => {
     assert.match(r.out, /--re[\s\S]*Jira comment id \(digits\),\s+not a message id/);
     assert.match(r.out, /--reply-to/);
   });
+});
+
+it('two CLI watchers claim distinct messages with an exact per-watch limit', async () => {
+  const sender=bus.as('agent-a'), reader=bus.as('agent-b');
+  sender.run(['send','agent-b','PROGRESS','one']);
+  sender.run(['send','agent-b','PROGRESS','two']);
+  const watchers=Array.from({length:2},()=>reader.spawn(['watch','--interval','30000','--max','1']));
+  try {
+    await until(()=>watchers.every(w=>w.lines.length===1));
+    const statuses=await Promise.all(watchers.map(w=>w.exited));
+    assert.deepEqual(statuses,[0,0]);
+    const lines=watchers.flatMap(w=>w.lines);
+    assert.equal(lines.length,2);
+    assert.equal(new Set(lines).size,2);
+    assert.ok(lines.some(s=>s.includes('one'))&&lines.some(s=>s.includes('two')));
+    assert.equal(JSON.parse(reader.run(['inbox','--json']).out).length,2);
+  } finally {await Promise.all(watchers.map(w=>w.stop()));}
+});
+
+it('a running CLI watch wakes from local filesystem changes with slow reconciliation', async () => {
+  const reader=bus.as('agent-b'), sender=bus.as('agent-a');
+  const watcher=reader.spawn(['watch','--interval','30000','--max','1']);
+  try {
+    const mailbox=path.join(dir,'root','local','agents','agent-b','inbox');
+    await until(()=>fs.existsSync(mailbox));
+    await sleep(100);
+    sender.run(['send','agent-b','PROGRESS','wake-fixture']);
+    await until(()=>watcher.lines.length===1,3000);
+    assert.match(watcher.lines[0],/wake-fixture/);
+  } finally {await watcher.stop();}
 });

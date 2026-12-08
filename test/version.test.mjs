@@ -8,6 +8,21 @@ import { createEnvelope, parseText, problems, toText } from '../lib/envelope.mjs
 import { gitCommit, pluginVersion, versionNote } from '../lib/version.mjs';
 
 describe('plugin version', () => {
+  it('reports the packaged runtime digest from a versioned marketplace install', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-versioned-'));
+    try {
+      const root = path.join(dir, '0.2.0');
+      fs.mkdirSync(root);
+      const pin = 'abcd'.repeat(16);
+      fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({
+        mcpServers: { 'agent-bus': { args: ['-e', 'fixture', '0.2.0', pin] } },
+      }));
+      assert.equal(pluginVersion({ env: {}, root }), pin.slice(0, 12));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is the install directory name (a 12-character commit)', () => {
     assert.equal(pluginVersion({ env: {}, root: '/x/cache/market/agent-bus/aa81e4dd50b3' }), 'aa81e4dd50b3');
   });

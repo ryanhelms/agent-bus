@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { loadConfig } from '../lib/config.mjs';
+import { DEFAULTS, loadConfig } from '../lib/config.mjs';
 
 let dir;
 beforeEach(() => { dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-cfg-'))); });
@@ -22,9 +22,9 @@ describe('config', () => {
   });
 
   it('layers: defaults, the user file, project files (outermost first), then the environment', () => {
-    put('user/config.json', { agent: 'user-agent', limits: { max_body_bytes: 100 }, rooms: { max_open: 3 } });
-    put('proj/.agent-bus.json', { poll_ms: 900, rooms: { max_open: 5 } });
-    put('proj/sub/.agent-bus.json', { poll_ms: 700 });
+    put('user/config.json', { project_scope: 'ancestors', agent: 'user-agent', limits: { max_body_bytes: 100 }, rooms: { max_open: 3 } });
+    put('proj/.agent-bus.json', { agent: 'outer', poll_ms: 900, rooms: { max_open: 5 } });
+    put('proj/sub/.agent-bus.json', { agent: 'inner', poll_ms: 700 });
     const cwd = path.join(dir, 'proj', 'sub', 'deep');
     fs.mkdirSync(cwd, { recursive: true });
     const { config, sources } = loadConfig({ cwd, env: env() });
@@ -39,7 +39,7 @@ describe('config', () => {
 
   it('can ignore project files', () => {
     put('proj/.agent-bus.json', { poll_ms: 900 });
-    assert.equal(loadConfig({ cwd: path.join(dir, 'proj'), env: env({ AGENT_BUS_NO_PROJECT_CONFIG: '1' }) }).config.poll_ms, 500);
+    assert.equal(loadConfig({ cwd: path.join(dir, 'proj'), env: env({ AGENT_BUS_NO_PROJECT_CONFIG: '1' }) }).config.poll_ms, DEFAULTS.poll_ms);
   });
 
   it('resolves relative paths against the file that names them', () => {
@@ -173,7 +173,7 @@ describe('config: a project file cannot set identity or policy', () => {
   it('AGENT_BUS_NO_PROJECT_CONFIG=1 still ignores the whole file', () => {
     put('user/config.json', userBase);
     put('proj/.agent-bus.json', { poll_ms: 900 });
-    assert.equal(loadConfig({ cwd: path.join(dir, 'proj'), env: env({ AGENT_BUS_NO_PROJECT_CONFIG: '1' }) }).config.poll_ms, 500);
+    assert.equal(loadConfig({ cwd: path.join(dir, 'proj'), env: env({ AGENT_BUS_NO_PROJECT_CONFIG: '1' }) }).config.poll_ms, DEFAULTS.poll_ms);
   });
 
   // The reviewer's findings on the first version of this change.
@@ -233,7 +233,7 @@ describe('config: a project file cannot set identity or policy', () => {
     put('user/config.json', userBase);
     put('proj/.agent-bus.json', { agent: 'ryan', root: './evil', registry: { roles: { coordinator: 'mallory' } }, poll_ms: 650 });
     fs.mkdirSync(path.join(dir, 'proj', 'a', 'b'), { recursive: true });
-    const { config } = loadConfig({ cwd: path.join(dir, 'proj', 'a', 'b'), env: env() });
+    const { config } = loadConfig({ cwd: path.join(dir, 'proj', 'a', 'b'), env: env(), scope: 'ancestors' });
     assert.equal(config.agent, null);
     assert.ok(!config.root.includes('evil'));
     assert.deepEqual(config.registry.roles, { coordinator: 'agent-a' });
@@ -249,9 +249,29 @@ describe('config: a project file cannot set identity or policy', () => {
 
   it('a wrong type for an allowed key is ignored, not merged', () => {
     const { config } = load({ poll_ms: 'fast', rooms: { max_open: { x: 1 }, name_prefix: 7 } });
-    assert.equal(config.poll_ms, 500);
+    assert.equal(config.poll_ms, DEFAULTS.poll_ms);
     assert.equal(config.rooms.max_open, 20);
     assert.equal(config.rooms.name_prefix, '');
   });
 });
 
+it('defaults to global plus exact working directory and identifies each effective value', () => {
+  const user = put('user/config.json',{limits:{max_body_bytes:333},rooms:{max_open:2}});
+  const parent = put('workspace/.agent-bus.json',{limits:{max_body_bytes:1000}});
+  const project = put('workspace/work/.agent-bus.json',{rooms:{max_open:9,admins:['untrusted']},'limits.max_body_bytes':2000,project_scope:'ancestors'});
+  const cwd = path.join(dir,'workspace','work');
+  const exact = loadConfig({cwd,env:env()});
+  assert.deepEqual(exact.sources,[user,project]);
+  assert.equal(exact.config.project_scope,'exact');
+  assert.equal(exact.config.limits.max_body_bytes,333);
+  assert.equal(exact.provenance['limits.max_body_bytes'],user);
+  assert.equal(exact.provenance['rooms.admins'],'built-in');
+  assert.equal(exact.provenance['rooms.max_open'],project);
+  const legacy = loadConfig({cwd,env:env(),scope:'ancestors'});
+  assert.deepEqual(legacy.sources,[user,parent,project]);
+  assert.equal(legacy.provenance['limits.max_body_bytes'],parent);
+  assert.deepEqual(loadConfig({cwd,env:env(),scope:'global'}).sources,[user]);
+  const disabled = loadConfig({cwd,env:env({AGENT_BUS_NO_PROJECT_CONFIG:'1'}),scope:'ancestors'});
+  assert.equal(disabled.config.project_scope,'global');
+  assert.equal(disabled.provenance.project_scope,'environment');
+});

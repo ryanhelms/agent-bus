@@ -1083,3 +1083,82 @@ describe('slack adapter: wiring and helpers', () => {
     assert.equal(parseTopic(''), null);
   });
 });
+
+it('drains more than fifty Slack continuation pages and refuses a repeated cursor', async () => {
+  const w=await workspace();
+  try {
+    const a=w.make(AGENTS.a);
+    for(let i=0;i<52;i++) w.fake.addChannel({name:'extra-'+i});
+    const paginate=w.fake._page.bind(w.fake);
+    w.fake._page=(items,params)=>paginate(items,{...params,limit:1});
+    const channels=await a._pages('conversations.list',{types:'public_channel'},'channels');
+    assert.equal(channels.length,53);
+    assert.equal(new Set(channels.map(c=>c.id)).size,53);
+    assert.equal(w.fake.requests.filter(r=>r.method==='conversations.list').length,53);
+    w.fake._page=(items,params)=>({...paginate(items,{...params,limit:1}),response_metadata:{next_cursor:'MTA='}});
+    await assert.rejects(a._pages('conversations.list',{},'channels'),err=>err.code==='pagination_stalled');
+  } finally {await w.cleanup();}
+});
+
+it('reconciles a posted Slack message after a lost response and process restart', async () => {
+  const w=await workspace();
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agent-bus-slack-receipt-'));
+  try {
+    const a=w.make(AGENTS.a), post=a.send.bind(a);
+    a.send=async (...args)=>{
+      await post(...args);
+      throw Object.assign(new Error('the response was lost'),{code:'network'});
+    };
+    const input={to:AGENTS.b,marker:'PROGRESS',subject:'retry-fixture',submission_id:'ambiguous-send'};
+    await assert.rejects(routerFor(a,{dir}).send(input),err=>err.code==='network');
+    const b=w.reopen(a), client=routerFor(b,{dir});
+    const recovered=await client.retrySubmission(input.submission_id);
+    assert.equal(recovered.delivered[0].receipt.duplicate,true);
+    assert.equal(w.fake.requests.filter(r=>r.method==='chat.postMessage').length,1);
+    assert.equal(w.fake.byName('agent-bus').messages.length,1);
+  } finally {await w.cleanup();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+it('connects CLI watch to Socket Mode and catches up after disconnect without polling the router', async () => {
+  const {run}=await import('../lib/cli.mjs');
+  const w=await workspace({pollMs:3600000,reconnectMinMs:350,reconnectMaxMs:350});
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agent-bus-watch-socket-'));
+  const a=w.make(AGENTS.a), b=w.make(AGENTS.b), router=routerFor(b,{dir});
+  const lines=[], errors=[];
+  const running=run(['watch','--max','2','--interval','30000','--timeout','8'],{
+    ctx:{router,config:router.config},io:{out:s=>lines.push(s),err:s=>errors.push(s)}
+  });
+  try {
+    await eventually(()=>b.socketState==='connected');
+    await a.send(mk({subject:'first-push'}));
+    await eventually(()=>lines.length===1);
+    w.fake.dropConnections();
+    await a.send(mk({subject:'during-reconnect'}));
+    assert.equal(await running,0);
+    assert.equal(lines.length,2,errors.join('\n'));
+    assert.match(lines[0],/first-push/);
+    assert.match(lines[1],/during-reconnect/);
+  } finally {await running;await w.cleanup();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+it('uses the persisted Slack thread locator when a lost reply was posted under an old root', async () => {
+  const w=await workspace({lookbackHours:1});
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agent-bus-old-thread-receipt-'));
+  try {
+    const a=w.make(AGENTS.a), channel=w.fake.byName('agent-bus'), thread='long-running';
+    await a.send(mk({thread}));
+    // The sender still remembers this thread. A fresh process's ordinary
+    // lookback can no longer see its root.
+    const old=String(Math.floor(Date.now()/1000)-10*86400)+'.000001';
+    channel.messages[0].ts=old;
+    a._threadRoots.set(channel.id+'|'+thread,old);
+    const post=a.send.bind(a);
+    a.send=async (...args)=>{await post(...args);throw Object.assign(Error('lost response'),{code:'network'});};
+    const opts={to:AGENTS.b,thread,marker:'PROGRESS',subject:'long-running',submission_id:'late-reply'};
+    await assert.rejects(routerFor(a,{dir}).send(opts),err=>err.code==='network');
+    assert.equal(channel.messages[1].thread_ts,old);
+    const retry=await routerFor(w.reopen(a),{dir}).retrySubmission(opts.submission_id);
+    assert.equal(retry.delivered[0].receipt.duplicate,true);
+    assert.equal(channel.messages.length,2);
+  } finally {await w.cleanup();fs.rmSync(dir,{recursive:true,force:true});}
+});

@@ -49,7 +49,7 @@ describe('local adapter: two sessions, one machine', () => {
       const mine = got.filter((g) => g.envelope.from === who).map((g) => Number(g.envelope.body.split(':')[1]));
       assert.deepEqual(mine, Array.from({ length: N }, (_, i) => i), `${who} messages arrive in the order sent`);
     }
-    assert.deepEqual(fs.readdirSync(path.join(dir, '.tmp')), [], 'no scratch files left behind');
+    assert.ok(!fs.readdirSync(dir).some(n=>n.endsWith('.tmp') || n==='.append.json'), 'no unfinished append left behind');
   });
 
   it('two processes creating the same room agree on one owner', async () => {
@@ -98,4 +98,51 @@ console.log(created);`;
     const file = path.join(root, 'agents', 'agent-b', 'inbox', '000000000001.json');
     assert.equal(fs.statSync(file).mode & 0o077, 0);
   });
+});
+
+it('deduplicates two concurrent processes and recovers a published envelope with an unfinished append', async () => {
+  const e = createEnvelope({ id:'same-message', from:'agent-a', to:'agent-b', marker:'PROGRESS', subject:'PROJ-1' });
+  const entry = lib('adapters/local.mjs');
+  const code = "const {LocalAdapter}=await import(process.argv[1]); const [root, e]=process.argv.slice(2); await new LocalAdapter({agent:'agent-a',root}).send(JSON.parse(e));";
+  const args = [entry,root,JSON.stringify(e)];
+  await Promise.all(Array.from({length:4}, () => child(code,args)));
+  const inbox = path.join(root,'agents','agent-b','inbox');
+  assert.equal(listSeq(inbox).length,1);
+  const file = path.join(inbox,'000000000001.json');
+  const record = JSON.parse(fs.readFileSync(file));
+  fs.unlinkSync(path.join(inbox,'.ids',e.id));
+  fs.writeFileSync(path.join(inbox,'.index.json'),JSON.stringify({first:1,last:0}));
+  fs.writeFileSync(path.join(inbox,'.append.json'),JSON.stringify({seq:1,id:e.id,record}));
+  await child(code,args);
+  assert.deepEqual(listSeq(inbox).map(f=>f.seq),[1]);
+  assert.ok(fs.existsSync(path.join(inbox,'.ids',e.id)));
+  assert.equal(fs.existsSync(path.join(inbox,'.append.json')),false);
+});
+
+it('migrates a noncontiguous pre-index mailbox and performs constant-work caught-up and small reads', async t => {
+  const to = new LocalAdapter({agent:'agent-b',root});
+  const inbox = path.join(root,'agents','agent-b','inbox');
+  fs.mkdirSync(inbox,{recursive:true});
+  const base = {from:'agent-a',to:'agent-b',marker:'PROGRESS',subject:'PROJ-1'};
+  for(const seq of [1,3,4]) {
+    const envelope = createEnvelope({...base,id:'legacy-'+seq});
+    fs.writeFileSync(path.join(inbox,String(seq).padStart(12,'0')+'.json'),JSON.stringify({envelope}));
+  }
+  assert.deepEqual((await to.history({})).map(m=>m.cursor),['000000000001','000000000003','000000000004']);
+  const sender = new LocalAdapter({agent:'agent-a',root});
+  assert.equal((await sender.send(createEnvelope({...base,id:'legacy-3'}))).duplicate,true);
+  const readdir = fs.readdirSync, read = fs.readFileSync;
+  let payloadReads=0;
+  t.mock.method(fs,'readdirSync',(dir,...rest)=>{
+    assert.notEqual(path.resolve(dir),inbox,'an indexed reader should never list the mailbox');
+    return readdir(dir,...rest);
+  });
+  t.mock.method(fs,'readFileSync',(file,...rest)=>{
+    if(path.dirname(file)===inbox && /^\d{12}\.json$/.test(path.basename(file))) payloadReads++;
+    return read(file,...rest);
+  });
+  assert.deepEqual(await to.history({},'000000000004'),[]);
+  assert.equal(payloadReads,0);
+  assert.equal((await to.history({limit:1})).length,1);
+  assert.equal(payloadReads,1);
 });

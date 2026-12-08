@@ -984,3 +984,54 @@ describe('enrollment blob transport: the flow with no connectivity for the reque
     await refused(none.A.enr.approve(req.words, { request: req.blob, blob: true }), 'no_approvers');
   });
 });
+
+it('resumes an interrupted credential write only with the original verified grant, including after expiry', async () => {
+  const w=world(), requester=w.R();
+  const req=await requester.enr.request({to:'ryan',adapters:['slack'],post:false});
+  const grant=(await w.A.enr.approve(req.words,{request:req.blob,blob:true})).blob;
+  const set=requester.store.set.bind(requester.store);
+  let writes=0;
+  requester.store.set=(key,value)=>{
+    set(key,value);
+    if (++writes===1) throw Error('simulated credential write interruption');
+  };
+  await assert.rejects(requester.enr.accept({blob:grant}),/simulated credential write interruption/);
+  const tx=JSON.parse(fs.readFileSync(path.join(w.dirR,'state','enroll','transactions','agent-n.json')));
+  assert.deepEqual(Object.keys(tx),['digest']);
+  assert.match(tx.digest,/^[a-f0-9]{64}$/);
+  const changed=decodeGrant(grant);
+  changed.ct=(changed.ct[0]==='a'?'b':'a')+changed.ct.slice(1);
+  const restarted=w.R();
+  await assert.rejects(restarted.enr.accept({blob:encodeBlob('grant',changed)}),err=>err.code==='enrollment_in_progress');
+  await assert.rejects(restarted.enr.request({to:'ryan',adapters:['slack'],post:false}),err=>err.code==='enrollment_in_progress');
+  w.clock.t+=3600000;
+  const result=await restarted.enr.accept({blob:grant});
+  assert.deepEqual(result.adapters,['slack']);
+  assert.equal(restarted.store.get('slack/SLACK_BOT_TOKEN'),BOT);
+  await assert.rejects(restarted.enr.accept({blob:grant}),err=>err.code==='grant_replayed');
+});
+
+it('merges independent concurrent enrollments into one registry across two CLI processes', async () => {
+  const {execFile}=await import('node:child_process'), {promisify}=await import('node:util');
+  const exec=promisify(execFile);
+  const w=world(), shared=path.join(w.dirR,'shared-registry.json');
+  w.clock.t=Date.now();
+  fs.writeFileSync(shared,JSON.stringify({}));
+  const jobs=[];
+  for(const agent of ['worker-one','worker-two']) {
+    const dir=tmp('enroll-concurrent'), requester=w.R(agent,dir);
+    const req=await requester.enr.request({to:'ryan',adapters:['slack'],post:false});
+    const grant=(await w.A.enr.approve(req.words,{request:req.blob,blob:true,role:'team'})).blob;
+    const input=path.join(dir,'sealed.txt');
+    fs.writeFileSync(input,grant);
+    fs.writeFileSync(requester.configPath,JSON.stringify({registry_file:shared}));
+    const env={HOME:dir,PATH:process.env.PATH,AGENT_BUS_AGENT:agent,AGENT_BUS_CONFIG:requester.configPath,
+      AGENT_BUS_ROOT:dir,AGENT_BUS_NO_PROJECT_CONFIG:'1',AGENT_BUS_CREDENTIAL_STORE:'file',AGENT_BUS_CREDENTIAL_DIR:path.join(dir,'creds')};
+    jobs.push(()=>exec(process.execPath,[path.join(import.meta.dirname,'..','scripts','agent-bus'),'enroll','accept','--in',input,'--json'],{env,cwd:dir}));
+  }
+  const results=await Promise.all(jobs.map(start=>start()));
+  assert.deepEqual(results.map(r=>JSON.parse(r.stdout).agent).sort(),['worker-one','worker-two']);
+  const registry=JSON.parse(fs.readFileSync(shared));
+  assert.deepEqual(registry.roles.team.sort(),['worker-one','worker-two']);
+  for(const id of registry.roles.team) assert.ok(registry.agents[id]);
+});

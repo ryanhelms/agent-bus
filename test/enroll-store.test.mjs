@@ -70,7 +70,15 @@ describe('credential stores', () => {
     for (const c of calls) assert.ok(!c.args.join(' ').includes(SENTINEL) && !c.args.join(' ').includes(Buffer.from(SENTINEL).toString('hex')), `the value is in a command line: ${c.args}`);
     assert.ok(calls.some((c) => c.args[0] === '-i' && c.input.includes('-s agent-bus/slack/SLACK_BOT_TOKEN')), 'the service is prefixed so it cannot collide with other items');
     assert.ok(calls.every((c) => !c.args.includes('agent-bus-slack-bot')));
-    assert.throws(() => new KeychainStore({ run, account: 'bad name' }), (e) => e.code === 'store_failed');
+    for (const account of ['employee@example.test','display name','一@example.test']) {
+      const enterprise=new KeychainStore({run,account});
+      assert.match(enterprise.account,/^encoded:[a-f0-9]{64}$/);
+      enterprise.set('app/CREDENTIAL',SENTINEL);
+      assert.equal(enterprise.get('app/CREDENTIAL'),SENTINEL);
+      enterprise.delete('app/CREDENTIAL');
+      assert.equal(enterprise.get('app/CREDENTIAL'),undefined);
+    }
+    assert.equal(s.account,'tester');
     assert.throws(() => new KeychainStore({ run: () => ({ status: 1, stdout: '' }), account: 't' }).set('a/B', SENTINEL), (e) => e.code === 'store_failed' && !e.message.includes(SENTINEL));
   });
 

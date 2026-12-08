@@ -1,0 +1,9 @@
+{
+  "name": "agent-bus",
+  "version": "0.2.0",
+  "description": "Send, receive and acknowledge routed agent messages through the Agent Bus CLI.",
+  "author": {"name": "ryanhelms"},
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {"displayName":"Agent Bus","shortDescription":"Coordinate agents through shared rooms and inboxes","developerName":"ryanhelms"}
+}

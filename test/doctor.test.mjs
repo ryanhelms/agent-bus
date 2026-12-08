@@ -94,11 +94,13 @@ describe('doctor', () => {
     assert.equal(by(missing, 'credential.slack.SLACK_BOT_TOKEN').level, 'fail');
     assert.equal(by(missing, 'credential.slack.SLACK_APP_TOKEN').level, 'warn', 'the app token is optional');
     assert.match(by(missing, 'credential.slack.SLACK_BOT_TOKEN').text, /missing/);
-    const present = await doctor({ env: { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP } });
+    const now = () => new Date('2026-12-08T00:00:00Z');
+    const present = await doctor({ now, env: { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP } });
     assert.equal(by(present, 'credential.slack.SLACK_BOT_TOKEN').level, 'ok');
     const out = JSON.stringify(present) + formatReport(present);
     assert.ok(!out.includes(BOT) && !out.includes(APP));
-    assert.ok(!out.includes(String(BOT.length)) && !out.includes(String(APP.length)), 'no length either');
+    const changed = await doctor({ now, env: { SLACK_BOT_TOKEN: BOT + 'xyz', SLACK_APP_TOKEN: APP + 'abcdef' } });
+    assert.deepEqual(changed, present, 'changing both credential lengths must yield an identical report');
     assert.match(out, /SLACK_BOT_TOKEN: present/);
   });
 

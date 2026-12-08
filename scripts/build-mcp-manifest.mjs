@@ -1,0 +1,13 @@
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+const root=fileURLToPath(new URL('../',import.meta.url));
+const walk=dir=>fs.readdirSync(path.join(root,dir),{withFileTypes:true}).flatMap(x=>x.isDirectory()?walk(dir+'/'+x.name):[dir+'/'+x.name]);
+const hash=crypto.createHash('sha256');
+for(const file of ['scripts/agent-bus',...walk('lib').filter(f=>f.endsWith('.mjs'))].sort()) hash.update(file+'\0').update(fs.readFileSync(path.join(root,file))).update('\0');
+const launch=fs.readFileSync(path.join(root,'scripts/mcp-launch.cjs'),'utf8'), version=JSON.parse(fs.readFileSync(path.join(root,'.codex-plugin/plugin.json'))).version;
+const config={mcpServers:{'agent-bus':{type:'stdio',command:'node',args:['-e',launch,version,hash.digest('hex')],env_vars:['AGENT_BUS_AGENT','AGENT_BUS_CONFIG','AGENT_BUS_ROOT','AGENT_BUS_PROJECT_SCOPE','AGENT_BUS_NO_PROJECT_CONFIG','AGENT_BUS_VERSION','AGENT_BUS_PLUGIN_ROOT','SLACK_BOT_TOKEN','SLACK_APP_TOKEN']}}};
+const body=JSON.stringify(config,null,2)+'\n';
+const file=path.join(root,'.mcp.json');
+if(process.argv.includes('--check')) {if(fs.readFileSync(file,'utf8')!==body) throw Error('Regenerate the Agent Bus MCP manifest');} else fs.writeFileSync(file,body);
