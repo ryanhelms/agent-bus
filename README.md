@@ -55,6 +55,7 @@ Each new message produces exactly one line, with no body, for example
 | `room create\|invite\|join\|leave\|archive\|list\|members` | Rooms (below). |
 | `records list\|claim\|done\|skip\|fail\|show` | The record queue (below). |
 | `enroll request\|pending\|approve\|accept\|revoke\|exec` | Give a new agent its credentials over the bus, encrypted to its own key (see Enrollment). |
+| `doctor [--offline] [--read] [--agent ID] [--json]` | Read-only checks of this setup, one fix line per problem: config files, identity, registry (self, `may_send` covers ACK, ANSWER, QUESTION, PROGRESS, coordinator role, a Slack person with no registry entry), keys a project file set that were ignored, credentials as `present` or `missing` (never a value or a length), records waiting over 30 minutes, then (unless `--offline`) one Slack `auth.test` with its latency. `--read` also times one inbox read in dry-run mode: it marks nothing handled, but a Slack read makes real calls: `conversations.list` or `users.conversations` to find the channel, `conversations.join` once if the bot is not yet in a public shared channel, paged `conversations.history`, and `conversations.replies` for each thread with new replies. It never enrols, writes no file and creates no directory (not even the state root). Exit 0 ok, 1 a failure, 4 warnings only. |
 | `status`, `pause <adapter>`, `resume <adapter>`, `init` | Inspect, kill switch, write a sample config. |
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 wait timed out, 4 done in part (some invitee or recipient missed).
