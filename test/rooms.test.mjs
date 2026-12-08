@@ -125,7 +125,7 @@ describe('rooms: records and hooks', () => {
     const recs = a.sink.list('pending');
     assert.equal(recs.length, 1);
     assert.equal(recs[0].marker, 'ROOM-CREATED');
-    assert.deepEqual(recs[0].target, { issue: 'PROJ-1' });
+    assert.equal(recs[0].target.issue, 'PROJ-1');
     assert.ok(recs[0].envelope.refs.includes('room:work-proj-1'));
   });
 

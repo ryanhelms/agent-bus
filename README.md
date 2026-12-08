@@ -127,7 +127,7 @@ agent-bus room list [--state open] [--idle]      agent-bus room members work-pro
 
 ## Records: the ticket sink without a credential
 
-A record marker writes `<records>/pending/<id>.json` holding the comment text (`<sender>: <MARKER> <subject>`, the body, and a last line `bus-id: <id>`) and the target ticket. `/bus flush-records` tells the running session to claim the pending records, post each as a comment with whatever ticket tool the session has, then mark it done. A record is written once per envelope id, a claim is atomic, and the `bus-id` line lets the session find an earlier post. The plugin itself never sees a ticket credential.
+A record marker writes `<records>/pending/<id>.json` holding the comment text (`<sender>: <MARKER> <subject>`, the body, and a last line `bus-id: <id>`) and the target ticket. The ticket is the first of these that matches `record.ticket_pattern`: the machine line's `key=`, the thread, the whole subject, the subject's first word; `send` says which one it used, or that there is none (the record is then skipped at flush). `/bus flush-records` tells the running session to claim the pending records, post each as a comment with whatever ticket tool the session has, then mark it done. A record is written once per envelope id, a claim is atomic, and the `bus-id` line lets the session find an earlier post. The plugin itself never sees a ticket credential.
 
 ```
 agent-bus records claim --json        # take pending records for this session

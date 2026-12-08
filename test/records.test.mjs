@@ -17,7 +17,7 @@ describe('record sink', () => {
     const e = env();
     const r = sink.write(e);
     assert.equal(r.queued, true);
-    assert.deepEqual(r.target, { issue: 'PROJ-1' });
+    assert.deepEqual(r.target, { issue: 'PROJ-1', from: 'thread' });
     const [rec] = sink.list('pending');
     assert.equal(rec.id, e.id);
     assert.ok(rec.text.startsWith('agent-a: EVIDENCE PROJ-1\nran the checks'));
@@ -37,6 +37,17 @@ describe('record sink', () => {
 
   it('has no target when neither thread nor subject is a ticket key', () => {
     assert.equal(sink.write(env({ subject: 'plain words', thread: 'misc' })).target, null);
+  });
+
+  it('takes the ticket from the machine line first, then thread, whole subject, subject first word', () => {
+    const line = 'agent-a: EVIDENCE key=PROJ-288 head=0123456789ab state=queued\n\nran it';
+    assert.deepEqual(sink.write(env({ subject: 'PROJ-288 evidence', thread: 'queue', body: line })).target, { issue: 'PROJ-288', from: 'line' });
+    assert.deepEqual(sink.write(env({ subject: 'PROJ-288 evidence', thread: 'queue' })).target, { issue: 'PROJ-288', from: 'subject-word' });
+    assert.deepEqual(sink.write(env({ subject: 'PROJ-7', thread: 'PROJ-9' })).target, { issue: 'PROJ-9', from: 'thread' });
+    assert.deepEqual(sink.write(env({ subject: 'PROJ-7', thread: 'PROJ-9', body: 'a: ACK key=PROJ-5 state=ready' })).target, { issue: 'PROJ-5', from: 'line' });
+    // a machine line whose key is not a ticket key falls through to the next source
+    assert.deepEqual(sink.write(env({ subject: 'PROJ-7 x', thread: 'misc', body: 'a: ACK key=notakey state=ready' })).target, { issue: 'PROJ-7', from: 'subject-word' });
+    assert.equal(sink.write(env({ subject: 'evidence for PROJ-7', thread: 'misc' })).target, null);
   });
 
   it('claims each record once, and finishing needs a claim', () => {

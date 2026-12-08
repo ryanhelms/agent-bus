@@ -212,6 +212,15 @@ describe('cli: records, config, kill switch', () => {
     assert.match(a.run(['records', 'list', '--status', 'done']).out, new RegExp(n.id));
   });
 
+  it('a record takes its ticket from the machine line and send says where it found it', () => {
+    const a = bus.as('agent-a');
+    const r = a.run(['send', 'agent-b', 'EVIDENCE', 'PROJ-288 evidence', 'ran it', '--thread', 'queue', '--key', 'PROJ-288', '--head', '0123456789abcdef', '--state', 'queued']);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /queued a record for the ticket PROJ-288 \(from the machine line key=\)/);
+    assert.match(a.run(['send', 'agent-b', 'EVIDENCE', 'PROJ-289 evidence', 'ran it', '--thread', 'queue']).out, /PROJ-289 \(from the subject's first word\)/);
+    assert.match(a.run(['send', 'agent-b', 'EVIDENCE', 'evidence', 'ran it', '--thread', 'queue']).out, /no ticket in the machine line, thread or subject/);
+  });
+
   it('a record marker is queued; claim, done; a repeat is not queued again', () => {
     const a = bus.as('agent-a');
     assert.match(a.run(['send', 'agent-b', 'HANDOFF', 'PROJ-1', 'do it']).out, /queued a record for the ticket PROJ-1/);
