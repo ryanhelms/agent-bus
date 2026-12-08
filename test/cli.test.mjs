@@ -199,6 +199,19 @@ describe('cli: rooms', () => {
 });
 
 describe('cli: records, config, kill switch', () => {
+  it('records next --json is one read: id, issue, body and lease; done --ref finishes it', () => {
+    const a = bus.as('agent-a');
+    a.run(['send', 'agent-b', 'HANDOFF', 'PROJ-1', 'do it']);
+    const n = JSON.parse(a.run(['records', 'next', '--json']).out);
+    assert.equal(n.issue, 'PROJ-1');
+    assert.match(n.body, /^agent-a: HANDOFF PROJ-1\ndo it\n\nbus-id: /);
+    assert.ok(Date.parse(n.lease_until) > Date.now());
+    assert.equal(JSON.parse(a.run(['records', 'next', '--json']).out), null);
+    assert.match(a.run(['records', 'next']).out, /no pending records/);
+    assert.equal(a.run(['records', 'done', n.id, '--ref', 'comment-9']).code, 0);
+    assert.match(a.run(['records', 'list', '--status', 'done']).out, new RegExp(n.id));
+  });
+
   it('a record marker is queued; claim, done; a repeat is not queued again', () => {
     const a = bus.as('agent-a');
     assert.match(a.run(['send', 'agent-b', 'HANDOFF', 'PROJ-1', 'do it']).out, /queued a record for the ticket PROJ-1/);

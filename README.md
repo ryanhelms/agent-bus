@@ -117,6 +117,7 @@ A record marker writes `<records>/pending/<id>.json` holding the comment text (`
 
 ```
 agent-bus records claim --json        # take pending records for this session
+agent-bus records next --json         # take ONE record: {id, issue, marker, body, attempts, lease_until}; post `body` unchanged, then `records done`; null when none
 agent-bus records done <id> --ref <comment>
 agent-bus records skip <id> --reason "no ticket"
 agent-bus records fail <id> --reason "tool unavailable"     # back to the queue; five tries

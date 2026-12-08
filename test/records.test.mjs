@@ -60,6 +60,32 @@ describe('record sink', () => {
     assert.equal(sink.list('pending').length, 0);
   });
 
+  it('next takes one record with a lease and gives exactly what a session posts: id, issue, body', () => {
+    let t = Date.parse('2026-12-08T10:00:00Z');
+    const s = new RecordSink({ dir, now: () => new Date(t) });
+    const e1 = env({ body: 'first' });
+    const e2 = env({ body: 'second', subject: 'PROJ-2' });
+    s.write(e1);
+    t += 1000;
+    s.write(e2);
+    const n = s.next();
+    assert.deepEqual(Object.keys(n).sort(), ['attempts', 'body', 'id', 'issue', 'lease_until', 'marker']);
+    assert.equal(n.id, e1.id, 'oldest first');
+    assert.equal(n.issue, 'PROJ-1');
+    assert.ok(n.body.startsWith('agent-a: EVIDENCE PROJ-1\nfirst') && n.body.endsWith(`bus-id: ${e1.id}`), 'the body is the exact comment text');
+    assert.equal(n.lease_until, '2026-12-08T10:15:01.000Z');
+    assert.equal(s.next().id, e2.id, 'a leased record is not handed out again');
+    assert.equal(s.next(), null, 'nothing left');
+    t += 16 * 60_000;
+    assert.equal(s.next().id, e1.id, 'an expired lease is handed out again');
+    assert.equal(s.done(e1.id, { ref: 'c1' }).ref, 'c1');
+  });
+
+  it('next hands out a record with no ticket as issue null', () => {
+    sink.write(env({ subject: 'words', thread: 'misc' }));
+    assert.equal(sink.next().issue, null);
+  });
+
   it('skip closes a record without posting', () => {
     const e = env();
     sink.write(e);
