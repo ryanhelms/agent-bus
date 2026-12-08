@@ -46,8 +46,8 @@ Each new message produces exactly one line, with no body, for example
 
 | Command | Does |
 |---|---|
-| `send <to> <marker> <subject> [body...]` | Send. `--thread`, `--room`, `--needs ack\|answer\|none`, `--reply-to ID`, `--ref LINK`, `--ttl 30m`, `--record`. Body `-` reads stdin. |
-| `inbox [--since CURSOR\|TIME] [--thread T] [--room R] [--all] [--json]` | Unhandled messages for this agent. |
+| `send <to> <marker> <subject> [body...]` | Send. `--thread`, `--room`, `--needs ack\|answer\|none`, `--reply-to ID`, `--ref LINK`, `--ttl 30m`, `--record`. Body `-` reads stdin. `--key K --state S [--pr N] [--head SHA] [--asof ID] [--re ID] [--jira ID] [--turn SIDE]` puts the machine line first (below). |
+| `inbox [--since CURSOR\|TIME] [--thread T] [--room R] [--all] [--json]` | Unhandled messages for this agent. `--json` adds `line`: the parsed machine line, or `null`. |
 | `wait [--timeout S]` | Block until a new message, print it, exit 0 (exit 3 on timeout). |
 | `watch [--interval MS] [--preview] [--max N]` | One line per new message, nothing else. |
 | `threads` | Conversations with unhandled counts. |
@@ -73,6 +73,19 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 wait timed out, 4 done in part (some invit
 | `ts`, `ttl`, `via` | Time sent; seconds it stays useful; the adapters it has crossed (loop prevention). |
 
 Text form: the first line is `<from>: <MARKER> <subject>`, then the body, then an optional footer (`bus-meta: {json}` carries the other fields, `bus-id: <id>` carries only the id). A person can write the first line by hand in any product and `parseText` accepts it.
+
+### The machine line
+
+A protocol message can start with one line a script reads without parsing prose:
+
+```
+<sender>: <MARKER> key=<KEY> [pr=<n>] [head=<12-char sha>] state=<queued|running|pass|fail|ready|merged> [asof=<id>] [re=<id>] [jira=<id>] [turn=<side|none>]
+```
+
+`queued` waits for a slot, `running` is a run in progress, `pass` and `fail` are its result, `ready` and `merged` close the work. `asof`, `re` and `jira` are comment ids on the ticket (the comment the message is as of, the one it answers, the one that records it); `turn` names who acts next, or `none`.
+
+- **Write it with flags, not by hand.** `send coord EVIDENCE PROJ-1 - --key PROJ-1 --pr 12 --head <full sha> --state queued` puts the line, a blank line, then the body. The sender is this agent, the marker is the one sent, the head keeps 12 characters. A bad value (a key that does not match `record.ticket_pattern`, a state not in the list, a non-numeric pr or id) is a usage error and nothing is sent. A body that already starts with a machine line is kept if it says the same, and refused if it does not.
+- **Read it.** `inbox --json` gives each message a `line` field `{sender, marker, key, pr, head, state, extra}` (or `null`), and `watch` appends `key= pr= head= state=` to its one line. The parser is tolerant: the pairs may come in any order, prose may follow them on the same line, and an unknown key never fails the read (it is kept in `extra`). A malformed value of a known key, a repeated key, or a missing `key` or `state` means the line is not a machine line.
 
 ## The router
 

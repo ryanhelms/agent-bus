@@ -29,6 +29,7 @@ Do not poll in a loop. Start the watcher once under the Monitor tool:
 | Do | Command |
 |---|---|
 | Send | `send <to> <MARKER> <subject> <body...>` (body `-` reads stdin) |
+| Machine line first | add `--key PROJ-1 --state queued\|running\|pass\|fail\|ready\|merged` (and `--pr N`, `--head SHA`, `--asof`/`--re`/`--jira <comment id>`, `--turn <side\|none>`); never type the line by hand |
 | Ask for a reply | add `--needs answer`, or `--needs ack` |
 | Reply | `--reply-to <id>` and the same `--thread` |
 | Read what is new | `inbox` (`--thread T`, `--room R`, `--all`, `--json`) |
