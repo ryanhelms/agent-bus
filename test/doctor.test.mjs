@@ -192,6 +192,22 @@ describe('doctor is read-only', () => {
     assert.ok(!fs.existsSync(path.join(dir, 'root', 'state', 'handled')) || fs.readdirSync(path.join(dir, 'root', 'state', 'handled')).length === 0);
   });
 
+  it('--read counts unhandled messages that sit below the floor, and says how to read them', async () => {
+    cfg({ 'agent-a': { may_send: '*' }, 'agent-b': { may_send: '*' } });
+    assert.equal(sendAs('agent-a', ['send', 'agent-b', 'QUESTION', 'hello', 'x']).status, 0);
+    const clean = await doctor({ read: true });
+    assert.equal(by(clean, 'inbox.below_floor').level, 'ok');
+    const floors = path.join(dir, 'root', 'state', 'floors', 'agent-b');
+    fs.mkdirSync(floors, { recursive: true });
+    fs.writeFileSync(path.join(floors, 'local'), '999999999999\nepoch=2\n'); // a floor past a message nobody handled
+    const r = await doctor({ read: true });
+    const c = by(r, 'inbox.below_floor');
+    assert.equal(c.level, 'warn');
+    assert.match(c.text, /1 unhandled message/);
+    assert.match(c.fix, /inbox --unhandled/);
+    assert.equal(fs.readdirSync(path.join(dir, 'root', 'state')).includes('handled') ? fs.readdirSync(path.join(dir, 'root', 'state', 'handled')).length : 0, 0, 'still read-only');
+  });
+
   it('honours --agent over the configuration', async () => {
     put('user/config.json', { agent: 'agent-a', registry: GOOD_REGISTRY });
     const r = await runDoctor({ cwd: path.join(dir, 'work'), env: env(), offline: true, agent: 'agent-b' });
