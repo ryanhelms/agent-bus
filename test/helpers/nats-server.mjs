@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { NatsAdapter } from '../../lib/adapters/nats.mjs';
 import { serveNatsAuthority } from '../../lib/adapters/nats-authority.mjs';
 import { agentToken } from '../../lib/adapters/nats-subjects.mjs';
+import { authorityGrants, messagingGrants } from '../../lib/nats-grants.mjs';
 
 export const binary = process.env.AGENT_BUS_NATS_SERVER;
 export const actorNames = ['agent-a','agent-b','agent-c','agent-d'];
@@ -23,18 +24,16 @@ async function freePort() {
   return port;
 }
 
-export async function natsFixture() {
+/** `strictAuthority` runs the authority under the restricted login from lib/nats-grants.mjs, with its streams created in advance by an `ops` login. */
+export async function natsFixture({strictAuthority=false}={}) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'agent-bus-js-'));
   const port=await freePort();
   const namespace='testbus';
-  const users = new Map(['authority',...actorNames].map(id=>[id,password()]));
+  const users = new Map(['ops','authority',...actorNames].map(id=>[id,password()]));
   const userRules = [...users].map(([id,pass])=>{
-    if (id==='authority') return {user:id,password:pass};
-    const addressToken=agentToken(id);
-    return {user:id, password: pass, permissions:{
-      publish:{allow:[namespace+'.rpc.'+addressToken]},
-      subscribe:{allow:[namespace+'.reply.'+addressToken+'.*',namespace+'.wake.'+addressToken]},
-    }};
+    if (id==='ops') return {user:id, password: pass};
+    if (id==='authority') return strictAuthority ? {user:id, password: pass, permissions: authorityGrants({namespace})} : {user:id, password: pass};
+    return {user:id, password: pass, permissions: messagingGrants({namespace,agent:id})};
   });
   const file=path.join(root,'broker.conf');
   fs.writeFileSync(file,JSON.stringify({host:'127.0.0.1',port,jetstream:{store_dir:path.join(root,'data')},authorization:{users:userRules}}),{mode:0o600});
@@ -62,15 +61,16 @@ export async function natsFixture() {
   async function stopBroker() {
     if (proc) {proc.kill('SIGTERM');await exited;proc=undefined;}
   }
-  async function startReplica(busConfig,protocol) {
+  async function startReplica(busConfig,protocol,login='authority') {
     const controller=new AbortController();
     let ready;
     const started=new Promise(resolve=>{ready=resolve;});
-    const running=serveNatsAuthority({config:{...configs,provision:true,admins:['agent-d']},busConfig,protocol,env:envFor('authority'),signal:controller.signal,onReady:ready});
+    const running=serveNatsAuthority({config:{...configs,provision:login==='ops'||!strictAuthority,admins:['agent-d'],...(login==='authority'&&strictAuthority&&{inbox_prefix:'_INBOX.authority'})},busConfig,protocol,env:envFor(login),signal:controller.signal,onReady:ready});
     await Promise.race([started,running.then(()=>{throw Error('authority stopped before startup');})]);
     return {controller,running};
   }
   async function startAuthority(busConfig,protocol) {
+    if (strictAuthority) {const setup=await startReplica(busConfig,protocol,'ops');setup.controller.abort();await setup.running;}
     const primary=await startReplica(busConfig,protocol);
     control=primary.controller;
     served=primary.running;

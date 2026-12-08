@@ -62,8 +62,17 @@ Use separate broker identities for the messaging authority and each agent. For t
 | Identity | Publish | Subscribe |
 | --- | --- | --- |
 | Alice, messaging | `bus.rpc.616c696365` | `bus.reply.616c696365.*`, `bus.wake.616c696365` |
-| Authority | Dedicated `ABUS_bus` and `ABNONCE_bus` stream management and reads, `bus.events`, `bus.nonces.*`, `bus.reply.>`, `bus.wake.>` | `bus.rpc.*` and its own reply inbox |
+| Authority | `$JS.API.STREAM.INFO.ABUS_bus`, `$JS.API.STREAM.MSG.GET.ABUS_bus`, the same two for `ABNONCE_bus`, `bus.events`, `bus.nonces.*`, `bus.reply.>`, `bus.wake.>` | `bus.rpc.*` and its own inbox prefix, for example `_INBOX.authority.>` |
 | Mailbox owner | `$KV.<own-bucket>.>`, `$JS.API.STREAM.INFO.KV_<own-bucket>`, `$JS.API.STREAM.MSG.GET.KV_<own-bucket>`, `$JS.API.DIRECT.GET.KV_<own-bucket>.>` | `<own-inbox-prefix>.>` |
+| Session identity directory | The same four subjects for the directory bucket, shared by every session | `<own-inbox-prefix>.>` |
+
+`lib/nats-grants.mjs` builds these lists for each role, and `test/nats-broker-grants.test.mjs` runs each one against a real broker. Three details came out of that test:
+
+- **Set `inbox_prefix` on the authority** (for example `_INBOX.authority`) to match its subscribe grant. Without it the client picks a random reply inbox and the broker refuses the subscription.
+- **A missing wake grant fails silently.** A refused publish on a plain subject is dropped without an error, so the authority still answers but watchers wake only on their next poll.
+- **An empty allow list means no restriction.** A login that should hold no grants needs one unrelated subject instead.
+
+The identity directory is one bucket that every session writes to, so a broker grant cannot separate one session from another there. Write access to the bucket grants no permission by itself: the authority checks each request's proof against the device fingerprints in its own configuration. A session that cannot reach the bucket sees "directory unreachable", which also covers a missing grant.
 
 Grant the authority only its namespace and stream. Ordinary messaging clients have no direct access to that stream, authority RPCs for other senders, or other agents' reply subjects. On shared infrastructure use preprovisioned resources and set `provision` to `false` in ordinary clients. The first authority startup with `provision: true` creates the immutable file-backed event stream. Keep that stream's history intact and monitor disk usage. Limit broker resource creation to the operator.
 
