@@ -49,7 +49,7 @@ Each new message produces exactly one line, with no body, for example
 | `send <to> <marker> <subject> [body...]` | Send. `--thread`, `--room`, `--needs ack\|answer\|none`, `--reply-to ID`, `--ref LINK`, `--ttl 30m`, `--record`. Body `-` reads stdin. `--key K --state S [--pr N] [--head SHA] [--asof ID] [--re ID] [--jira ID] [--turn SIDE]` puts the machine line first (below). |
 | `inbox [--since CURSOR\|TIME] [--thread T] [--room R] [--all] [--json]` | Unhandled messages for this agent. `--json` adds `line`: the parsed machine line, or `null`. |
 | `wait [--timeout S]` | Block until a new message, print it, exit 0 (exit 3 on timeout). |
-| `watch [--interval MS] [--preview] [--max N]` | One line per new message, nothing else. |
+| `watch [--interval MS] [--preview] [--max N] [--auto-receipt]` | One line per new message, nothing else. With `--auto-receipt` it also sends an ACK in the message's thread, with no model turn, for every message from a person and for an agent's `QUESTION` or `HV-REQUEST` (config `receipt_markers`). A receipt does not mark the message handled. |
 | `threads` | Conversations with unhandled counts. |
 | `ack [ID...] [--all] [--no-reply]` | Mark handled; sends an ACK when the sender asked for one. |
 | `room create\|invite\|join\|leave\|archive\|list\|members` | Rooms (below). |
@@ -253,10 +253,30 @@ In your config file (never in the plugin; no secrets), add the adapter and route
 | `channel` | Name of the shared channel for messages that are not in a room. Needed only for those. |
 | `users` | Agent or person id to Slack user id. Only a mapped person's messages are accepted; anyone else in the channel is ignored. Inviting such an id adds the person to the channel. |
 | `display_names`, `icon_emoji` | How each agent appears when the bot posts for it (`chat:write.customize`). The default is the agent id. |
-| `human_to` | Who gets a person's marker message that is not a reply in a thread and not in a room. A reply in a thread goes to whoever started it; a message in a room goes to the room. |
+| `human_to` | Who gets a person's message that is not addressed with `@agent`, not a reply in a thread and not in a room. A reply in a thread goes to whoever started it; a message in a room goes to the room. |
 | `max_size` (3000), `poll_ms` (15000), `min_interval_ms` (1100), `lookback_hours` (168), `debug` | Largest body in bytes; the safety poll; the gap between posts to one channel; how far back a cold start looks for open threads; print scrubbed debug lines to stderr. |
 
 An address is an agent id, a key of `users`, or a Slack user id (a person). Agents need no entry in the registry's `addresses`. When you keep a registry, add each person who may answer as an agent entry too (`"person-x": { "may_send": ["ANSWER", "QUESTION"] }`), or the router refuses their messages as from an unknown sender.
+
+### A person writes to the agents (human channel)
+
+A person mapped in `users` can write plain text in the shared channel (or a room) and the addressed agent receives it. This only **delivers** the message, tagged; nothing in the plugin runs an action because of it.
+
+| Written by the person | The agent receives |
+|---|---|
+| `how is the queue?` | marker `ASK` to `human_to`, subject the first line (cut at 200 characters), the whole text in the body |
+| `@agent-a how is the queue?` | the same, to `agent-a` (it must be an agent in the registry) |
+| a reply in a thread an agent started | to whoever started that thread, in that thread's key |
+| `STATUS`, `PAUSE host`, `RESUME host`, `STOP`, `DO <request>`, `ASK <question>` | marker `STATUS`, `PAUSE`, `RESUME`, `STOP`, `DO` or `ASK`, the rest of the line as the subject. The command word must be upper case and first, so "do you have a minute" is an `ASK`. **Parsing only: the agent decides what, if anything, to do.** |
+| `person-x: ANSWER PROJ-1` and the other marker lines | as before |
+
+- **Who counts as a person.** Only a message Slack itself attributes to a human user id listed in `users`. A message from any bot (including this app's own bot without metadata), with no author, or from an unmapped user is never a person. The tag `kind=person` is set only on that path: it cannot come from message text, a `bus-meta` footer or envelope metadata, so an agent holding the bot token cannot make its message a person's. A mapped person who claims a registry agent's name is refused (`person_claims_agent`); a registry entry with no `kind` counts as an agent. Text that merely looks like a marker line from another name (`Note: STATUS is green`) is plain text from the authenticated person and becomes an ASK; the name in it is data. In `inbox --json` and `watch` a person's text is never parsed as a machine line (`line` is `null`), so a person cannot fake a gate state, and `kind` is set by the plugin after the envelope fields so nothing inside an envelope can override it.
+- **The registry still applies.** The router needs an entry for the person (`"person-x": { "kind": "person", "may_send": "*" }`), and `may_send` must list the markers above or be `"*"`. Gate markers over the shared bot are still refused. The markers `ASK`, `DO`, `STATUS`, `PAUSE`, `RESUME`, `STOP` are accepted on inbound whatever the config `markers` list says.
+- **Tag in the output.** `inbox` and `wait` print `kind=person` on the message; `inbox --json` has `"kind": "person"` (or `"agent"`); `watch` adds ` kind=person` to the line of a person's message and nothing to an agent's.
+- **Thread.** A person's new message starts a thread keyed `s-<Slack ts>`; an ACK or reply sent in that thread appears under the person's message.
+- **A person's text is data.** What an agent may do on it is set by the programme's own rules, not by this plugin.
+- **Receipt.** Run the watcher as `watch --auto-receipt` and each person message gets `ACK received <MARKER>: <subject>` in its thread within one poll, from the script, with no model turn. It says only that the message arrived. Limits: only a message less than 10 minutes old (an old backlog gets none), at most 5 per poll, none for a message held by quiet hours or for an `ENROLL-*` marker, only over the route the message arrived on, claimed atomically before the send (two watchers never both send), and a failing receipt is retried 2, 4 then 8 seconds apart and dropped after 3 tries. `receipt_markers` is read only from your own config, not from a project file.
+- Every plain message from a mapped person in the shared channel is delivered to an agent, including talk meant for other people. Keep person-to-person talk in another channel.
 
 ### How it maps
 
@@ -268,7 +288,7 @@ An address is an agent id, a key of `users`, or a Slack user id (a person). Agen
 | room | A channel. A private room by default. The topic is `agent-bus room; owner=<agent>; subject=<key>`: that tag tells a bus room from any other channel, and a name clash with an ordinary channel is refused, not adopted. Create is idempotent: a taken name is looked up. |
 | membership | One bot posts for every agent, so Slack cannot say which agent is in a channel. Agent membership is a **ledger** of small messages (`agent_bus_member`) in the room channel, replayed by `members`. A person is a real channel member (`conversations.invite`). `leave` writes a ledger entry; the bot stays in the channel. |
 | `archive` | `conversations.archive`, owner or admin only. Slack takes no post in an archived channel, so the closing notices go to the shared channel. |
-| identity | A message the bot posted is authenticated as the envelope's `from`. That is a **shared login**, so the router refuses gate markers over it (`capabilities().shared_identity`). A person's message needs a `users` entry and a marker line whose sender is that person. A message with no metadata is read from its marker line. |
+| identity | A message the bot posted is authenticated as the envelope's `from`. That is a **shared login**, so the router refuses gate markers over it (`capabilities().shared_identity`). A person's message needs a `users` entry; it is a marker line whose sender is that person, or plain text (see above), and it is tagged `kind=person`. A message with no metadata from our own bot is read from its marker line and is never a person. |
 | push | Socket Mode is a **wake-up**, not the delivery path. Slack sends each event to one of an app's open connections, so a process can miss events meant for its agent. A subscription reads history when an event arrives, when the socket (re)connects, and every `poll_ms`. |
 | reconnect | Backoff with jitter; `disconnect` messages are honoured (`refresh_requested` and `warning` open the replacement first); then history is read from the last `ts`, and a message is delivered once by envelope id. A fatal app-token error stops the socket and polling carries on. |
 | rate limits | Posts to one channel are queued about a second apart. An HTTP 429 waits `Retry-After` and retries (up to five times, then `rate_limited`). Reads are cached for a few seconds and the room list for 30. |

@@ -240,6 +240,13 @@ describe('config: a project file cannot set identity or policy', () => {
     assert.equal(config.poll_ms, 650);
   });
 
+  it('ignores receipt_markers and digest and urgent_markers', () => {
+    const { config } = load({ receipt_markers: ['ENROLL-REQUEST'], urgent_markers: ['X'], digest: { markers: ['ACK'] } });
+    assert.ok(!config.receipt_markers.includes('ENROLL-REQUEST'));
+    assert.ok(!config.urgent_markers.includes('X'));
+    assert.deepEqual(config.digest.markers, []);
+  });
+
   it('a wrong type for an allowed key is ignored, not merged', () => {
     const { config } = load({ poll_ms: 'fast', rooms: { max_open: { x: 1 }, name_prefix: 7 } });
     assert.equal(config.poll_ms, 500);
