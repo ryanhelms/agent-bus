@@ -72,9 +72,11 @@ test('a store that skips the contract is refused, and the base class never passe
 test('a source that skips the contract is refused',()=>{
   class Unnamed extends ProtocolSource {compile() {}}
   class Silent extends ProtocolSource {get type() {return 'silent';}}
-  for(const bad of [new ProtocolSource(),new Unnamed(),new Silent(),{type:'x',compile(){}},undefined]) {
+  class OneWay extends ProtocolSource {get type() {return 'one-way';} compile() {}}
+  for(const bad of [new ProtocolSource(),new Unnamed(),new Silent(),new OneWay(),{type:'x',compile(){},render(){}},undefined]) {
     assert.throws(()=>checkProtocolSource(bad),e=>e instanceof BusError && e.code==='bad_source');
   }
+  assert.throws(()=>checkProtocolSource(new OneWay()),/does not implement render/);
 });
 
 test('the factories build only the fixed types and check the contract',()=>{

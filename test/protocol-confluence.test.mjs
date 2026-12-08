@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import {compileConfluencePage,parseConfluenceUrl,INSTRUCTION_LIMIT} from '../lib/protocol-confluence.mjs';
+import {compileConfluencePage,parseConfluenceUrl,renderProtocolPage,INSTRUCTION_LIMIT} from '../lib/protocol-confluence.mjs';
 import {validateBundle} from '../lib/protocol-bundle.mjs';
 
 const plugin=path.resolve(import.meta.dirname,'..');
@@ -49,7 +49,7 @@ test('a page without a rules block carries prose only',()=>{
   const result=compile({markdown:'Only prose.\r\n\r\n\r\n\r\nMore prose.'});
   assert.equal(result.has_rules_block,false);
   assert.deepEqual(result.bundle.rules,{});
-  assert.equal(result.bundle.instructions,'Only prose.\n\nMore prose.');
+  assert.equal(result.bundle.instructions,'Only prose.\n\n\n\nMore prose.','the page text is kept as written, with line endings normalized');
 });
 
 test('the info string agent-bus-protocol marks a block under any heading, and a fence inside another does not count',()=>{
@@ -122,4 +122,70 @@ test('protocol compile through MCP returns the bundle and publishes nothing',t=>
   assert.equal(value.bundle.source.page_id,'32538625');
   const bad=call('protocol_compile',{url:'http://example.com/pages/1/x',page_version:4,title:'T',markdown:'x'});
   assert.equal(bad.isError,true);
+});
+
+const head=(bundle,extra={})=>({bundle,revision:'c'.repeat(64),sequence:2,digest:'d'.repeat(64),actor:'publisher',at:'2026-12-08T12:00:00.000Z',...extra});
+const restore=markdown=>compileConfluencePage({url:'https://wiki.example.test/wiki/spaces/BP/pages/9/Copy',pageVersion:1,title:'Copy',markdown});
+const withoutSource=({source:_ignored,...rest})=>rest;
+
+test('an exported page compiles back into the same bundle and says which revision it holds',()=>{
+  const original=compile().bundle;
+  const page=renderProtocolPage(head(original));
+  assert.match(page.markdown,/^\*\*Purpose\.\*\* Agents coordinate\./);
+  assert.match(page.markdown,/## Agent Bus rules\n\n```json/);
+  assert.match(page.markdown,/## Agent Bus backup\n\nThis page is a copy/);
+  assert.equal(page.revision,'c'.repeat(64));
+  const back=restore(page.markdown);
+  assert.deepEqual(withoutSource(back.bundle),withoutSource(original));
+  assert.equal(back.backup.revision,'c'.repeat(64));
+  assert.equal(back.backup.sequence,2);
+  assert.equal(back.backup.published_by,'publisher');
+  assert.deepEqual(back.backup.imported_from,original.source);
+  assert.ok(!back.bundle.instructions.includes('Agent Bus backup'));
+});
+
+test('export survives backticks, empty instructions and the built-in baseline',()=>{
+  const tricky=validateBundle({schema:1,id:'tricky',title:'Tricky',instructions:'Use ```` four ticks ```` and `code`.\n\n```sh\n## Agent Bus rules\n```\n',
+    capabilities:['message-rules-v1'],allow_other_markers:false,fields:{note:{type:'string',enum:['a```b']}},rules:{BLOCKED:{required:['body']}}});
+  assert.deepEqual(withoutSource(restore(renderProtocolPage(head(tricky)).markdown).bundle),{...withoutSource(tricky),instructions:tricky.instructions.trim()},'only the trailing newline is trimmed');
+  const baseline=validateBundle({schema:1,id:'agent-bus',title:'Baseline',instructions:'',capabilities:['message-rules-v1'],allow_other_markers:true,fields:{},rules:{}});
+  const page=renderProtocolPage(head(baseline,{sequence:0,actor:null,at:null}));
+  assert.deepEqual(withoutSource(restore(page.markdown).bundle),withoutSource(baseline));
+  assert.equal(restore(page.markdown).backup.published_by,null);
+});
+
+test('export refuses text that would not read back unchanged',()=>{
+  const clash=validateBundle({schema:1,id:'clash',title:'Clash',instructions:'Intro\n\n## Agent Bus backup\n\nMy own notes.',capabilities:[],allow_other_markers:true,fields:{},rules:{}});
+  refuses(()=>renderProtocolPage(head(clash)),'invalid_protocol',/cannot be exported/);
+  refuses(()=>renderProtocolPage({}),'usage',/active revision/);
+  refuses(()=>restore('x\n\n## Agent Bus backup\n\n```json\n{nope\n```\n'),'invalid_protocol',/backup block is not valid JSON/);
+  refuses(()=>restore('## Agent Bus backup\n\none\n\n## Agent Bus backup\n\ntwo'),'invalid_protocol',/more than one Agent Bus backup/);
+});
+
+test('protocol export writes the active revision as a page that protocol compile restores',t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'bus-export-'));t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const env={PATH:process.env.PATH,HOME:home,AGENT_BUS_AGENT:'tester',AGENT_BUS_PLUGIN_ROOT:plugin,AGENT_BUS_NO_PROJECT_CONFIG:'1',AGENT_BUS_ROOT:path.join(home,'state')};
+  const bus=(args,input)=>{
+    const r=spawnSync(process.execPath,[cli,'--json',...args],{env,input,encoding:'utf8',timeout:20000});
+    assert.ifError(r.error);return {code:r.status,out:r.stdout.trim(),err:r.stderr.trim()};
+  };
+  assert.equal(bus(['protocol','init']).code,0);
+  const first=JSON.parse(bus(['protocol','show']).out);
+  const bundle=compile().bundle;
+  const published=bus(['protocol','publish','--expected',first.revision,'--in','-'],JSON.stringify(bundle));
+  assert.equal(published.code,0,published.err);
+  const active=JSON.parse(published.out);
+  const file=path.join(home,'backup.md');
+  const exported=bus(['protocol','export','--out',file]);
+  assert.equal(exported.code,0,exported.err);
+  const summary=JSON.parse(exported.out);
+  assert.equal(summary.revision,active.revision);assert.equal(summary.markdown,undefined);assert.equal(summary.out,file);
+  assert.notEqual(bus(['protocol','export','--out',file]).code,0,'an existing file is not overwritten');
+  const restored=bus(['protocol','compile','--url',url,'--page-version','1','--title',bundle.title,'--in',file]);
+  assert.equal(restored.code,0,restored.err);
+  const result=JSON.parse(restored.out);
+  assert.deepEqual(withoutSource(result.bundle),withoutSource(bundle));
+  assert.equal(result.backup.revision,active.revision);
+  const inline=bus(['protocol','export']);
+  assert.equal(JSON.parse(inline.out).markdown,fs.readFileSync(file,'utf8'));
 });

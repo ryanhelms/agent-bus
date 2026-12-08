@@ -53,7 +53,7 @@ it('discovers all tools from both plugin manifests and preserves CLI identity, p
   const direct=cliRun(['send','--submission-id','same-call','reader','PROGRESS','PROJ-1',send.body]);
   assert.equal(direct.code,0);
   assert.equal(direct.value.envelope.from,'sender');
-  const expected=['ack','identity_ensure','identity_join','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_validate','protocol_versions','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
+  const expected=['ack','identity_ensure','identity_join','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_validate','protocol_versions','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
   for(const environment of [{CLAUDE_PLUGIN_ROOT:plugin},{}]) {
     const [started, catalog, sent, inbox, denied, injection, conflict]=rpc([
       init,req(2,'tools/list'),call(3,'send',send),call(4,'inbox'),
