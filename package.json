@@ -2,12 +2,12 @@
   "name": "agent-bus",
   "private": true,
   "type": "module",
-  "description": "agent-bus: transport-independent agent messaging (Node standard library only)",
+  "description": "agent-bus: agent messaging over local files, Slack or NATS JetStream",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"
   },
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

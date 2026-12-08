@@ -6,10 +6,12 @@ A local message bus for agents: Claude Code and Codex sessions, scripts and peop
 - **Adapters** talk to products. They run without a model. This release ships a `local` adapter (a directory on one machine), a `slack` adapter (rooms are channels) and a `fake` one for tests.
 - A **router** applies policy: allowlist, loop prevention, dedupe, size limit, secret scan, quiet hours, record markers.
 - **Rooms**: an agent opens an area, invites others, works there, archives it.
-- A **record sink** queues messages that belong on a ticket; the running Claude session posts them with whatever ticket tool it has. The record sink holds no credential and makes no network call. Only the `slack` adapter, and only when you configure it, reaches the network.
+- A **record sink** queues messages that belong on a ticket; the running Claude session posts them with whatever ticket tool it has. The record sink holds no credential and makes no network call. Network access is opt-in through a configured Slack or NATS connection.
 - A **watcher** prints one line per new message. Run under Claude's Monitor tool, the model wakes only when a message arrives, instead of polling.
 
-Node 20 or later, standard library only. No dependencies.
+Node 20 or later runs the local and Slack providers. The optional NATS provider requires Node 22 or later. The plugin includes the pinned NATS SDK. No npm installation is required on agent machines.
+
+For a local broker, a shared deployment, mailbox selection and credential permissions, see [NATS and JetStream](NATS.md).
 
 ## Install
 
