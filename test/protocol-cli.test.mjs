@@ -147,8 +147,8 @@ test('CLI resume completes the exact staged change after an interrupted publicat
   assert.equal(w.ok('reader',['protocol','show']).revision,resumed.revision);
 });
 
-test('independent device profiles receive the protocol over real JetStream on next launch', {skip:!process.env.AGENT_BUS_NATS_SERVER,timeout:30000}, async t=>{
-  const w=world(t), server=path.join(w.dir,'nats');
+async function useJetStream(w,t,bucket) {
+  const server=path.join(w.dir,'nats');
   fs.mkdirSync(server);
   const p=spawn(process.env.AGENT_BUS_NATS_SERVER,['-js','-a','127.0.0.1','-p','-1','--ports_file_dir',server,'-sd',path.join(server,'data')],{stdio:'ignore'});
   const exited=once(p,'exit');t.after(async()=>{if(p.exitCode===null){p.kill('SIGTERM');await exited;}});
@@ -157,8 +157,8 @@ test('independent device profiles receive the protocol over real JetStream on ne
   assert.ok(portFile,'broker did not publish its test address');
   const servers=[JSON.parse(fs.readFileSync(path.join(server,portFile))).nats[0]];
   for(const [id,profile] of Object.entries(w.profiles)){
-    profile.config.protocol.registry={type:'nats',bucket:'ROLL_OUT',servers,provision:id==='admin'};
-    profile.config.identity.directory={type:'nats',bucket:'ROLL_OUT_IDENTITIES',servers,provision:id==='admin'};
+    profile.config.protocol.registry={type:'nats',bucket,servers,provision:id==='admin'};
+    profile.config.identity.directory={type:'nats',bucket:bucket+'_IDENTITIES',servers,provision:id==='admin'};
     profile.config.protocol.public_key_file=path.join(profile.env.HOME,'public.pem');
     // Each device has its own filesystem; only NATS and the public trust root
     // are shared. The local transport is unused in this protocol exchange.
@@ -167,6 +167,11 @@ test('independent device profiles receive the protocol over real JetStream on ne
   w.write();w.trustDevices();
   w.ok('admin',['protocol','init']);
   fs.copyFileSync(w.profiles.admin.config.protocol.public_key_file,w.profiles.reader.config.protocol.public_key_file);
+}
+
+test('independent device profiles receive the protocol over real JetStream on next launch', {skip:!process.env.AGENT_BUS_NATS_SERVER,timeout:30000}, async t=>{
+  const w=world(t);
+  await useJetStream(w,t,'ROLL_OUT');
   const old=w.ok('admin',['protocol','show']), a=w.mcp('admin','protocol_publish',{bundle:payload(6),expected_revision:old.revision});
   assert.equal(a.bad,false,JSON.stringify(a));
   const relaunched=w.launched('reader','reader-remote');
@@ -174,4 +179,24 @@ test('independent device profiles receive the protocol over real JetStream on ne
   const observer=w.mcp('admin','protocol_status',{agents:true});
   assert.equal(observer.bad,false);
   assert.ok(observer.value.agents.some(r=>r.revision===a.value.revision&&r.agent==='reader'&&r.status==='delivered'));
+});
+
+test('a wiki page compiled to a bundle is published over real JetStream and its rules bind the reader', {skip:!process.env.AGENT_BUS_NATS_SERVER,timeout:30000}, async t=>{
+  const w=world(t);
+  await useJetStream(w,t,'FROM_PAGE');
+  const page=['Hand work off with a reason.','','## Agent Bus rules','','```json',
+    '{"fields":{"reviewer":{"type":"string"}},"rules":{"HANDOFF":{"required":["body","fields.reviewer"],"needs":"ack"}}}','```'].join('\n');
+  const compiled=w.ok('admin',['protocol','compile','--url','https://wiki.example.test/wiki/spaces/TEAM/pages/42/Rules','--page-version','5','--title','Team rules','--in','-'],page);
+  assert.equal(compiled.bundle.source.page_version,5);
+  const old=w.ok('admin',['protocol','show']);
+  const active=w.ok('admin',['protocol','publish','--expected',old.revision,'--in','-'],compiled.bundle);
+  assert.equal(active.bundle.source.page_id,'42','the published revision records the page it came from');
+  assert.equal(w.ok('reader',['protocol','reload']).revision,active.revision);
+  const address=w.ok('reader',['identity','status']).address;
+  const refuse=args=>w.cmd('reader',['send',...args]).value?.code;
+  assert.equal(refuse([address,'HANDOFF','PROJ-1','check the build']),'protocol_rule','a handoff with no reviewer or ack is refused');
+  assert.equal(refuse(['--needs','ack',address,'HANDOFF','PROJ-1','check the build']),'protocol_rule','still no reviewer');
+  const sent=w.ok('reader',['send','--needs','ack','--fields','{"reviewer":"review-team"}',address,'HANDOFF','PROJ-1','check the build']);
+  assert.equal(sent.envelope.protocol.revision,active.revision);
+  assert.equal(w.cmd('reader',['protocol','publish','--expected',active.revision,'--in','-'],compiled.bundle).value.code,'protocol_forbidden');
 });

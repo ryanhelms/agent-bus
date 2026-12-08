@@ -90,3 +90,26 @@ export async function natsFixture() {
     make,reopen:ad=>make(ad.agent),drop:async ad=>{const {nc}=await ad.connect();await nc.reconnect();await delay(30);},
     stopAuthority,startAuthority,addReplica,stopBroker,startBroker,cleanup,configs,envFor,root};
 }
+
+/** A plain JetStream broker on a free loopback port with a throwaway store, for tests that need no authority. */
+export async function startJetStreamServer({users}={}) {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'agent-bus-js-plain-'));
+  const port=await freePort();
+  const file=path.join(root,'broker.conf');
+  const conf={host:'127.0.0.1',port,jetstream:{store_dir:path.join(root,'data')}};
+  if(users) conf.authorization={users};
+  fs.writeFileSync(file,JSON.stringify(conf),{mode:0o600});
+  const proc=spawn(binary,['-c',file],{stdio:['ignore','ignore','pipe']});
+  const exited=once(proc,'exit');
+  await new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(Error('test broker did not report ready')),6000);
+    const inspect=chunk=>{if(chunk.toString().includes('Server is ready')){clearTimeout(timer);proc.stderr.off('data',inspect);resolve();}};
+    proc.stderr.on('data',inspect);
+    proc.once('exit',()=>{clearTimeout(timer);reject(Error('test broker stopped'));});
+    proc.once('error',err=>{clearTimeout(timer);reject(err);});
+  });
+  return {
+    servers:['nats://127.0.0.1:'+port],
+    async stop() {proc.kill('SIGTERM');await exited;fs.rmSync(root,{recursive:true,force:true});},
+  };
+}

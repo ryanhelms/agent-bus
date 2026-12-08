@@ -54,6 +54,54 @@ agent-bus send --needs ack --fields '{"reviewer":"review-team"}' review-team HAN
 
 Fields support strings, booleans, integers and optional enumerations. Rules may require envelope properties, typed fields or parsed machine-line fields such as `machine.key` and `machine.state`. A rule may restrict permitted machine states and the reply obligation. An agent still needs permission for the recipient and marker. Enrollment and room administration keep their own access checks. Protocol bundles contain data and prose. The router directly enforces the declarative rules.
 
+## Publish a protocol from a wiki page
+
+`protocol compile` builds a bundle from a page that a session has already read. It does not fetch the page, holds no wiki credential and publishes nothing. A session reads the page with its own access (for Confluence, the Atlassian connector) and passes the text in.
+
+```sh
+agent-bus protocol compile --url https://wiki.example.test/wiki/spaces/TEAM/pages/42/Team+rules \
+  --page-version 7 --title "Team rules" --in page.md --out bundle.json
+agent-bus protocol validate --in bundle.json
+agent-bus protocol publish --expected REV --in bundle.json
+```
+
+| Input | Meaning |
+| --- | --- |
+| `--url` | The page address. Its `/pages/<id>/` part gives the page ID. For a short `/wiki/x/` link, add `--page-id`. |
+| `--page-version`, `--title` | The page's version number and title, as the wiki shows them. |
+| `--in FILE` or `--in -` | The page body as markdown. |
+| `--out FILE` | Write the bundle to a new file. Without it, the bundle prints. An existing file is not overwritten. |
+| `--bundle-id` | The bundle ID. Default: the rules block's `id`, else the page title in lowercase. |
+| `--source` | The source type. The only one today is `confluence`, the default. |
+
+The MCP tool `protocol_compile` takes `url`, `page_version`, `title` and `markdown` and returns the bundle for `protocol_publish`.
+
+**What the page becomes.** The page text is the bundle's `instructions`, up to 96 KiB. The router enforces only what a rules block declares. Put one block on the page under a heading named "Agent Bus rules", or in a code block whose language is `agent-bus-protocol`. It is removed from the instructions.
+
+````markdown
+## Agent Bus rules
+
+```json
+{"fields": {"reason": {"type": "string"}},
+ "rules": {"PROGRESS": {"required": ["fields.reason"]}, "HANDOFF": {"required": ["body"], "needs": "ack"}}}
+```
+````
+
+The block may set `id`, `allow_other_markers`, `capabilities`, `fields` and `rules`. It cannot set `instructions` or `source`. Two blocks, invalid JSON or a reserved marker stops the compile. A page with no block loads as written instructions only.
+
+The bundle's `source` records the page ID, version and title, so `protocol show` tells you which page version is active. A later page edit changes nothing until someone compiles and publishes again. Compare the recorded version with the page's current version to see whether the published copy is out of date.
+
+## Add a backend or a source
+
+Each extension point has a base class, a fixed type table and a conformance suite, as messaging adapters do.
+
+| To add | Extend | Register in | Prove it with |
+| --- | --- | --- | --- |
+| A registry backend | `ProtocolStore` (`lib/protocol-store.mjs`, whose header is the contract) | `PROTOCOL_STORE_TYPES` in `lib/protocol-storage.mjs` | `protocolStoreConformance` |
+| A source for `protocol compile` | `ProtocolSource` (`lib/protocol-source.mjs`) | `PROTOCOL_SOURCE_TYPES` in `lib/protocol-sources.mjs` | `protocolSourceConformance` |
+
+The tables are fixed on purpose. A configuration file chooses a type name and never names code to load. The registry owns signing, chain checks and rollback, so a store only keeps records and offers two atomic operations. A source's bundle can record its origin only as a page ID, version and title until the bundle's `source` schema is widened.
+
 ## Store one protocol for a team
 
 The default registry stores signed history in the local Agent Bus state directory. For multiple machines, configure the same mounted directory or NATS JetStream registry, public verification key and enrolled agent directory on each machine. Give signing-key access only to publishers. An example of the trusted user configuration follows.

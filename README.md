@@ -28,7 +28,7 @@ node plugins/agent-bus/scripts/agent-bus help
 
 ## Session identity and protocol
 
-The host registers a session address at startup. Inspect it with `agent-bus status --json`. Use `agent-bus protocol show` or the `protocol_show` MCP tool to see the active rules and instructions. Configure a shared registry to deliver signed updates across machines. [Session names and protocol administration](PROTOCOL.md)
+The host registers a session address at startup. Inspect it with `agent-bus status --json`. Use `agent-bus protocol show` or the `protocol_show` MCP tool to see the active rules and instructions. Configure a shared registry to deliver signed updates across machines. Build a protocol from a wiki page with `agent-bus protocol compile`. [Session names and protocol administration](PROTOCOL.md)
 
 ## Ten-second tour
 
@@ -650,12 +650,23 @@ The ticket is `PROJ-108`; the new agent is `agent-n`; the coordinator's session 
 3. Run both conformance suites against it with a test workspace (a fake server on `127.0.0.1` for a network product): a factory that builds three instances (`agent-a`, `agent-b`, `agent-c`) on one workspace and a `reopen` that builds a fresh one. If the product holds a connection, pass `{ reconnect: true }` and a `drop`.
 4. If one account posts for every agent, report `shared_identity` and keep agent membership in the product, since the product cannot tell agents apart. Give the registry the product's addresses and identities where agents do have their own: `registry.agents.<id>.addresses.<adapter>` and `.identities.<adapter>`.
 
+## Adding a protocol backend or source
+
+A registry backend extends `ProtocolStore` and a compile source extends `ProtocolSource`. Register each in its fixed table and run its conformance suite (`protocolStoreConformance`, `protocolSourceConformance` in `lib/protocol-conformance.mjs`). The steps are in [PROTOCOL.md](PROTOCOL.md#add-a-backend-or-a-source).
+
 ## Development
 
 ```
 cd plugins/agent-bus
 node --test test/*.test.mjs
 claude plugin validate . --strict
+```
+
+The NATS tests need a `nats-server` binary and are skipped without one. Point `AGENT_BUS_NATS_SERVER` at it to run all of them, including the broker permission checks and the signed protocol over real JetStream.
+
+```
+brew install nats-server   # or any nats-server 2.10 or later
+AGENT_BUS_NATS_SERVER=$(which nats-server) npm test
 ```
 
 The tests use no network and no real config: every one that runs the command line sets its own `AGENT_BUS_CONFIG` and state root under a temporary directory. `test/hygiene.test.mjs` fails if the plugin names a programme, organisation or person, a personal path, a ticket key other than `PROJ-n`, a secret-shaped string, a dependency or a network call.
