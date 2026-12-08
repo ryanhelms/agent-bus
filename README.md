@@ -72,6 +72,7 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 wait timed out, 4 done in part (some invit
 | `subject`, `body` | The work item; plain text. |
 | `refs`, `reply_to`, `needs` | Links; the id answered; `ack`, `answer` or `none`. |
 | `ts`, `ttl`, `via` | Time sent; seconds it stays useful; the adapters it has crossed (loop prevention). |
+| `v` | Optional: the sender's plugin version, the 12-character commit its copy was installed from (the install directory's name; `AGENT_BUS_VERSION` overrides it). Absent when unknown, as from a source checkout. A reader whose own version differs gets a warning on standard error from `inbox`, a `version` note in `inbox --json` and a `v=... (yours ...)` tag in the text form; a message is never refused for it. `status` prints this copy's version. |
 
 Text form: the first line is `<from>: <MARKER> <subject>`, then the body, then an optional footer (`bus-meta: {json}` carries the other fields, `bus-id: <id>` carries only the id). A person can write the first line by hand in any product and `parseText` accepts it.
 
