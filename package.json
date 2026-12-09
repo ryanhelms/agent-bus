@@ -4,7 +4,7 @@
   "type": "module",
   "description": "agent-bus: agent messaging over local files, Slack or NATS JetStream",
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"

@@ -17,7 +17,7 @@ function verified(root) {
         return entry.isDirectory() ? walk(name) : [name];
       });
     }
-    const files = ['scripts/agent-bus', ...walk('lib').filter(file => file.endsWith('.mjs'))];
+    const files = ['package.json', 'scripts/agent-bus', ...walk('lib').filter(file => file.endsWith('.mjs'))];
     for (const file of files.sort()) {
       hash.update(file + '\0').update(fs.readFileSync(path.join(root, file))).update('\0');
     }
@@ -39,8 +39,17 @@ function installedRoot() {
     try { marketplaces = fs.readdirSync(cache); }
     catch (err) { if (err.code === 'ENOENT' || err.code === 'EACCES') continue; throw err; }
     for (const market of marketplaces) {
-      const plugin = path.join(cache, market, 'agent-bus', version);
-      if (verified(plugin)) return plugin;
+      const base = path.join(cache, market, 'agent-bus');
+      const exact = path.join(base, version);
+      if (verified(exact)) return exact;
+      let entries;
+      try { entries = fs.readdirSync(base, { withFileTypes: true }); }
+      catch { continue; }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name === version) continue;
+        const candidate = path.join(base, entry.name);
+        if (verified(candidate)) return candidate;
+      }
     }
   }
 }

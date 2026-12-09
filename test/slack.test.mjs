@@ -169,9 +169,38 @@ describe('slack adapter: rate limits', () => {
       const env = mk();
       const receipt = await a.send(env);
       assert.equal(receipt.duplicate, false);
-      assert.deepEqual(waits, [1000, 1000]);
+      assert.equal(waits.length, 2);
+      for (const ms of waits) assert.ok(ms >= 1000 && ms <= 1250, `expected jittered 1s wait, got ${ms}`);
       assert.equal(w.fake.requests.filter((r) => r.method === 'chat.postMessage').length, 3);
       assert.equal(w.fake.allMessages('agent-bus').filter((m) => m.metadata?.event_type === 'agent_bus_envelope').length, 1);
+    } finally { await w.cleanup(); }
+  });
+
+  it('caps huge Retry-After headers and preserves cursor when subscribe callback throws', async () => {
+    const w = await workspace({ pollMs: 25 });
+    try {
+      const waits = [];
+      const a = w.make(AGENTS.a, { sleepImpl: async (ms) => { waits.push(ms); }, randomImpl: () => 0.5 });
+      w.fake.limits.push({ method: 'chat.postMessage', times: 1, retryAfter: 999999 });
+      await a.send(mk());
+      assert.equal(waits.length, 1);
+      assert.ok(waits[0] >= 60_000 && waits[0] <= 60_250, `expected capped Retry-After wait, got ${waits[0]}`);
+
+      const b = w.make(AGENTS.b, { pollMs: 25 });
+      const seen = [];
+      let failedOnce = false;
+      const sub = await b.subscribe({ address: AGENTS.b }, async (item) => {
+        if (!failedOnce) {
+          failedOnce = true;
+          throw new Error('transient handler failure');
+        }
+        seen.push(item.envelope.id);
+      });
+      const env = mk({ body: 'retry-me' });
+      await a.send(env);
+      await eventually(() => seen.includes(env.id));
+      assert.deepEqual(seen, [env.id]);
+      sub.close();
     } finally { await w.cleanup(); }
   });
 

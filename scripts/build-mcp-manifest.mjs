@@ -1,13 +1,94 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
-const root=fileURLToPath(new URL('../',import.meta.url));
-const walk=dir=>fs.readdirSync(path.join(root,dir),{withFileTypes:true}).flatMap(x=>x.isDirectory()?walk(dir+'/'+x.name):[dir+'/'+x.name]);
-const hash=crypto.createHash('sha256');
-for(const file of ['scripts/agent-bus',...walk('lib').filter(f=>f.endsWith('.mjs'))].sort()) hash.update(file+'\0').update(fs.readFileSync(path.join(root,file))).update('\0');
-const launch=fs.readFileSync(path.join(root,'scripts/mcp-launch.cjs'),'utf8'), version=JSON.parse(fs.readFileSync(path.join(root,'.codex-plugin/plugin.json'))).version;
-const config={mcpServers:{'agent-bus':{type:'stdio',command:'node',args:['-e',launch,version,hash.digest('hex')],env_vars:['AGENT_BUS_HOST','AGENT_BUS_SESSION_ID','AGENT_BUS_SESSION_TITLE','AGENT_BUS_REPOSITORY','AGENT_BUS_CONNECTION_ID','CODEX_HOME','CODEX_THREAD_ID','CLAUDE_CODE_SESSION_ID','CLAUDE_SESSION_ID','CLAUDE_CODE_SESSION_NAME','AGENT_BUS_AGENT','AGENT_BUS_CONFIG','AGENT_BUS_ROOT','AGENT_BUS_PROJECT_SCOPE','AGENT_BUS_NO_PROJECT_CONFIG','AGENT_BUS_VERSION','AGENT_BUS_PLUGIN_ROOT','SLACK_BOT_TOKEN','SLACK_APP_TOKEN','AGENT_BUS_NATS_USER','AGENT_BUS_NATS_PASSWORD','AGENT_BUS_NATS_TOKEN','AGENT_BUS_NATS_CREDS']}}};
-const body=JSON.stringify(config,null,2)+'\n';
-const file=path.join(root,'.mcp.json');
-if(process.argv.includes('--check')) {if(fs.readFileSync(file,'utf8')!==body) throw Error('Regenerate the Agent Bus MCP manifest');} else fs.writeFileSync(file,body);
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+
+function walk(dir) {
+  return fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+    const rel = `${dir}/${entry.name}`;
+    return entry.isDirectory() ? walk(rel) : [rel];
+  });
+}
+
+function readManifestVersion(rel) {
+  const data = JSON.parse(fs.readFileSync(path.join(root, rel), 'utf8'));
+  if (typeof data.version !== 'string' || !data.version) {
+    throw new Error(`${rel} is missing a valid version field`);
+  }
+  return data.version;
+}
+
+const manifests = ['package.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json'];
+const versions = Object.fromEntries(manifests.map((rel) => [rel, readManifestVersion(rel)]));
+const uniqueVersions = new Set(Object.values(versions));
+if (uniqueVersions.size !== 1) {
+  const details = Object.entries(versions).map(([rel, v]) => `${rel}=${v}`).join(', ');
+  throw new Error(`Manifest version mismatch: ${details}`);
+}
+const version = versions['package.json'];
+
+const hash = crypto.createHash('sha256');
+const runtimeFiles = [
+  'package.json',
+  'scripts/agent-bus',
+  ...walk('lib').filter((file) => file.endsWith('.mjs')),
+].sort();
+for (const file of runtimeFiles) {
+  hash.update(`${file}\0`).update(fs.readFileSync(path.join(root, file))).update('\0');
+}
+
+const launch = fs.readFileSync(path.join(root, 'scripts/mcp-launch.cjs'), 'utf8');
+const envVars = [
+  'AGENT_BUS_HOST',
+  'AGENT_BUS_SESSION_ID',
+  'AGENT_BUS_SESSION_TITLE',
+  'AGENT_BUS_REPOSITORY',
+  'AGENT_BUS_CONNECTION_ID',
+  'CODEX_HOME',
+  'CODEX_THREAD_ID',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_SESSION_ID',
+  'CLAUDE_CODE_SESSION_NAME',
+  'CLAUDE_CONFIG_DIR',
+  'XDG_CONFIG_HOME',
+  'XDG_STATE_HOME',
+  'AGENT_BUS_AGENT',
+  'AGENT_BUS_CONFIG',
+  'AGENT_BUS_ROOT',
+  'AGENT_BUS_PROJECT_SCOPE',
+  'AGENT_BUS_NO_PROJECT_CONFIG',
+  'AGENT_BUS_VERSION',
+  'AGENT_BUS_PLUGIN_ROOT',
+  'CLAUDE_PLUGIN_ROOT',
+  'CODEX_PLUGIN_ROOT',
+  'PLUGIN_ROOT',
+  'SLACK_BOT_TOKEN',
+  'SLACK_APP_TOKEN',
+  'AGENT_BUS_NATS_USER',
+  'AGENT_BUS_NATS_PASSWORD',
+  'AGENT_BUS_NATS_TOKEN',
+  'AGENT_BUS_NATS_CREDS',
+];
+
+const config = {
+  mcpServers: {
+    'agent-bus': {
+      type: 'stdio',
+      command: 'node',
+      args: ['-e', launch, version, hash.digest('hex')],
+      env_vars: envVars,
+    },
+  },
+};
+
+const body = JSON.stringify(config, null, 2) + '\n';
+const file = path.join(root, '.mcp.json');
+if (process.argv.includes('--check')) {
+  if (fs.readFileSync(file, 'utf8') !== body) {
+    throw new Error('Regenerate the Agent Bus MCP manifest (node scripts/build-mcp-manifest.mjs)');
+  }
+} else {
+  fs.writeFileSync(file, body);
+}

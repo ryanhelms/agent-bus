@@ -16,9 +16,18 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - name: Install nats-server for NATS integration tests
+        run: |
+          NATS_VER=v2.10.27
+          TARBALL="nats-server-${NATS_VER}-linux-amd64.tar.gz"
+          curl -fsSL "https://github.com/nats-io/nats-server/releases/download/${NATS_VER}/${TARBALL}" -o "/tmp/${TARBALL}"
+          echo "0c3f53edaf1acccc41866d49d9c3626c9de8c9138b2fc11bbadfd3a4eb544ef1  /tmp/${TARBALL}" | sha256sum -c -
+          tar -xzf "/tmp/${TARBALL}" -C /tmp
+          sudo install -m 0755 "/tmp/nats-server-${NATS_VER}-linux-amd64/nats-server" /usr/local/bin/nats-server
+          nats-server --version
       - name: The MCP manifest matches the runtime
         run: node scripts/build-mcp-manifest.mjs --check
-      - name: Tests (NATS tests skip without a nats-server binary)
-        run: npm test
+      - name: Run full test suite (including NATS)
+        run: AGENT_BUS_NATS_SERVER=$(which nats-server) npm test
       - run: npm install -g @anthropic-ai/claude-code@2.1.339
       - run: claude plugin validate --strict .

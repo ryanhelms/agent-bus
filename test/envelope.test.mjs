@@ -63,4 +63,15 @@ describe('envelope', () => {
     assert.throws(() => parseText('agent-a: hello there', { defaults: { to: 'agent-b' } }), (e) => e.code === 'invalid_text');
     assert.throws(() => parseText('agent-a: ACK PROJ-1'), /no recipient/);
   });
+
+  it('rejects non-object bus-meta lines and overlong via arrays or markers', () => {
+    assert.throws(
+      () => parseText('agent-a: ACK PROJ-1\nhello\n\nbus-meta: []', { defaults: { to: 'agent-b' } }),
+      (e) => e.code === 'invalid_envelope',
+    );
+    assert.throws(
+      () => createEnvelope({ from: 'agent-a', to: 'agent-b', marker: 'ACK', subject: 'PROJ-1', via: Array.from({ length: 33 }, (_, i) => `a${i}`) }),
+      (e) => e.code === 'invalid_envelope',
+    );
+  });
 });

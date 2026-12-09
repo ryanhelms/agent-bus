@@ -199,11 +199,11 @@ it('previews and applies retention without dropping unread mail, unresolved reco
   const {messages} = await reader.receive();
   await reader.markHandled(messages.filter(m=>m.envelope.id!==unread.id));
   const before=await receiveAdapter.history();
-  const preview=compact(ctx,{days:30,replayDays:30});
-  assert.equal(preview.by_kind.inbox,1);
-  assert.ok(preview.bytes>0);
-  assert.deepEqual(await receiveAdapter.history(),before);
-  const report=compact(ctx,{days:30,replayDays:30,apply:true});
+  const preview = await compact(ctx, { days: 30, replayDays: 30 });
+  assert.equal(preview.by_kind.inbox, 1);
+  assert.ok(preview.bytes > 0);
+  assert.deepEqual(await receiveAdapter.history(), before);
+  const report = await compact(ctx, { days: 30, replayDays: 30, apply: true });
   assert.equal(report.bytes,preview.bytes);
   assert.deepEqual(new Set((await receiveAdapter.history()).map(m=>m.envelope.id)),new Set([unread.id,queued.id]));
   assert.equal((await transport.send(seen)).duplicate,true);
