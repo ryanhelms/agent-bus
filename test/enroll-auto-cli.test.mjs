@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { agentToken } from '../lib/adapters/nats-subjects.mjs';
 
 const BIN = path.join(import.meta.dirname, '..', 'scripts', 'agent-bus');
 const cat = (...p) => p.join('');
@@ -203,5 +204,91 @@ describe('cli: standing approval', () => {
     cfg.registry.auto_approve = [rule];
     fs.writeFileSync(A.config, JSON.stringify(cfg));
     assert.equal(A.run('coord', ['enroll', 'auto-status']).code, 0);
+  });
+
+  it('does not scrub public NATS login usernames matching long agent ids from --json grants while keeping passwords scrubbed', () => {
+    const natsPass = cat('nats-scoped-', '0303-sentinel-pw');
+    const enrollCredDir = path.join(dir, 'nats-enroll-creds');
+    fs.mkdirSync(enrollCredDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(enrollCredDir, 0o700);
+    const credFile = path.join(enrollCredDir, `${agentToken('agent-alpha')}.json`);
+    fs.writeFileSync(credFile, JSON.stringify({ user: 'agent-alpha', [cat('pass', 'word')]: natsPass }), { mode: 0o600 });
+    fs.chmodSync(credFile, 0o600);
+
+    const mk = (name, config) => {
+      const home = path.join(dir, `nats-${name}`);
+      fs.mkdirSync(home, { recursive: true });
+      fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
+        root: path.join(home, 'root'),
+        routes: ['local'],
+        ...config,
+        adapters: { local: { type: 'local', root: path.join(home, 'local') }, ...config.adapters },
+      }));
+      const env = {
+        PATH: process.env.PATH,
+        HOME: home,
+        AGENT_BUS_CONFIG: path.join(home, 'config.json'),
+        AGENT_BUS_NO_PROJECT_CONFIG: '1',
+        AGENT_BUS_CREDENTIAL_STORE: 'file',
+        AGENT_BUS_CREDENTIAL_DIR: path.join(home, 'creds'),
+      };
+      const log = [];
+      const run = (agent, args, extra = {}, input) => {
+        const r = spawnSync(process.execPath, [BIN, ...args], { env: { ...env, AGENT_BUS_AGENT: agent, ...extra }, cwd: home, encoding: 'utf8', input });
+        log.push(r.stdout, r.stderr);
+        return { code: r.status, out: r.stdout, err: r.stderr };
+      };
+      return { home, run, log, config: path.join(home, 'config.json') };
+    };
+
+    const A = mk('approver', {
+      adapters: {
+        nats: {
+          type: 'nats',
+          servers: ['nats://127.0.0.1:4222'],
+          namespace: 'test',
+          enrollment_credentials_dir: enrollCredDir,
+        },
+      },
+      registry: {
+        agents: { coord: { may_send: '*', kind: 'agent' }, ryan: { may_send: '*', kind: 'person' } },
+        roles: {},
+        approvers: ['ryan'],
+        auto_approve: [{ agent: 'agent-*', identity: [{ source: 'jira', id: ACCOUNT }], adapters: ['nats'], role: 'worker', ticket_pattern: '^PROJ-108$', max_per_day: 2 }],
+      },
+    });
+    const keyRes = A.run('coord', ['enroll', 'key', '--json']);
+    assert.equal(keyRes.code, 0, keyRes.err);
+    const approverKey = JSON.parse(keyRes.out).public_key;
+
+    const R = mk('requester', {
+      adapters: { nats: { type: 'nats', servers: ['nats://127.0.0.1:4222'], namespace: 'test' } },
+      enroll: { approver_keys: { coord: approverKey } },
+    });
+
+    const req = R.run('agent-alpha', ['enroll', 'request', '--to', 'coord', '--adapters', 'nats', '--out', '-']);
+    assert.equal(req.code, 0, req.err);
+    const reqBlob = req.out.trim();
+
+    const approved = A.run('coord', [...AUTO, '--json'], {}, reqBlob);
+    assert.equal(approved.code, 0, approved.err);
+    const j = JSON.parse(approved.out);
+    assert.equal(j.ok, true);
+    assert.equal(j.agent, 'agent-alpha', 'public agent id must not be scrubbed');
+    assert.ok(j.grant.includes('\\"agent\\":\\"agent-alpha\\"'), 'signed grant header must retain intact agent id');
+    assert.ok(!j.grant.includes('[redacted]'), 'signed grant header must not contain redacted placeholder');
+
+    const acc = R.run('agent-alpha', ['enroll', 'accept', '--in', '-', '--json'], {}, j.grant);
+    assert.equal(acc.code, 0, acc.err);
+    const a = JSON.parse(acc.out);
+    assert.deepEqual([a.ok, a.agent, a.approver, a.role, a.adapters], [true, 'agent-alpha', 'coord', 'worker', ['nats']]);
+    assert.equal(fs.readFileSync(path.join(R.home, 'creds', 'nats', 'AGENT_BUS_NATS_USER'), 'utf8'), 'agent-alpha');
+    assert.equal(fs.readFileSync(path.join(R.home, 'creds', 'nats', 'AGENT_BUS_NATS_PASSWORD'), 'utf8'), natsPass);
+
+    const printed = [...A.log, ...R.log].join('\n');
+    const written = [...walk(A.home, [path.join(A.home, 'creds')]), ...walk(R.home, [path.join(R.home, 'creds')])].map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+    assert.ok(!printed.includes(natsPass), 'NATS password must never appear in stdout/stderr');
+    assert.ok(!written.includes(natsPass), 'NATS password must never appear outside credential store');
+    assert.ok(!/PRIVATE KEY/.test(printed + written), 'private keys must never leak');
   });
 });
