@@ -10,7 +10,7 @@ import {FileProtocolStore,NatsProtocolStore,PROTOCOL_STORE_TYPES,createProtocolS
 import {MemoryProtocolStore} from '../lib/protocol-store-memory.mjs';
 import {PROTOCOL_SOURCE_TYPES,createProtocolSource} from '../lib/protocol-sources.mjs';
 import {ConfluenceProtocolSource} from '../lib/protocol-confluence.mjs';
-import {protocolStoreConformance,protocolSourceConformance} from '../lib/protocol-conformance.mjs';
+import {protocolStoreConformance,protocolSourceConformance} from './helpers/protocol-conformance.mjs';
 import {fakeJetStream} from './helpers/fake-jetstream.mjs';
 import {binary,startJetStreamServer} from './helpers/nats-server.mjs';
 

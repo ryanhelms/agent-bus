@@ -7,7 +7,7 @@ import {randomBytes} from 'node:crypto';
 import {test} from 'node:test';
 import {NatsAdapter} from '../lib/adapters/nats.mjs';
 import {provisionNatsStreams,serveNatsAuthority} from '../lib/adapters/nats-authority.mjs';
-import {mk} from '../lib/conformance.mjs';
+import {mk} from './helpers/conformance.mjs';
 import {DEFAULTS} from '../lib/config.mjs';
 import {identityDirectory} from '../lib/identity-directory.mjs';
 import {createMailbox,mailboxBuckets} from '../lib/mailbox.mjs';

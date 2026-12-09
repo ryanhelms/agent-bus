@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach,beforeEach,it } from 'node:test';
 import { FakeAdapter,FakeHub } from '../lib/adapters/fake.mjs';
-import { routerFor } from '../lib/conformance.mjs';
+import { routerFor } from './helpers/conformance.mjs';
 import { createEnvelope,parseText,toText,problems } from '../lib/envelope.mjs';
 import { BusError } from '../lib/errors.mjs';
 import { LocalAdapter } from '../lib/adapters/local.mjs';

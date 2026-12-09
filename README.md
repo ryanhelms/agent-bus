@@ -225,7 +225,7 @@ One file per message under `<root>/agents/<agent>/inbox`, numbered in order, wri
 
 ## Conformance suite
 
-`lib/conformance.mjs` is the contract every adapter must pass. `conformanceSuite(label, factory)` tests the adapter alone: capabilities, round trip, isolation between inboxes, push, order within a thread, a repeated id delivered once, the size limit, sender identity (and no forging), resume without repeats, and the room cases (create is idempotent, a private room needs an invitation, a room message reaches members only, leave stops delivery, archive is read-only and owner-only). `routerConformance(label, factory)` runs the room flows through the router: invite delivers an `INVITE` and wakes the invitee, a room message reaches members only, archive notifies, repeated create is idempotent. `conformanceSuite(label, factory, { reconnect: true })` adds the "reconnect after a drop" case for an adapter that holds a connection: the factory supplies `drop(adapter)`, the suite sends while the connection is down and checks every message arrives once, in order. `test/conformance.test.mjs` runs both suites against `fake` and `local`; `test/slack.test.mjs` runs them, with the reconnect case, against a fake Slack.
+`test/helpers/conformance.mjs` is the contract every adapter must pass. `conformanceSuite(label, factory)` tests the adapter alone: capabilities, round trip, isolation between inboxes, push, order within a thread, a repeated id delivered once, the size limit, sender identity (and no forging), resume without repeats, and the room cases (create is idempotent, a private room needs an invitation, a room message reaches members only, leave stops delivery, archive is read-only and owner-only). `routerConformance(label, factory)` runs the room flows through the router: invite delivers an `INVITE` and wakes the invitee, a room message reaches members only, archive notifies, repeated create is idempotent. `conformanceSuite(label, factory, { reconnect: true })` adds the "reconnect after a drop" case for an adapter that holds a connection: the factory supplies `drop(adapter)`, the suite sends while the connection is down and checks every message arrives once, in order. `test/conformance.test.mjs` runs both suites against `fake` and `local`; `test/slack.test.mjs` runs them, with the reconnect case, against a fake Slack.
 
 ## Slack adapter
 
@@ -655,7 +655,7 @@ The ticket is `PROJ-108`; the new agent is `agent-n`; the coordinator's session 
 
 ## Adding a protocol backend or source
 
-A registry backend extends `ProtocolStore` and a compile source extends `ProtocolSource`. Register each in its fixed table and run its conformance suite (`protocolStoreConformance`, `protocolSourceConformance` in `lib/protocol-conformance.mjs`). The steps are in [PROTOCOL.md](PROTOCOL.md#add-a-backend-or-a-source).
+A registry backend extends `ProtocolStore` and a compile source extends `ProtocolSource`. Register each in its fixed table and run its conformance suite (`protocolStoreConformance`, `protocolSourceConformance` in `test/helpers/protocol-conformance.mjs`). The steps are in [PROTOCOL.md](PROTOCOL.md#add-a-backend-or-a-source).
 
 ## Development
 

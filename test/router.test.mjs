@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
 import { LocalAdapter } from '../lib/adapters/local.mjs';
 import { createEnvelope } from '../lib/envelope.mjs';
-import { routerFor } from '../lib/conformance.mjs';
+import { routerFor } from './helpers/conformance.mjs';
 
 let dir;
 let hub;

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { describe,it } from 'node:test';
-import { conformanceSuite,routerConformance,mk } from '../lib/conformance.mjs';
+import { conformanceSuite,routerConformance,mk } from './helpers/conformance.mjs';
 import { NatsAdapter } from '../lib/adapters/nats.mjs';
 import { agentToken } from '../lib/adapters/nats-subjects.mjs';
 import { binary,natsFixture } from './helpers/nats-server.mjs';

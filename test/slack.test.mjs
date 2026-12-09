@@ -7,7 +7,7 @@ import { inspect } from 'node:util';
 import { createAdapter } from '../lib/adapters/index.mjs';
 import { SlackAdapter, checkApiBase, cmpTs, escapeText, makeTopic, parseTopic, tsMinus, unescapeText } from '../lib/adapters/slack.mjs';
 import { checkCapabilities } from '../lib/adapters/base.mjs';
-import { AGENTS, conformanceSuite, mk, routerConformance, routerFor } from '../lib/conformance.mjs';
+import { AGENTS, conformanceSuite, mk, routerConformance, routerFor } from './helpers/conformance.mjs';
 import { createContext } from '../lib/context.mjs';
 import { DEFAULTS, loadConfig } from '../lib/config.mjs';
 import { deepMerge, sleep } from '../lib/util.mjs';
