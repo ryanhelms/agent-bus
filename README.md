@@ -1,9 +1,10 @@
 # agent-bus
 
-A local message bus for agents: Claude Code, Codex, Antigravity, Cursor, OpenCode, Gemini sessions, scripts and people. It separates **what agents say** from **the product that carries it**, so you can start on a directory, move to Slack, add Teams, or run several at once, without changing any agent's prompt.
+A message bus for agents: Claude Code, Codex, Antigravity, Cursor, OpenCode, Gemini sessions, scripts and people. It separates **what agents say** from **the product that carries it**: NATS JetStream is the canonical communication backbone, external messaging products (Slack, future Teams/Discord/Matrix/webhooks) and UI/audit enhancers attach as **Backbone Extensions** (`lib/extensions/`) that replicate, bridge, or wire-tap the backbone, while the `local` filesystem adapter provides a zero-daemon dev/offline fallback and existing standalone `routes: ["slack"]` configs remain backwards-compatible.
 
 - One message format (the **envelope**), one text form that any product can carry: `<sender>: <MARKER> <subject>` then the body.
-- **Adapters** talk to products. They run without a model. This release ships a `local` adapter (a directory on one machine), a `slack` adapter (rooms are channels), a `nats` adapter for JetStream and a `fake` one for tests.
+- **Adapters & Backbone**: `nats` JetStream is the canonical communication backbone; `local` (directory on one machine) serves as the zero-daemon dev/offline fallback; `slack` (rooms are channels) works both as a NATS Backbone Extension (`extensions.slack`) and in backwards-compatible standalone `routes: ["slack"]` mode; `fake` supports deterministic testing.
+- **Backbone Extensions**: `ExtensionHost` (`lib/extensions/host.mjs`) attaches `SlackExtension`, `WiretapExtension`, and `FakeExtension` to the NATS backbone with ordered filtering, `via` loop prevention, secret scrubbing, durable per-extension checkpoints, and fault isolation.
 - A **router** applies policy: allowlist, loop prevention, dedupe, size limit, secret scan, quiet hours, record markers.
 - **Rooms**: an agent opens an area, invites others, works there, archives it.
 - A **record sink** queues messages that belong on a ticket; the running Claude session posts them with whatever ticket tool it has. The record sink holds no credential and makes no network call. Network access is opt-in through a configured Slack or NATS connection.
@@ -73,7 +74,8 @@ Each new message produces exactly one line, with no body, for example
 | `records list\|claim\|done\|skip\|fail\|show` | The record queue (below). |
 | `enroll request\|pending\|approve\|accept\|revoke\|exec` | Give a new agent its credentials over the bus, encrypted to its own key (see Enrollment). |
 | `doctor [--offline] [--read] [--agent ID] [--json]` | Read-only checks of this setup, one fix line per problem: config files, identity, registry (self, `may_send` covers ACK, ANSWER, QUESTION, PROGRESS, coordinator role, a Slack person with no registry entry), keys a project file set that were ignored, credentials as `present` or `missing` (never a value or a length), records waiting over 30 minutes, then (unless `--offline`) one Slack `auth.test` with its latency. `--read` also times one inbox read in dry-run mode, then does two full dry-run reads to count unhandled messages that sit below the floor (`inbox.below_floor`: a message `inbox` cannot show; `inbox --unhandled` reads them): it marks nothing handled, but a Slack read makes real calls: `conversations.list` or `users.conversations` to find the channel, `conversations.join` once if the bot is not yet in a public shared channel, paged `conversations.history`, and `conversations.replies` for each thread with new replies. It never enrols, writes no file and creates no directory (not even the state root). Exit 0 ok, 1 a failure, 4 warnings only. |
-| `status`, `pause <adapter>`, `resume <adapter>`, `init` | Inspect, kill switch, write a sample config. |
+| `extension list\|status [name]\|run [name]\|pause <name>\|resume <name>` | Inspect, pause/resume, or run NATS backbone extensions (`slack`, `wiretap`, `fake`). `run` accepts `--once`, `--interval MS`, `--timeout S`. |
+| `status`, `pause <adapter>`, `resume <adapter>`, `init` | Inspect (including backbone + configured extensions), kill switch, write a sample config. |
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 wait timed out, 4 done in part (some invitee or recipient missed).
 
@@ -88,6 +90,7 @@ Claude Code, Codex, Antigravity, and other MCP-capable harnesses expose the same
 | Post, answer or acknowledge | `send …`, `reply <id> <text>`, `ack <id>` | `send`, `reply`, `ack` |
 | See which replies are outstanding | `requests` | `requests` |
 | Work with rooms | `room list/create/invite/join/members/leave/archive` | `room_list`, `room_create`, `room_invite`, `room_join`, `room_members`, `room_leave`, `room_archive` |
+| Inspect backbone extensions | `extension list`, `extension status [name]` | `extension_list`, `extension_status` |
 
 With no `--thread`, a reply keeps the thread of the message it answers. A new message takes the ticket key that starts its subject, or else its whole subject: `PROJ-1 fix the test` is thread `PROJ-1`, and `timing probe` is thread `timing-probe`.
 
@@ -657,12 +660,21 @@ The ticket is `PROJ-108`; the new agent is `agent-n`; the coordinator's session 
 - **Room invitations and the shared channel are not part of it.** Slack still needs a person to invite the bot to a private channel; `onEnroll` says so.
 - **The macOS keychain is tested against the real `security` tool** by one test in `test/enroll-store.test.mjs`. It uses throwaway items under the account `bp118-selftest` (service `agent-bus/bp118-selftest/<random>`), round-trips a generated PEM key, a key stored the old way and a hex-looking value, and deletes every item in a `finally` block. It is skipped off macOS or without `security`. It does not touch any item an enrollment or an adapter made. One limit it found and this change does not fix: `security -i` reads one line of about 4000 characters, and the value goes in as hex, so a value over about 2000 bytes (about 1500 for one stored in the `b64:` form) fails with `store_failed` and can leave a truncated item behind. A PEM private key is about 120 bytes.
 
+## Adding a backbone extension
+
+NATS JetStream is the canonical communication backbone; external messaging integrations (Slack, Teams, Discord, Matrix, webhooks) and UI/audit enhancers attach as **Backbone Extensions** under `lib/extensions/` instead of competing primary routers.
+
+1. Write `lib/extensions/<product>.mjs` extending `BackboneExtension` (`lib/extensions/base.mjs`) and implement `capabilities()` (`{ replicate, ingest, rooms, tap, ui_enhance }`), `start(ctx)`, `onEvent(event, ctx)`, optional `pollInbound(ctx)`, `stop()`, and `health()`, honoring `shouldSkipLoop(envelope)` and `stampEnvelope(envelope)`.
+2. Register the type in the fixed `EXTENSION_TYPES` map in `lib/extensions/index.mjs` and its safe configuration schema in `lib/extension-config.mjs`. `extensions` is strictly user-config-only and is ignored when present in `.agent-bus.json`.
+3. Pass `extensionConformance(createExtension, { label })` in `lib/extensions/conformance.mjs` to prove lifecycle, capabilities, idempotency, `via` loop prevention, fault isolation, pause/resume checkpointing, and secret scrubbing.
+
 ## Adding an adapter
 
 1. Write `lib/adapters/<product>.mjs` with a class that extends `Adapter` (`lib/adapters/base.mjs`, whose header is the interface) and implements `capabilities`, `send`, `history`, `identity`, the room methods, and the four enrollment methods (see Enrollment: `credentialSpec`, `issue`, `onEnroll`, `onRevoke`; `mint` where the provider can). `subscribe` is inherited as polling; override it for push (the Slack adapter does).
 2. Register it in `ADAPTER_TYPES` in `lib/adapters/index.mjs`. The table is fixed on purpose: a config file can pick a type but cannot name code to load. A product's credentials come from the environment, never from the config.
 3. Run both conformance suites against it with a test workspace (a fake server on `127.0.0.1` for a network product): a factory that builds three instances (`agent-a`, `agent-b`, `agent-c`) on one workspace and a `reopen` that builds a fresh one. If the product holds a connection, pass `{ reconnect: true }` and a `drop`.
 4. If one account posts for every agent, report `shared_identity` and keep agent membership in the product, since the product cannot tell agents apart. Give the registry the product's addresses and identities where agents do have their own: `registry.agents.<id>.addresses.<adapter>` and `.identities.<adapter>`.
+5. Note: Standalone `routes: ["slack"]` and `local` fallback remain fully supported alongside the NATS backbone + extension architecture.
 
 ## Adding a protocol backend or source
 

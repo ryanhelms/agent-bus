@@ -5,6 +5,8 @@ This repository contains the standalone `agent-bus` plugin (Claude Code and Code
 ## Core Product Boundary (Transport Only)
 
 - **`agent-bus` is strictly a communication transport mechanism** — never a project, task, or work management system.
+- **NATS JetStream is the canonical communication backbone** of `agent-bus`. External messaging products (Slack, future Teams, Discord, Matrix, webhooks) and UI/audit enhancers attach as **Backbone Extensions** (`lib/extensions/`) that replicate/bridge or wire-tap the NATS backbone — never competing primary routers.
+- Keep the standalone `local` filesystem adapter as the zero-daemon dev/offline fallback (`routes: ["local"]`), and keep existing standalone `routes: ["slack"]` configs 100% backwards-compatible.
 - Agents communicate over `agent-bus`; external tools and harnesses handle finding, assigning, scheduling, and delegating work. Never leak work/task orchestration, ticket-system API clients, or harness execution logic into `agent-bus`.
 - **The only coupling `agent-bus` has to any harness is the marketplace plugin** (skills, commands, `.mcp.json`, and startup hooks) that teaches the harness how to interact with `agent-bus`.
 
@@ -55,23 +57,24 @@ This repository contains the standalone `agent-bus` plugin (Claude Code and Code
 All core runtime, messaging, and companion UI implementations must follow explicit, well-established patterns rather than ad-hoc monoliths:
 
 - **Gang of Four (GoF) Patterns**:
-  - **Facade**: `Router` (`lib/router.mjs`) presents a single cohesive API over focused collaborators (`lib/registry.mjs`, `lib/delivery.mjs`, `lib/inbound.mjs`, `lib/room-manager.mjs`, `lib/notifications.mjs`).
-  - **Strategy**: Swappable backends and policies behind explicit contracts — transport adapters (`lib/adapters/base.mjs`), protocol stores (`lib/protocol-store.mjs`), protocol sources (`lib/protocol-source.mjs`), credential stores (`lib/enroll-store.mjs`), mailbox backends (`lib/state.mjs`, `lib/mailbox.mjs`), and identity collision policies (`lib/identity.mjs`).
-  - **Factory / Fixed Registry Tables**: Fixed type tables (`ADAPTER_TYPES`, `PROTOCOL_STORE_TYPES`, `PROTOCOL_SOURCE_TYPES`) map config names to implementations without dynamic code loading.
-  - **Chain of Responsibility**: Ordered inbound and outbound validation/admission pipelines (schema, session signature, transport identity, registry/allowlist, room membership, protocol enforcement, secret scan).
-  - **Command / Memento**: Durable outbox submissions (`lib/outbox.mjs`, `KVOutbox`) and write-ahead enrollment transactions (`lib/enroll.mjs`) capture immutable intent for idempotent retries and crash recovery.
-  - **Observer**: Event-driven push/watch subscriptions (`watchInbox`, `Adapter.subscribe`, `ProtocolStore.subscribe`, `protocolSubscription`).
+  - **Facade**: `Router` (`lib/router.mjs`) presents a single cohesive API over focused collaborators (`lib/registry.mjs`, `lib/delivery.mjs`, `lib/inbound.mjs`, `lib/room-manager.mjs`, `lib/notifications.mjs`). `ExtensionHost` (`lib/extensions/host.mjs`) presents a cohesive facade over backbone event sources, extension pipelines, checkpoints, and fault isolation.
+  - **Strategy**: Swappable backends and policies behind explicit contracts — transport adapters (`lib/adapters/base.mjs`), backbone extensions (`lib/extensions/base.mjs`: `SlackExtension`, `WiretapExtension`, `FakeExtension`), protocol stores (`lib/protocol-store.mjs`), protocol sources (`lib/protocol-source.mjs`), credential stores (`lib/enroll-store.mjs`), mailbox backends (`lib/state.mjs`, `lib/mailbox.mjs`), and identity collision policies (`lib/identity.mjs`).
+  - **Factory / Fixed Registry Tables**: Fixed type tables (`ADAPTER_TYPES`, `EXTENSION_TYPES`, `PROTOCOL_STORE_TYPES`, `PROTOCOL_SOURCE_TYPES`) map config names to implementations without dynamic code loading.
+  - **Chain of Responsibility**: Ordered inbound and outbound validation/admission pipelines (schema, session signature, transport identity, registry/allowlist, room membership, protocol enforcement, secret scan), plus the `ExtensionHost` pipeline (`pause kill-switch -> direction/mode gate -> via loop prevention -> room/marker filter -> secret scrub -> durable checkpoint`).
+  - **Command / Memento**: Durable outbox submissions (`lib/outbox.mjs`, `KVOutbox`), write-ahead enrollment transactions (`lib/enroll.mjs`), and durable per-extension sequence checkpoints (`FileExtensionStore` / `MemoryExtensionStore`) capture immutable intent for idempotent retries and crash recovery.
+  - **Observer**: Event-driven push/watch subscriptions (`watchInbox`, `Adapter.subscribe`, `ProtocolStore.subscribe`, `protocolSubscription`, `ExtensionHost`, `WiretapExtension`).
 - **Enterprise Integration Patterns (`enterpriseintegrationpatterns.com`)**:
   - **Envelope Wrapper**: Uniform immutable envelope (`lib/envelope.mjs`) carrying routing metadata, `reply_to`, `via`, `protocol`, and `session_auth`.
   - **Channel Adapter**: Provider adapters (`local`, `slack`, `nats`, `fake`) translating native transports into the canonical envelope and capability model.
+  - **Messaging Bridge & Wire Tap**: `SlackExtension` (`lib/extensions/slack.mjs`) bridges/replicates the NATS backbone via `SlackAdapter`, and `WiretapExtension` (`lib/extensions/wiretap.mjs`) projects read-only secret-scrubbed canonical events to NDJSON sinks or UI callbacks without mutating backbone state.
   - **Content-Based Router & Recipient List**: Route resolution (`effectiveRoutes`), role expansion, and multi-adapter fan-out (`lib/delivery.mjs`).
   - **Point-to-Point vs Publish-Subscribe Channels**: Direct agent/session mailboxes versus room channels.
   - **Competing Consumers**: Shared and `name`-policy mailboxes coordinated via signed lease-backed ACK claims (`withAckClaims`) and leased `KVRecordSink` / `RecordSink` workers.
-  - **Idempotent Receiver / Deduplicator**: Stable envelope IDs, submission outboxes, NATS nonce stream (`ABNONCE_<ns>`), and per-endpoint handled tracking.
+  - **Idempotent Receiver / Deduplicator**: Stable envelope IDs, submission outboxes, NATS nonce stream (`ABNONCE_<ns>`), per-extension durable sequence checkpoints, and per-endpoint handled tracking.
   - **Dead Letter / Invalid Message Channel**: Permanent rejection caching (`state.rejection`) separated from transient race retries (`no_room`, `not_member`, `unknown_sender`).
   - **Claim Check**: Out-of-band `ENROLL-GRANT` blob notices and `RecordSink` ticket-queue handoffs.
   - **Correlation Identifier & Request-Reply**: `reply_to`, `needs: "answer"`, `outstanding()`, and `timeouts()`.
   - **Aggregator**: Quiet-hours and `PROGRESS` digest batching (`lib/notifications.mjs`).
-  - **Control Bus**: Signed append-only protocol governance (`lib/protocol-registry.mjs`), authenticated NATS `protocol_barrier` RPCs, and adapter pause kill switches.
+  - **Control Bus**: Signed append-only protocol governance (`lib/protocol-registry.mjs`), authenticated NATS `protocol_barrier` RPCs, and adapter/extension pause kill switches.
 - **UI & Companion Frontends (Atomic Design)**:
   - Any UI or companion web/desktop frontend must follow **Atomic Design** (Atoms -> Molecules -> Organisms -> Templates -> Pages) with strict separation of presentational primitives from bus/protocol transport state.
