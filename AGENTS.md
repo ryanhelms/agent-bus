@@ -43,3 +43,29 @@ This repository contains the standalone `agent-bus` plugin (Claude Code and Code
   - Keep network imports (`node:http`, `node:https`, `node:net`, `node:tls`, `node:dgram`, `node:dns`, `fetch(`, `WebSocket`) scoped strictly to `lib/adapters/slack.mjs`, `lib/adapters/slack-socket.mjs`, and `lib/vendor/nats-sdk.mjs`.
   - Do not modify `lib/vendor/nats-sdk.mjs` unless regenerating it via `scripts/vendor-nats` and updating its pinned SHA-256 digest.
 - **Tests**: Add regression tests for every bug fix, security boundary, and protocol/storage change. Always run tests with `AGENT_BUS_NATS_SERVER` set when `nats-server` is available so NATS integration tests execute.
+
+## Architecture & Design Patterns
+
+All core runtime, messaging, and companion UI implementations must follow explicit, well-established patterns rather than ad-hoc monoliths:
+
+- **Gang of Four (GoF) Patterns**:
+  - **Facade**: `Router` (`lib/router.mjs`) presents a single cohesive API over focused collaborators (`lib/registry.mjs`, `lib/delivery.mjs`, `lib/inbound.mjs`, `lib/room-manager.mjs`, `lib/notifications.mjs`).
+  - **Strategy**: Swappable backends and policies behind explicit contracts — transport adapters (`lib/adapters/base.mjs`), protocol stores (`lib/protocol-store.mjs`), protocol sources (`lib/protocol-source.mjs`), credential stores (`lib/enroll-store.mjs`), mailbox backends (`lib/state.mjs`, `lib/mailbox.mjs`), and identity collision policies (`lib/identity.mjs`).
+  - **Factory / Fixed Registry Tables**: Fixed type tables (`ADAPTER_TYPES`, `PROTOCOL_STORE_TYPES`, `PROTOCOL_SOURCE_TYPES`) map config names to implementations without dynamic code loading.
+  - **Chain of Responsibility**: Ordered inbound and outbound validation/admission pipelines (schema, session signature, transport identity, registry/allowlist, room membership, protocol enforcement, secret scan).
+  - **Command / Memento**: Durable outbox submissions (`lib/outbox.mjs`, `KVOutbox`) and write-ahead enrollment transactions (`lib/enroll.mjs`) capture immutable intent for idempotent retries and crash recovery.
+  - **Observer**: Event-driven push/watch subscriptions (`watchInbox`, `Adapter.subscribe`, `ProtocolStore.subscribe`, `protocolSubscription`).
+- **Enterprise Integration Patterns (`enterpriseintegrationpatterns.com`)**:
+  - **Envelope Wrapper**: Uniform immutable envelope (`lib/envelope.mjs`) carrying routing metadata, `reply_to`, `via`, `protocol`, and `session_auth`.
+  - **Channel Adapter**: Provider adapters (`local`, `slack`, `nats`, `fake`) translating native transports into the canonical envelope and capability model.
+  - **Content-Based Router & Recipient List**: Route resolution (`effectiveRoutes`), role expansion, and multi-adapter fan-out (`lib/delivery.mjs`).
+  - **Point-to-Point vs Publish-Subscribe Channels**: Direct agent/session mailboxes versus room channels.
+  - **Competing Consumers**: Shared and `name`-policy mailboxes coordinated via signed lease-backed ACK claims (`withAckClaims`) and leased `KVRecordSink` / `RecordSink` workers.
+  - **Idempotent Receiver / Deduplicator**: Stable envelope IDs, submission outboxes, NATS nonce stream (`ABNONCE_<ns>`), and per-endpoint handled tracking.
+  - **Dead Letter / Invalid Message Channel**: Permanent rejection caching (`state.rejection`) separated from transient race retries (`no_room`, `not_member`, `unknown_sender`).
+  - **Claim Check**: Out-of-band `ENROLL-GRANT` blob notices and `RecordSink` ticket-queue handoffs.
+  - **Correlation Identifier & Request-Reply**: `reply_to`, `needs: "answer"`, `outstanding()`, and `timeouts()`.
+  - **Aggregator**: Quiet-hours and `PROGRESS` digest batching (`lib/notifications.mjs`).
+  - **Control Bus**: Signed append-only protocol governance (`lib/protocol-registry.mjs`), authenticated NATS `protocol_barrier` RPCs, and adapter pause kill switches.
+- **UI & Companion Frontends (Atomic Design)**:
+  - Any UI or companion web/desktop frontend must follow **Atomic Design** (Atoms -> Molecules -> Organisms -> Templates -> Pages) with strict separation of presentational primitives from bus/protocol transport state.

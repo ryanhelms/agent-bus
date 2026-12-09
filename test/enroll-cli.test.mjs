@@ -31,8 +31,11 @@ function machines({ isolated = false } = {}) {
     return { home, run, log, config: path.join(home, 'config.json') };
   };
   const A = mk('approver', { adapters: { slack: { type: 'slack', channel: 'agent-bus' } }, registry: { agents: { ryan: { may_send: '*', kind: 'person' }, 'bot-x': { may_send: '*', kind: 'agent' } }, roles: {}, approvers: ['ryan'] } });
-  const R = mk('requester', {});
-  return { A, R, shared, secretEnv: { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP } };
+  const keyRes = A.run('ryan', ['enroll', 'key', '--json']);
+  assert.equal(keyRes.code, 0, keyRes.err);
+  const approverKey = JSON.parse(keyRes.out).public_key;
+  const R = mk('requester', { enroll: { approver_keys: { ryan: approverKey } } });
+  return { A, R, shared, secretEnv: { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP }, approverKey };
 }
 
 const walk = (d, skip) => (fs.existsSync(d) ? fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => { const p = path.join(d, e.name); return skip.includes(p) ? [] : e.isDirectory() ? walk(p, skip) : [p]; }) : []);
@@ -80,9 +83,9 @@ describe('cli: enroll', () => {
     assert.equal(rev.code, 0, rev.err);
     assert.match(rev.out, /slack: rotate SLACK_BOT_TOKEN, SLACK_APP_TOKEN; holders to update: ryan/);
 
-    // nothing secret in any output, in any file except the requester's credential store
+    // nothing secret in any output, in any file except the credential stores
     const text = [...A.log, ...R.log].join('\n');
-    const files = [...walk(A.home, []), ...walk(R.home, [path.join(R.home, 'creds')]), ...walk(shared, [])].map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+    const files = [...walk(A.home, [path.join(A.home, 'creds')]), ...walk(R.home, [path.join(R.home, 'creds')]), ...walk(shared, [])].map((f) => fs.readFileSync(f, 'utf8')).join('\n');
     for (const s of [BOT, APP]) { assert.ok(!text.includes(s), 'a credential is in the output'); assert.ok(!files.includes(s), 'a credential is in a file outside the store'); }
     assert.ok(!/PRIVATE KEY/.test(text + files), 'a private key is in the output or a file outside the store');
   });
@@ -117,12 +120,12 @@ describe('cli: the grant notice and the polling pattern', () => {
     assert.equal(ok.code, 0, ok.err);
     assert.match(ok.err, /notice: told agent-n the grant was posted \(no ciphertext in it\), via local/);
     const grant = ok.out.trim();
-    assert.match(grant, /^agent-bus-enroll-grant\/1 /);
+    assert.match(grant, /^agent-bus-enroll-grant\/2 /);
 
     // the waiting agent's watcher wakes on one line, and the line is not a grant
     const watch = R.run('agent-n', ['inbox']);
     assert.match(watch.out, /ENROLL-GRANT agent-n grant posted/);
-    assert.ok(!watch.out.includes('agent-bus-enroll-grant/1'), 'no grant line on the bus');
+    assert.ok(!watch.out.includes('agent-bus-enroll-grant/2'), 'no grant line on the bus');
     // accept --timeout is the documented way to wait on the bus: the notice must end the wait at once, with the hint, not be lost on the next poll
     const t0 = Date.now();
     const poll = R.run('agent-n', ['enroll', 'accept', '--timeout', '20']);
@@ -170,7 +173,7 @@ describe('cli: enroll over pasted text (two machines, no shared bus at all)', ()
     const req = R.run('agent-n', ['enroll', 'request', '--to', 'ryan', '--adapters', 'slack', '--out', '-']);
     assert.equal(req.code, 0, req.err);
     assert.equal(req.out.trim().split('\n').length, 1, 'standard output is exactly the one line');
-    assert.match(req.out, /^agent-bus-enroll-request\/1 \{/);
+    assert.match(req.out, /^agent-bus-enroll-request\/2 \{/);
     const words = /^fingerprint: (\S+)$/m.exec(req.err)[1];
     assert.equal(words.split('-').length, 8);
     assert.match(req.err, /nothing was sent over the bus/);
@@ -191,7 +194,7 @@ describe('cli: enroll over pasted text (two machines, no shared bus at all)', ()
     const ok = A.run('ryan', ['enroll', 'approve', ...words.split('-'), '--in', '-', '--role', 'worker', '--thread', 'PROJ-1'], secretEnv, fence(req.out));
     assert.equal(ok.code, 0, ok.err);
     assert.equal(ok.out.trim().split('\n').length, 1);
-    assert.match(ok.out, /^agent-bus-enroll-grant\/1 \{/);
+    assert.match(ok.out, /^agent-bus-enroll-grant\/2 \{/);
     assert.match(ok.err, /grant line: printed on standard output, \d+ of 3000 bytes/);
     assert.match(ok.err, /slack: SLACK_BOT_TOKEN \(shared\), SLACK_APP_TOKEN \(shared\)/);
     assert.ok(Buffer.byteLength(ok.out.trim()) < 3000);
@@ -237,7 +240,7 @@ describe('cli: enroll over pasted text (two machines, no shared bus at all)', ()
 
     // nothing secret in anything either side printed, or in any file outside the requester's store
     const printed = [...A.log, ...R.log, req.out, ok.out].join('\n');
-    const files = [...walk(A.home, []), ...walk(R.home, [path.join(R.home, 'creds')]), ...walk(shared, [])].map((f) => fs.readFileSync(f, 'utf8')).join('\n') + fs.readFileSync(file, 'utf8') + fs.readFileSync(grantFile, 'utf8');
+    const files = [...walk(A.home, [path.join(A.home, 'creds')]), ...walk(R.home, [path.join(R.home, 'creds')]), ...walk(shared, [])].map((f) => fs.readFileSync(f, 'utf8')).join('\n') + fs.readFileSync(file, 'utf8') + fs.readFileSync(grantFile, 'utf8');
     for (const secret of [BOT, APP]) { assert.ok(!printed.includes(secret), 'a credential was printed'); assert.ok(!files.includes(secret), 'a credential is in a file outside the store'); }
     assert.ok(!/PRIVATE KEY/.test(printed + files), 'a private key was printed or written outside the store');
   });

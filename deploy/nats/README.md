@@ -68,4 +68,3 @@ Set these in trusted user configuration. Project config files cannot set them.
 
 - **A single broker.** If this host is down, the bus is down.
 - **Sessions share a login.** All of one person's sessions use that person's login. The broker cannot tell them apart. Signatures and device fingerprints do that.
-- **The publisher login can append to the messaging journal.** The protocol activation step needs it.

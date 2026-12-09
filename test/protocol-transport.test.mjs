@@ -96,8 +96,33 @@ it('uses a verified local UID mapping and file time for native intake and keeps 
     await write('author').send(createEnvelope({...base,from:'author',id:'wrong-digest',protocol:ref}));
     const received=await reader.receive();
     assert.deepEqual(received.messages.map(m=>[m.envelope.id,m.kind,m.envelope.protocol.revision,m.protocol_source]),[['user-note','person',current.revision,'provider']]);
-    assert.deepEqual(received.errors.map(e=>[e.id,e.code]),[['old-claim','protocol_unversioned']]);
-    assert.deepEqual(received.rejected.map(e=>[e.id,e.reason]),[['wrong-digest','protocol_revision']]);
+    assert.deepEqual(received.errors,[]);
+    assert.deepEqual(received.rejected.map(e=>[e.id,e.reason]),[['old-claim','protocol_unversioned'],['wrong-digest','protocol_revision']]);
     assert.equal(await reader.state.floor('reader','local'),undefined);
+    await reader.markHandled(received.messages);
+    assert.ok(await reader.state.floor('reader','local'),'permanent protocol_unversioned rejection does not pin the floor forever');
+  } finally {await rt.close();}
+});
+
+it('reconciles prepare() and admit() for outbox retries across a protocol bump and does not swallow protocol_rewind in routeState()',async()=>{
+  const a=route('author');
+  initProtocolKeys({config:a.config});
+  const rt=await protocolRuntime({config:a.config});
+  a.protocol=rt;
+  try {
+    const g=await rt.registry.current();
+    const v1=await rt.registry.publish({...builtinProtocol,id:'bump-v1'},{expectedRevision:g.revision,actor:'admin'});
+    const draft=await rt.prepare(createEnvelope({from:'author',to:'reader',marker:'PROGRESS',subject:'retry-bump',body:'hello'}));
+    assert.equal(draft.protocol.revision,v1.revision);
+    // Advance protocol to v2 before retrying.
+    await rt.registry.publish({...builtinProtocol,id:'bump-v2'},{expectedRevision:v1.revision,actor:'admin'});
+    // A brand-new submission using v1 is refused by admit(), while a retry of an existing v1 envelope is admitted consistently with prepare().
+    await assert.rejects(rt.admit(draft),{code:'protocol_stale'});
+    const admitted=await rt.admit(draft,{retry:true});
+    assert.equal(admitted.revision,v1.revision);
+
+    // Deleting v2 triggers protocol_rewind which routeState() must surface, not swallow.
+    fs.rmSync(path.join(a.config.root,'protocol-registry','versions','000000000002.json'));
+    await assert.rejects(a.routeState(),{code:'protocol_rewind'});
   } finally {await rt.close();}
 });

@@ -538,8 +538,8 @@ describe('human channel through the router: closed registry, receipts', () => {
         assert.ok(got.messages.every(x=>x.kind==='person'&&x.protocol_source==='provider'));
         assert.ok(got.messages[0].envelope.id.endsWith(old.ts));
         assert.ok(got.messages[1].envelope.id.endsWith(fresh.ts));
-        assert.equal(got.errors[0].code,'protocol_unversioned');
-        assert.deepEqual(got.rejected,[]);
+        assert.deepEqual(got.errors,[]);
+        assert.deepEqual(got.rejected.map(r=>r.reason),['protocol_unversioned']);
       }finally{await rt.close();}
     });
   });
@@ -1195,4 +1195,28 @@ it('uses the persisted Slack thread locator when a lost reply was posted under a
     assert.equal(retry.delivered[0].receipt.duplicate,true);
     assert.equal(channel.messages.length,2);
   } finally {await w.cleanup();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+it('forces room and clears via on human marker envelopes and computes recipients from envelope.to', async () => {
+  const w = await workspace();
+  try {
+    const ch = w.fake.byName('agent-bus');
+    const a = w.make(AGENTS.a, { users: { 'person-x': 'U01HUMAN001' }, humanTo: AGENTS.a });
+    const b = w.make(AGENTS.b, { users: { 'person-x': 'U01HUMAN001' }, humanTo: AGENTS.a });
+    const c = w.make(AGENTS.c, { users: { 'person-x': 'U01HUMAN001' }, humanTo: AGENTS.a });
+    ch.messages.push({
+      ts: '1700000001.000001',
+      user: 'U01HUMAN001',
+      text: `person-x: QUESTION Check this\nbody text\n\nbus-meta: ${JSON.stringify({ to: AGENTS.b, room: 'secret-room', via: ['fake-hop'] })}`,
+    });
+    const seenA = await a.history({ address: AGENTS.a });
+    const seenB = await b.history({ address: AGENTS.b });
+    const seenC = await c.history({ address: AGENTS.c });
+    assert.equal(seenA.length, 0, 'humanTo default does not receive when bus-meta specifies envelope.to');
+    assert.equal(seenB.length, 1);
+    assert.equal(seenB[0].envelope.to, AGENTS.b);
+    assert.equal(seenB[0].envelope.room, null, 'human bus-meta cannot spoof room');
+    assert.deepEqual(seenB[0].envelope.via, [], 'human bus-meta cannot spoof via');
+    assert.equal(seenC.length, 0);
+  } finally { await w.cleanup(); }
 });

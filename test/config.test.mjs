@@ -23,13 +23,13 @@ describe('config', () => {
 
   it('layers: defaults, the user file, project files (outermost first), then the environment', () => {
     put('user/config.json', { project_scope: 'ancestors', agent: 'user-agent', limits: { max_body_bytes: 100 }, rooms: { max_open: 3 } });
-    put('proj/.agent-bus.json', { agent: 'outer', poll_ms: 900, rooms: { max_open: 5 } });
-    put('proj/sub/.agent-bus.json', { agent: 'inner', poll_ms: 700 });
+    put('proj/.agent-bus.json', { agent: 'outer', poll_ms: 2000, rooms: { max_open: 5 } });
+    put('proj/sub/.agent-bus.json', { agent: 'inner', poll_ms: 1500 });
     const cwd = path.join(dir, 'proj', 'sub', 'deep');
     fs.mkdirSync(cwd, { recursive: true });
     const { config, sources } = loadConfig({ cwd, env: env() });
     assert.equal(config.agent, 'user-agent', 'a project file cannot say who this process is');
-    assert.equal(config.poll_ms, 700, 'the innermost project file wins');
+    assert.equal(config.poll_ms, 1500, 'the innermost project file wins');
     assert.equal(config.rooms.max_open, 5);
     assert.equal(config.rooms.private_by_default, true, 'unset keys keep their defaults');
     assert.equal(config.limits.max_body_bytes, 100);
@@ -146,11 +146,15 @@ describe('config: a project file cannot set identity or policy', () => {
     assert.deepEqual(config.rooms.create_by, ['agent-a']);
   });
 
-  it('still lets a project file set the few harmless options on the allow-list', () => {
-    const { config } = load({ poll_ms: 800, limits: { max_body_bytes: 2000 }, rooms: { max_open: 2, private_by_default: false, name_prefix: 'w' } });
-    assert.equal(config.poll_ms, 800);
+  it('still lets a project file set the few harmless options on the allow-list and drops private_by_default and out-of-bounds values', () => {
+    const { config } = load({ poll_ms: 2500, limits: { max_body_bytes: 2000 }, rooms: { max_open: 2, private_by_default: false, name_prefix: 'w' } });
+    assert.equal(config.poll_ms, 2500);
     assert.equal(config.limits.max_body_bytes, 2000);
-    assert.deepEqual([config.rooms.max_open, config.rooms.private_by_default, config.rooms.name_prefix], [2, false, 'w']);
+    assert.deepEqual([config.rooms.max_open, config.rooms.private_by_default, config.rooms.name_prefix], [2, true, 'w']);
+    assert.ok(config.project_ignored.some((p) => p.keys.includes('rooms.private_by_default')));
+    const low = load({ poll_ms: 50, rooms: { max_open: 99999 } });
+    assert.equal(low.config.poll_ms, DEFAULTS.poll_ms);
+    assert.equal(low.config.rooms.max_open, 20);
   });
 
   it('records what it ignored, for `doctor` to warn about, naming keys and never values', () => {
@@ -231,13 +235,13 @@ describe('config: a project file cannot set identity or policy', () => {
 
   it('a project file in a parent directory is held to the same rules', () => {
     put('user/config.json', userBase);
-    put('proj/.agent-bus.json', { agent: 'ryan', root: './evil', registry: { roles: { coordinator: 'mallory' } }, poll_ms: 650 });
+    put('proj/.agent-bus.json', { agent: 'ryan', root: './evil', registry: { roles: { coordinator: 'mallory' } }, poll_ms: 1650 });
     fs.mkdirSync(path.join(dir, 'proj', 'a', 'b'), { recursive: true });
     const { config } = loadConfig({ cwd: path.join(dir, 'proj', 'a', 'b'), env: env(), scope: 'ancestors' });
     assert.equal(config.agent, null);
     assert.ok(!config.root.includes('evil'));
     assert.deepEqual(config.registry.roles, { coordinator: 'agent-a' });
-    assert.equal(config.poll_ms, 650);
+    assert.equal(config.poll_ms, 1650);
   });
 
   it('ignores receipt_markers and digest and urgent_markers', () => {

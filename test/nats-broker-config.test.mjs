@@ -29,6 +29,9 @@ test('the rendered configuration names no password and every login has a variabl
   const text=renderBrokerConfig(spec('/tmp/x'));
   for (const login of ['ops','authority','alice','bob']) assert.match(text,new RegExp('password: \\$'+passwordVariable(login)+'[ ,]'));
   assert.doesNotMatch(text,/password: "/);
+  const aliceLine=text.split('\n').find(l=>l.includes('user: "alice"'));
+  assert.ok(!aliceLine.includes('"bus.events"'),'publisher does not receive direct event journal publish rights');
+  assert.ok(!aliceLine.includes('ABUS_bus'),'publisher does not receive direct event stream read rights');
   assert.deepEqual(clientSettings(spec('/tmp/x')).bob,{inbox_prefix:'_INBOX.bob',agents:{bob:'626f62'}});
 });
 
@@ -52,6 +55,9 @@ test('a spec with a duplicate login, a reserved login, two publishers or a relat
   assert.throws(()=>checkSpec({...base,people:base.people.map(p=>({...p,publisher:true}))}),/only one login/);
   assert.throws(()=>checkSpec({...base,tls:{cert_file:'server.pem',key_file:'/k'}}),/absolute/);
   assert.throws(()=>checkSpec({...base,people:[{login:'alice',agents:['a']},{login:'bob',agents:['a']}]}),/two logins/);
+  assert.throws(()=>checkSpec({...base,people:[{login:'foo-bar',agents:['a']},{login:'foo_bar',agents:['b']}]}),/collides/);
+  assert.throws(()=>checkSpec({...base,port:0}),/port/);
+  assert.throws(()=>checkSpec({...base,port:70000}),/port/);
 });
 
 test('the generated broker serves two people and the authority over TLS, each on its own grants',{skip:!binary,timeout:90000},async t=>{

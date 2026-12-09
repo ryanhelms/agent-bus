@@ -26,7 +26,7 @@ function world(t,policy='separate'){
     env:{AGENT_BUS_CONNECTION_ID:'client-one',HOME:path.join(base,'home')},...extra});
   return {base,dir,cwd,config,opts};
 }
-const sessions=async cfg=>Object.values((await identityDirectory(cfg,{}).read('registrations')).sessions);
+const sessions=async cfg=>Object.values(await identityDirectory(cfg,{}).list('sessions.'));
 
 test('with the name policy two sessions of one agent on two devices share the mailbox named after the agent',async t=>{
   const w=world(t,'name'),a=w.config('a','bob'),b=w.config('b','bob'),c=w.config('c','alice'),d=w.config('d','bob');
@@ -70,6 +70,8 @@ test('with the name policy two sessions of one agent on two devices share the ma
   assert.equal(await check(rogue),false,'the authority refuses the mailbox to an unlisted device');
   const forged=rogue.signEnvelope({...answer.envelope,id:'forged-message-1',session_auth:undefined});
   assert.ok(!alice.verifyEnvelope(forged),'a reader refuses a message the unlisted device signed as bob');
+  const unsigned={...answer.envelope,id:'forged-unsigned-1',session_auth:undefined};
+  assert.equal(alice.verifyEnvelope(unsigned),false,'a reader refuses an unsigned message claiming a name-policy mailbox');
   assert.equal(alice.verifyEnvelope(answer.envelope),true);
   assert.equal(alice.lookup('bob').mailbox,'bob');
 });
@@ -165,4 +167,29 @@ test('the startup hook registers the session the environment pins, so the model 
   }
   assert.equal(addresses[0],addresses[1]);
   assert.equal((await sessions(cfg)).length,1,'two runs, one registration');
+});
+
+test('corrupt session rows are quarantined, identity_devices overrides local device trust, and withAckClaims passes AbortSignal',async t=>{
+  const w=world(t,'name'),a=w.config('a','bob'),b=w.config('b','alice');
+  const bob=await ensureIdentity(w.opts(a,'one'));
+  const alice=await ensureIdentity(w.opts(b,'two'));
+  b.registry={roles:{},agents:{bob:{may_send:'*',identity_devices:[bob.device]},alice:{may_send:'*',identity_devices:[alice.device]}}};
+  // Inject a corrupt session entry directly into the directory.
+  const corruptDir=path.join(w.dir,'sessions.'+'f'.repeat(64));
+  fs.mkdirSync(corruptDir,{recursive:true});
+  fs.writeFileSync(path.join(corruptDir,'0000000000000001.json'),'{not valid json');
+  await alice.refresh();
+  assert.equal(alice.lookup(bob.address).mailbox,'bob','a corrupt peer row does not break directory reads');
+
+  // When identity_devices is configured for bob, even bob's local host cannot claim bob if its device is not listed.
+  const otherDevice='0'.repeat(64);
+  a.registry={roles:{},agents:{bob:{may_send:'*',identity_devices:[otherDevice]}}};
+  await bob.refresh();
+  assert.equal(bob.ownerOf(bob.address),null,'configured identity_devices overrides local.device');
+
+  // withAckClaims supplies an AbortSignal to work().
+  let seenSignal=null;
+  await alice.withAckClaims([{envelope:{id:'sig-test-1'}}],async(_msgs,signal)=>{seenSignal=signal;});
+  assert.ok(seenSignal instanceof AbortSignal);
+  assert.equal(seenSignal.aborted,false);
 });

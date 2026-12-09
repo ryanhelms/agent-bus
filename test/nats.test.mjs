@@ -87,13 +87,17 @@ suite('NATS private rooms, replay, and scoped accounts',()=>{
   }));
 
   it('provides all seven room commands across independent CLI profiles, including reauthorization of stale shared caches',()=>fixture(async f=>{
+    const {DEFAULTS}=await import('../lib/config.mjs');
     const cli = path.join(import.meta.dirname,'../scripts/agent-bus');
+    const directory = path.join(f.root,'identities');
+    fs.mkdirSync(directory,{mode:0o700});
     const run = async (actor,args,sharedRoot) => {
       const home = path.join(f.root, 'profile-'+actor);
       fs.mkdirSync(home,{recursive:true});
       const config = path.join(home,'config.json');
       if (!fs.existsSync(config)) fs.writeFileSync(config,JSON.stringify({
         agent:actor,routes:['nats'],adapters:{nats:{...f.configs,type:'nats'}},
+        identity:{directory,collision_policy:'separate'},
         rooms:{adapters:['nats'],private_by_default:true,admins:['agent-d']},
       }));
       const opts={cwd:home,env:{...process.env,...f.envFor(actor),HOME:home,AGENT_BUS_HOST:'cli',AGENT_BUS_SESSION_ID:'',AGENT_BUS_CONFIG:config,AGENT_BUS_ROOT:sharedRoot ?? path.join(home,'state')}};
@@ -101,6 +105,13 @@ suite('NATS private rooms, replay, and scoped accounts',()=>{
       catch(e) {const failure=JSON.parse(e.stdout);throw Object.assign(Error(failure.message),{code:failure.code});}
     };
     const [a,b,c] = ['agent-a','agent-b','agent-c'];
+    const devices={};
+    for (const actor of [a,b,c]) devices[actor]=(await run(actor,['identity','ensure'])).device;
+    const service={...structuredClone(DEFAULTS),root:path.join(f.root,'authority'),routes:['nats'],adapters:{nats:{...f.configs,type:'nats'}},
+      identity:{directory,collision_policy:'separate'},
+      registry:{agents:{[a]:{may_send:'*',identity_devices:[devices[a]]},[b]:{may_send:'*',identity_devices:[devices[b]]},[c]:{may_send:'*',identity_devices:[devices[c],devices[a]]}},roles:{}}};
+    await f.stopAuthority();
+    await f.startAuthority(service);
     const room='restricted';
     const created=await run(a,['room','create',room,'--purpose','members-only details','--private']);
     assert.equal(created.room.owner,a);

@@ -37,8 +37,11 @@ function machines(rule) {
     adapters: { slack: { type: 'slack', channel: 'agent-bus' } },
     registry: { agents: { coord: { may_send: '*', kind: 'agent' }, ryan: { may_send: '*', kind: 'person' } }, roles: {}, approvers: ['ryan'], auto_approve: rule === undefined ? [{ agent: 'agent-*', identity: [{ source: 'jira', id: ACCOUNT }], adapters: ['slack'], role: 'worker', ticket_pattern: '^PROJ-108$', max_per_day: 2 }] : rule },
   });
-  const R = mk('requester', {});
-  return { A, R, secretEnv: { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP } };
+  const keyRes = A.run('coord', ['enroll', 'key', '--json']);
+  assert.equal(keyRes.code, 0, keyRes.err);
+  const approverKey = JSON.parse(keyRes.out).public_key;
+  const R = mk('requester', { enroll: { approver_keys: { coord: approverKey } } });
+  return { A, R, secretEnv: { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP }, approverKey };
 }
 
 const request = (R, agent = 'agent-n') => {
@@ -58,7 +61,7 @@ describe('cli: standing approval', () => {
     const j = JSON.parse(ok.out);
     assert.deepEqual([j.ok, j.agent, j.rule, j.authenticated_as, j.where, j.used_today, j.limit], [true, 'agent-n', 0, `jira:${ACCOUNT}`, 'PROJ-108', 1, 2]);
     assert.deepEqual(j.adapters, { slack: ['SLACK_BOT_TOKEN', 'SLACK_APP_TOKEN'] }, 'credential names only');
-    assert.match(j.grant, /^agent-bus-enroll-grant\/1 \{/);
+    assert.match(j.grant, /^agent-bus-enroll-grant\/2 \{/);
     assert.ok(j.grant_bytes < 3000);
 
     const acc = R.run('agent-n', ['enroll', 'accept', '--in', '-', '--json'], {}, j.grant);
@@ -86,7 +89,7 @@ describe('cli: standing approval', () => {
 
     // nothing secret in any output or any file outside the requester's store
     const printed = [...A.log, ...R.log].join('\n');
-    const written = [...walk(A.home, []), ...walk(R.home, [path.join(R.home, 'creds')])].map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+    const written = [...walk(A.home, [path.join(A.home, 'creds')]), ...walk(R.home, [path.join(R.home, 'creds')])].map((f) => fs.readFileSync(f, 'utf8')).join('\n');
     for (const s of [BOT, APP]) { assert.ok(!printed.includes(s) && !written.includes(s), 'a credential leaked'); }
     assert.ok(!/PRIVATE KEY/.test(printed + written));
   });

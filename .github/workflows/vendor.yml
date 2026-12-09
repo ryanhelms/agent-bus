@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   vendor:
-    uses: ryanhelms/marketplace/.github/workflows/vendor.yml@main
+    uses: ryanhelms/marketplace/.github/workflows/vendor.yml@9fe34985fc03345b906134aeea5c3c092cfb95e2
     with:
       plugin-path: .
     secrets:

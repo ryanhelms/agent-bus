@@ -222,3 +222,39 @@ test('even a correctly signed first activation cannot introduce a malformed base
   fs.writeFileSync(file,JSON.stringify(row));
   await assert.rejects((await open()).current(),{code:'protocol_invalid'});
 });
+
+test('signed abortStage unbricks a stuck stage, public.pem has mode 0644, anchor uses pubkey hash, and readers enforce publishers',async t=>{
+  const {root,config,open}=fixture(t);
+  const keys=initProtocolKeys({config});
+  assert.equal(fs.statSync(keys.public_key_file).mode & 0o777, 0o644);
+  assert.equal(fs.statSync(keys.signing_key_file).mode & 0o777, 0o600);
+
+  // Stuck stage aborted via signed abortStage(), allowing a fresh publish to succeed.
+  const stuck=await open({beforeActivate:async()=>{throw Error('fence unreachable');}});
+  const genesis=await stuck.current();
+  await assert.rejects(publish(stuck,bundle(2),genesis.revision),/fence unreachable/);
+  assert.ok(await stuck.staged());
+  const aborted=await stuck.abortStage({actor:'admin',expectedRevision:genesis.revision,reason:'bad fence'});
+  assert.equal(aborted.sequence,1);
+  assert.equal(await stuck.staged(),null);
+  const clean=await open();
+  const v1=await publish(clean,bundle(3),genesis.revision);
+  assert.equal(v1.sequence,1);
+  assert.equal(v1.bundle.title,bundle(3).title);
+
+  // Anchor directory is keyed by public key SHA-256 fingerprint, so copying/moving public_key_file still detects rewind.
+  const copiedPub=path.join(root,'moved-public.pem');
+  fs.copyFileSync(keys.public_key_file,copiedPub);
+  fs.rmSync(path.join(root,'protocol-registry','versions','000000000001.json'));
+  const readerMoved=await open({config:{...config,protocol:{...config.protocol,public_key_file:copiedPub}}});
+  await assert.rejects(readerMoved.current(),{code:'protocol_rewind'});
+
+  // Readers enforce configured protocol.publishers.
+  const f2=fixture(t);
+  initProtocolKeys({config:f2.config});
+  const pubReg=await f2.open();
+  const g2=await pubReg.current();
+  await publish(pubReg,bundle(4),g2.revision,'admin');
+  const strictReader=await f2.open({config:{...f2.config,protocol:{...f2.config.protocol,publishers:['other-admin']}}});
+  await assert.rejects(strictReader.current(),{code:'protocol_invalid'});
+});
