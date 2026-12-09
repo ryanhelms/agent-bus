@@ -475,3 +475,102 @@ it('a running CLI watch wakes from local filesystem changes with slow reconcilia
     assert.match(watcher.lines[0],/wake-fixture/);
   } finally {await watcher.stop();}
 });
+
+describe('cli: open local multi-harness discovery and public room collaboration', () => {
+  it('supports identity list formatting/filtering and end-to-end antigravity + claude discovery, public room, wait and reply', async () => {
+    const repoAlpha = path.join(dir, 'repo-alpha');
+    const repoBeta = path.join(dir, 'repo-beta');
+    fs.mkdirSync(path.join(repoAlpha, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repoBeta, '.git'), { recursive: true });
+    const openEnv = { ...bus.env };
+    fs.writeFileSync(openEnv.AGENT_BUS_CONFIG, JSON.stringify({ agent: null }));
+
+    const runOpen = (args, extra = {}, cwd = repoAlpha) => {
+      const r = spawnSync(process.execPath, [BIN, ...args], { env: { ...openEnv, ...extra }, cwd, encoding: 'utf8' });
+      return { code: r.status, out: r.stdout, err: r.stderr };
+    };
+
+    // Empty directory prints "no sessions" in text mode and [] in JSON mode.
+    assert.equal(runOpen(['identity', 'list']).out.trim(), 'no sessions');
+    assert.deepEqual(JSON.parse(runOpen(['identity', 'list', '--json']).out), []);
+    const badExtra = runOpen(['identity', 'list', 'extra', '--json']);
+    assert.equal(badExtra.code, 1);
+    assert.equal(JSON.parse(badExtra.out).code, 'usage');
+
+    // Ensure sessions for Antigravity, Claude (in repoAlpha), and Cursor (in repoBeta).
+    const antiEnv = { ANTIGRAVITY_CONVERSATION_ID: 'conv-anti-1' };
+    const claudeEnv = { AGENT_BUS_HOST: 'claude', AGENT_BUS_SESSION_ID: 'sess-claude-1' };
+    const cursorEnv = { AGENT_BUS_HOST: 'cursor', AGENT_BUS_SESSION_ID: 'sess-cursor-1' };
+
+    const anti = JSON.parse(runOpen(['identity', 'ensure', '--json'], antiEnv, repoAlpha).out);
+    const claude = JSON.parse(runOpen(['identity', 'ensure', '--json'], claudeEnv, repoAlpha).out);
+    const cursor = JSON.parse(runOpen(['identity', 'ensure', '--json'], cursorEnv, repoBeta).out);
+    assert.equal(anti.host, 'antigravity');
+    assert.equal(anti.repository, 'repo-alpha');
+    assert.equal(claude.host, 'claude');
+    assert.equal(cursor.host, 'cursor');
+    assert.equal(cursor.repository, 'repo-beta');
+
+    // Antigravity discovers Claude via identity list --repo repo-alpha --active (text and JSON).
+    const textList = runOpen(['identity', 'list', '--repo', 'repo-alpha', '--active'], antiEnv, repoAlpha);
+    assert.equal(textList.code, 0);
+    assert.match(textList.out, new RegExp(claude.address));
+    assert.match(textList.out, /host=claude\s+repo=repo-alpha/);
+    assert.doesNotMatch(textList.out, new RegExp(cursor.address));
+
+    const discovered = JSON.parse(runOpen(['identity', 'list', '--repo', 'repo-alpha', '--host', 'claude', '--active', '--json'], antiEnv, repoAlpha).out);
+    assert.equal(discovered.length, 1);
+    assert.equal(discovered[0].address, claude.address);
+    assert.equal(discovered[0].host, 'claude');
+    assert.equal(discovered[0].repository, 'repo-alpha');
+    assert.equal(discovered[0].lease_active, true);
+
+    // Antigravity creates a public room for the repo; Claude discovers it and joins without invitation.
+    assert.equal(runOpen(['room', 'create', 'alpha-hub', '--public', '--purpose', 'repo coordination'], antiEnv, repoAlpha).code, 0);
+    const rooms = JSON.parse(runOpen(['room', 'list', '--json'], claudeEnv, repoAlpha).out);
+    assert.equal(rooms.some((r) => r.name === 'alpha-hub' && r.private === false), true);
+    assert.equal(runOpen(['room', 'join', 'alpha-hub'], claudeEnv, repoAlpha).code, 0);
+
+    // Claude starts event-driven `wait` on the room; Antigravity posts a question; Claude wakes, receives it, and replies.
+    const waiter = spawn(process.execPath, [BIN, 'wait', '--timeout', '5', '--room', 'alpha-hub', '--json'], {
+      env: { ...openEnv, ...claudeEnv },
+      cwd: repoAlpha,
+    });
+    let waitOut = '';
+    waiter.stdout.setEncoding('utf8');
+    waiter.stdout.on('data', (d) => { waitOut += d; });
+    const waitCode = new Promise((resolve) => waiter.on('close', resolve));
+    const claudeInboxDir = path.join(openEnv.AGENT_BUS_ROOT, 'local', 'agents', claude.mailbox, 'inbox');
+    await until(() => fs.existsSync(claudeInboxDir));
+    await sleep(100);
+
+    const sent = JSON.parse(runOpen(['send', '--json', '--needs', 'answer', 'alpha-hub', 'QUESTION', 'PROJ-1', 'Ready to review?'], antiEnv, repoAlpha).out);
+    assert.equal(await waitCode, 0);
+    const woken = JSON.parse(waitOut);
+    assert.equal(woken.length, 1);
+    assert.equal(woken[0].id, sent.envelope.id);
+    assert.equal(woken[0].from, anti.address);
+    assert.equal(woken[0].room, 'alpha-hub');
+
+    const replied = JSON.parse(runOpen(['reply', '--json', woken[0].id, 'Ready on branch'], claudeEnv, repoAlpha).out);
+    assert.equal(replied.envelope.reply_to, sent.envelope.id);
+    assert.equal(replied.envelope.room, 'alpha-hub');
+
+    const antiInbox = JSON.parse(runOpen(['inbox', '--json'], antiEnv, repoAlpha).out);
+    assert.deepEqual(antiInbox.map((m) => m.marker), ['JOIN', 'ANSWER']);
+    const answer = antiInbox.find((m) => m.marker === 'ANSWER');
+    assert.equal(answer.from, claude.address);
+    assert.equal(answer.reply_to, sent.envelope.id);
+    assert.equal(answer.body, 'Ready on branch');
+    assert.equal(runOpen(['ack', '--all'], antiEnv, repoAlpha).code, 0);
+
+    // Direct peer-to-peer exchange using the discovered session address from identity list.
+    const direct = JSON.parse(runOpen(['send', '--json', discovered[0].address, 'HANDOFF', 'PROJ-1', 'Direct handoff'], antiEnv, repoAlpha).out);
+    assert.equal(direct.envelope.to, claude.address);
+    const claudeDirect = JSON.parse(runOpen(['inbox', '--json'], claudeEnv, repoAlpha).out);
+    assert.equal(claudeDirect.length, 1);
+    assert.equal(claudeDirect[0].from, anti.address);
+    assert.equal(claudeDirect[0].body, 'Direct handoff');
+    assert.equal(runOpen(['ack', '--all'], claudeEnv, repoAlpha).code, 0);
+  });
+});

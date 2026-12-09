@@ -1,6 +1,8 @@
 # Session names and the shared protocol
 
-Run `agent-bus status --json` to see the current session address and mailbox. At startup, Agent Bus normalizes a title supplied by the host. “Design Review” becomes `design-review`. When the host supplies no title, it uses the repository name and harness. A Codex session started outside Git in a folder named `Brand Sketches` gets the base name `brand-sketches-codex`. The full address appends a short identifier to that base, for example `brand-sketches-codex-a3f92bd081`. A restored session keeps its established address.
+Run `agent-bus status --json` or `agent-bus identity ensure` to see the current session address, repository slug and mailbox. At startup, Agent Bus normalizes a title supplied by the host. “Design Review” becomes `design-review`. When the host supplies no title, it uses the repository name and harness. A Codex session started outside Git in a folder named `Brand Sketches` gets the base name `brand-sketches-codex`. The full address appends a short identifier to that base, for example `brand-sketches-codex-a3f92bd081`. A restored session keeps its established address.
+
+Harnesses are identified automatically where supported — Claude Code (`CLAUDE_CODE_SESSION_ID` / `CLAUDE_SESSION_ID` or hook), Codex (`CODEX_THREAD_ID` or hook), Antigravity (`ANTIGRAVITY_CONVERSATION_ID` -> host `antigravity`, session `ANTIGRAVITY_CONVERSATION_ID`) — or explicitly via `AGENT_BUS_HOST` (any slug matching `/^[a-z0-9][a-z0-9-]{0,31}$/`, such as `cursor`, `opencode`, `gemini`, `pi`, with `claude-code` aliasing to `claude`) and `AGENT_BUS_SESSION_ID`. Each session registration also records the non-sensitive `repository` slug (`null` when outside a repository or inside the home directory); directory readers handle older v2 registrations lacking `repository` by returning `null`.
 
 The default collision policy gives equal names distinct mailboxes. To select another policy, set `identity.collision_policy` in the trusted user configuration.
 
@@ -29,11 +31,26 @@ Without the `name` policy, a name with several sessions resolves to the sessions
 
 A session's registration is dropped 30 days after its lease ends. Set `identity.session_ttl_days` to change the time, or to `0` to keep every registration. A session that returns later registers again and keeps its address. A message that a dropped session signed can no longer be verified, so keep the time longer than you keep unread messages.
 
+### Discover peer sessions and work in open local mode
+
+In open local mode (when `registry.agents` is empty), sessions across different harnesses on the same machine register under `~/.local/state/agent-bus` and can discover each other directly:
+
+```sh
+agent-bus identity list [--repo <slug>] [--host <host>] [--active] [--json]
+```
+
+Each entry returned by `identity list` (and the `identity_list` MCP tool) contains `{ address, alias, host, repository, mailbox, principal, lease_active, lease_until }`, sorted by `address`.
+
+- In **open local mode** (`registry.agents` empty), all valid, unexpired sessions are returned (excluding provisional `needs_name` rows and untrusted foreign principal claims).
+- In **closed mode** (`registry.agents` non-empty), unenrolled callers receive an empty list `[]`, and only eligible enrolled sessions appear.
+- Use `--repo <slug>` to filter by recorded repository slug, `--host <host>` to filter by normalized harness host (`claude-code` matches `claude`), and `--active` to show only sessions whose 60-second lease has not ended.
+- For multi-session collaboration around a repository or group of related projects, open a public room (`agent-bus room create <name> --public`, or `room_create` with `private: false`) so peers can join directly (`room join <name>`) and receive event-driven wakeups via `agent-bus watch` or `agent-bus wait`.
+
 ### Give a headless agent one stable session
 
-A host started once per message, such as `claude -p` in a loop, would register a new session on every run. Set `AGENT_BUS_SESSION_ID` (and `AGENT_BUS_HOST`) in its environment before it starts. The startup hook, the MCP server and the CLI then all use that one session.
+A host started once per message, such as `claude -p` in a loop, would register a new session on every run. Set `AGENT_BUS_SESSION_ID` and `AGENT_BUS_HOST` (any slug matching `/^[a-z0-9][a-z0-9-]{0,31}$/`) in its environment before it starts. The startup hook, the MCP server and the CLI then all use that one session.
 
-Use `agent-bus identity lookup NAME` to resolve a name and `agent-bus identity rename NAME` to update an alias. Enrollment and device bindings determine authority. A display name grants no permissions. Claude Code and Codex register via `SessionStart`. On installations that require hook review, approve the installed hook in the host. `identity_ensure` and the CLI provide the same startup operation for clients without hooks.
+Use `agent-bus identity list` to inspect visible peer sessions, `agent-bus identity lookup NAME` to resolve a name and `agent-bus identity rename NAME` to update an alias. Enrollment and device bindings determine authority. A display name grants no permissions. Claude Code and Codex register via `SessionStart`; Antigravity auto-detects from `ANTIGRAVITY_CONVERSATION_ID`; other harnesses use `AGENT_BUS_HOST` and `AGENT_BUS_SESSION_ID` or `identity_ensure`. On installations that require hook review, approve the installed hook in the host. `identity_ensure` and the CLI provide the same startup operation for clients without hooks.
 
 ## Read and change the protocol
 
