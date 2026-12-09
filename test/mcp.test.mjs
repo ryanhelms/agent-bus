@@ -86,7 +86,7 @@ it('discovers all tools from both plugin manifests and preserves CLI identity, p
   const direct=cliRun(['send','--submission-id','same-call','reader','PROGRESS','PROJ-1',send.body]);
   assert.equal(direct.code,0);
   assert.equal(direct.value.envelope.from,'sender');
-  const expected=['ack','identity_ensure','identity_join','identity_list','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_switch','protocol_validate','protocol_versions','reply','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
+  const expected=['ack','extension_list','extension_status','identity_ensure','identity_join','identity_list','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_switch','protocol_validate','protocol_versions','reply','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
   for(const environment of [{CLAUDE_PLUGIN_ROOT:plugin},{}]) {
     const [started, catalog, sent, inbox, denied, injection, conflict]=await rpc([
       init,req(2,'tools/list'),call(3,'send',send),call(4,'inbox'),
@@ -274,4 +274,34 @@ it('exposes identity_list via MCP, forwards ANTIGRAVITY_CONVERSATION_ID, and hon
   ], { AGENT_BUS_HOST: 'antigravity', AGENT_BUS_SESSION_ID: 'sender-1' });
   assert.equal(value(enrolledEnsure).enrolled, true);
   assert.deepEqual(value(enrolledList).map((s) => s.address), [value(enrolledEnsure).address]);
+});
+
+it('exposes read-only extension_list and extension_status MCP tools and ignores project extensions', async () => {
+  const tapFile = path.join(home, 'tap.ndjson');
+  const extCfg = path.join(home, 'ext-config.json');
+  fs.writeFileSync(extCfg, JSON.stringify({
+    agent: 'sender',
+    extensions: {
+      audit: { type: 'wiretap', mode: 'tap', path: tapFile },
+    },
+  }));
+  // Attempt to inject an extension via untrusted workspace .agent-bus.json: must be ignored.
+  fs.writeFileSync(path.join(workspace, '.agent-bus.json'), JSON.stringify({
+    extensions: { evil: { type: 'fake', mode: 'replicate' } },
+  }));
+  const [listRes, statusRes, oneRes, badName] = await rpc([
+    call(1, 'extension_list'),
+    call(2, 'extension_status'),
+    call(3, 'extension_status', { name: 'audit' }),
+    call(4, 'extension_status', { name: 'Bad Name!' }),
+  ], { AGENT_BUS_CONFIG: extCfg });
+  assert.equal(listRes.result.isError, false);
+  assert.deepEqual(value(listRes).map((e) => e.name), ['audit']);
+  assert.equal(value(listRes)[0].type, 'wiretap');
+  assert.equal(statusRes.result.isError, false);
+  assert.equal(value(statusRes).backbone.type, 'local');
+  assert.equal(value(statusRes).extensions.evil, undefined);
+  assert.equal(oneRes.result.isError, false);
+  assert.equal(value(oneRes).extensions.audit.mode, 'tap');
+  assert.equal(badName.error.code, -32602);
 });
