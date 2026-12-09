@@ -1,5 +1,5 @@
 # Vendors agent-bus into ryanhelms/marketplace when its version changes, through
-# the marketplace's shared workflow. Needs the MARKETPLACE_TOKEN secret.
+# the marketplace's shared workflow. Needs the APP_PRIVATE_KEY secret (the marketplace-vendoring GitHub App key).
 name: vendor
 
 on:
@@ -17,4 +17,4 @@ jobs:
     with:
       plugin-path: .
     secrets:
-      marketplace-token: ${{ secrets.MARKETPLACE_TOKEN }}
+      app-private-key: ${{ secrets.APP_PRIVATE_KEY }}
