@@ -10,7 +10,7 @@ import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
 import { SlackAdapter } from '../lib/adapters/slack.mjs';
 import { DEFAULTS, validateConfig } from '../lib/config.mjs';
 import { Enroller, noticeOf } from '../lib/enroll.mjs';
-import { generateKeyPair, fingerprintHash, fingerprintWords, open, publicFromPrivate, seal, sealKey } from '../lib/enroll-crypto.mjs';
+import { generateKeyPair, generateSigningKeyPair, fingerprintHash, fingerprintWords, open, publicFromPrivate, seal, sealKey, signGrant } from '../lib/enroll-crypto.mjs';
 import { FileStore } from '../lib/enroll-store.mjs';
 import { createEnvelope } from '../lib/envelope.mjs';
 import { DEFAULT_MARKERS, DEFAULT_RECORD_MARKERS, ENROLL_MARKERS } from '../lib/markers.mjs';
@@ -88,8 +88,10 @@ function world({ approvers = ['ryan'], registry } = {}) {
     enr: null,
   };
   A.enr = new Enroller({ router: A.router, store: A.store, registryPath: A.registryPath, userConfigPath: path.join(dirA, 'config.json'), env: approverEnv, now, ephemeral: () => ephemeral });
-  const R = (agent = 'agent-n', dir = dirR, { offline = false } = {}) => {
+  A.signingKey = A.enr.approverPublicKey().public_key;
+  const R = (agent = 'agent-n', dir = dirR, { offline = false, approverKeys = { ryan: A.signingKey } } = {}) => {
     const r = { router: requesterRouter(agent, dir, offline), dir, store: new FileStore({ dir: path.join(dir, 'creds') }), registryPath: path.join(dir, 'registry.json'), configPath: path.join(dir, 'config.json') };
+    if (approverKeys) r.router.config.enroll.approver_keys = approverKeys;
     r.enr = new Enroller({ router: r.router, store: r.store, registryPath: r.registryPath, userConfigPath: r.configPath, env: {}, now, adapterFactory: factory(agent) });
     return r;
   };
@@ -255,14 +257,16 @@ describe('enrollment: the flow, on providers the core does not know', () => {
     const R = w.R();
     const req = await R.enr.request({ to: 'ryan' });
     await w.A.enr.approve(req.words, { adapters: ['fake'] });
-    // approver-side forgery: same grant machinery, an extra undeclared credential
+    // approver-side forgery: same grant machinery, signed by approver, with an extra undeclared credential
     const pem = R.store.get('enroll-key/agent-n');
+    const signPem = w.A.store.get('enroll-sign/ryan');
     const hdr = JSON.parse(JSON.parse(grantFrom(w.hub).body).h);
     const header = JSON.stringify({ ...hdr, grant_id: 'forged-1' });
     const bundle = { v: 1, agent: 'agent-n', role: null, approver: 'ryan', adapters: { fake: { type: 'fake', credentials: { EXTRA: 'x'.repeat(12) }, config: {} } }, registry: { agents: { 'agent-n': { may_send: ['ACK'] } } } };
     const sealed = seal({ recipientPublic: publicFromPrivate(pem), header, plaintext: Buffer.from(JSON.stringify(bundle)) });
+    const sig = signGrant({ privatePem: signPem, header, sealed });
     const orig = grantFrom(w.hub);
-    w.hub.box('agent-n').inbox.find((m) => m.envelope.id === orig.id).envelope = { ...orig, body: JSON.stringify({ v: 1, h: header, ...sealed }) };
+    w.hub.box('agent-n').inbox.find((m) => m.envelope.id === orig.id).envelope = { ...orig, body: JSON.stringify({ v: 2, h: header, ...sealed, sig }) };
     await refused(R.enr.accept(), 'grant_malformed');
     assert.equal(R.store.get('fake/EXTRA'), undefined);
     assert.equal(fs.existsSync(R.configPath), false, 'nothing was written');
@@ -287,10 +291,12 @@ describe('enrollment: refusals', () => {
   it('refuses a grant sealed to a different key (wrong key), whether or not it claims to be ours', async () => {
     const { w, R, req } = await approved();
     const orig = JSON.parse(grantFrom(w.hub).body);
+    const signPem = w.A.store.get('enroll-sign/ryan');
     const stranger = generateKeyPair();
     // 1. honestly addressed to someone else
     const other = JSON.stringify({ ...JSON.parse(orig.h), fingerprint: fingerprintHash(stranger.publicKey) });
-    swapBody(w, () => JSON.stringify({ v: 1, h: other, ...seal({ recipientPublic: stranger.publicKey, header: other, plaintext: Buffer.from('{}') }) }));
+    const sealedOther = seal({ recipientPublic: stranger.publicKey, header: other, plaintext: Buffer.from('{}') });
+    swapBody(w, () => JSON.stringify({ v: 2, h: other, ...sealedOther, sig: signGrant({ privatePem: signPem, header: other, sealed: sealedOther }) }));
     const e1 = await refused(R.enr.accept(), 'grant_wrong_recipient');
     assert.deepEqual(e1.details.refused.map((r) => r.code), ['grant_wrong_recipient']);
     // 2. sealed to a stranger's key but claiming our fingerprint
@@ -298,7 +304,7 @@ describe('enrollment: refusals', () => {
     const sealedToStranger = seal({ recipientPublic: stranger.publicKey, header: claim, plaintext: Buffer.from('{}') });
     await w.R.length; // (no-op: keeps the world's clock and hub in scope)
     const forged = new FakeAdapter({ agent: 'ryan', hub: w.hub });
-    await forged.send(createEnvelope({ id: 'forged-claim', from: 'ryan', to: 'agent-n', marker: 'ENROLL-GRANT', subject: `agent-n ${req.words}`, thread: 'enroll-agent-n', body: JSON.stringify({ v: 1, h: claim, ...sealedToStranger }) }));
+    await forged.send(createEnvelope({ id: 'forged-claim', from: 'ryan', to: 'agent-n', marker: 'ENROLL-GRANT', subject: `agent-n ${req.words}`, thread: 'enroll-agent-n', body: JSON.stringify({ v: 2, h: claim, ...sealedToStranger, sig: signGrant({ privatePem: signPem, header: claim, sealed: sealedToStranger }) }) }));
     await refused(R.enr.accept(), 'grant_undecryptable');
     assert.equal(R.store.get('slack/SLACK_BOT_TOKEN'), undefined, 'nothing was stored');
     assert.ok(R.store.get('enroll-key/agent-n'), 'the key is kept: the real grant can still arrive');
@@ -342,8 +348,8 @@ describe('enrollment: refusals', () => {
     const box = w.hub.box('agent-n').inbox;
     const real = box.findIndex((m) => m.envelope.marker === 'ENROLL-GRANT' && m.envelope.body === good);
     const [realEntry] = box.splice(real, 1);
-    const e = await refused(R.enr.accept(), 'grant_undecryptable');
-    assert.deepEqual(e.details.refused.map((r) => r.code), Array(5).fill('grant_undecryptable'));
+    const e = await refused(R.enr.accept(), 'grant_bad_signature');
+    assert.deepEqual(e.details.refused.map((r) => r.code), Array(5).fill('grant_bad_signature'));
     assert.equal(R.store.get('slack/SLACK_BOT_TOKEN'), undefined);
     box.push({ ...realEntry, cursor: String(box.length + 1).padStart(12, '0') });
     assert.equal((await R.enr.accept()).agent, 'agent-n');
@@ -434,11 +440,13 @@ describe('enrollment: refusals', () => {
     const R = w.R();
     const req = await R.enr.request({ to: 'ryan' });
     const pem = R.store.get('enroll-key/agent-n');
-    const header = JSON.stringify({ v: 1, grant_id: 'g-agent-x', request_id: req.request_id, agent: 'agent-n', approver: 'agent-x', fingerprint: req.hash, issued_at: w.now().toISOString(), expires_at: new Date(w.clock.t + 600_000).toISOString(), adapters: ['fake'] });
+    const rogue = generateSigningKeyPair();
+    const header = JSON.stringify({ v: 2, grant_id: 'g-agent-x', request_id: req.request_id, agent: 'agent-n', approver: 'agent-x', approver_key: rogue.publicHex, fingerprint: req.hash, issued_at: w.now().toISOString(), expires_at: new Date(w.clock.t + 600_000).toISOString(), adapters: ['fake'] });
     const bundle = { v: 1, agent: 'agent-n', role: null, approver: 'agent-x', adapters: { fake: { type: 'fake', credentials: {}, config: {} } }, registry: { agents: { 'agent-n': { may_send: '*' } } } };
     const sealed = seal({ recipientPublic: publicFromPrivate(pem), header, plaintext: Buffer.from(JSON.stringify(bundle)) });
+    const sig = signGrant({ privatePem: rogue.privatePem, header, sealed });
     const x = new FakeAdapter({ agent: 'agent-x', hub: w.hub });
-    await x.send(createEnvelope({ id: 'x-grant', from: 'agent-x', to: 'agent-n', marker: 'ENROLL-GRANT', subject: 'agent-n grant', thread: 'enroll-agent-n', body: JSON.stringify({ v: 1, h: header, ...sealed }) }));
+    await x.send(createEnvelope({ id: 'x-grant', from: 'agent-x', to: 'agent-n', marker: 'ENROLL-GRANT', subject: 'agent-n grant', thread: 'enroll-agent-n', body: JSON.stringify({ v: 2, h: header, ...sealed, sig }) }));
     await refused(R.enr.accept(), 'grant_not_from_approver');
     assert.equal(fs.existsSync(R.configPath), false, 'nothing was written');
     assert.equal(R.router.state.hasEnrollPending('agent-n'), true, 'the request is still open for the real approver');
@@ -562,7 +570,7 @@ describe('enrollment: the "grant posted" notice', () => {
     assert.match(n.text, /^grant issued: it will be posted in ticket or channel PROJ-1, expires 2026-12-07T10:15:00.000Z/);
     // no ciphertext, no grant line, nothing the scanner would stop
     for (const f of sealedFields) assert.equal(JSON.parse(e.body)[f], undefined, f);
-    assert.ok(!e.body.includes('agent-bus-enroll-grant/1') && !e.body.includes(res.blob));
+    assert.ok(!e.body.includes('agent-bus-enroll-grant/2') && !e.body.includes(res.blob));
     assert.deepEqual(scan(`${e.subject}\n${e.body}`), []);
     for (const s of secretsOf(w, { header: decodeGrant(res.blob).h })) assert.ok(!e.body.includes(s), 'a secret is in the notice');
     assert.ok(e.ttl <= 900, 'the notice lives no longer than the grant');
@@ -622,7 +630,7 @@ describe('enrollment: the "grant posted" notice', () => {
     w.A.router.config.routes = []; // the approver has no way to reach the requester
     const res = await w.A.enr.approve(req.words, { request: req.blob, blob: true, ticket: 'PROJ-1' });
     assert.equal(res.notice, null);
-    assert.ok(res.blob.startsWith('agent-bus-enroll-grant/1 '));
+    assert.ok(res.blob.startsWith('agent-bus-enroll-grant/2 '));
     assert.ok(res.notes.some((n) => /"grant posted" notice could not be sent to agent-n \(no_adapter\): tell agent-n where the grant line is/.test(n)), res.notes.join('|'));
     assert.equal((await R.enr.accept({ blob: res.blob })).agent, 'agent-n');
   });
@@ -781,18 +789,20 @@ const noises = {
 
 describe('enrollment blob transport: reading', () => {
   const keys = generateKeyPair();
+  const signer = generateSigningKeyPair();
   const goodRequest = () => encodeBlob('request', { id: 'req-1', agent: 'agent-n', public_key: keys.publicKey.toString('hex'), fingerprint: fingerprintWords(fingerprintHash(keys.publicKey)), to: 'ryan', adapters: ['slack'], at: '2026-12-07T10:00:00.000Z' });
-  const grantLine = encodeBlob('grant', { v: 1, h: '{}', ...seal({ recipientPublic: keys.publicKey, header: '{}', plaintext: Buffer.from('x') }) });
+  const sampleSealed = seal({ recipientPublic: keys.publicKey, header: '{}', plaintext: Buffer.from('x') });
+  const grantLine = encodeBlob('grant', { v: 2, h: '{}', ...sampleSealed, sig: signGrant({ privatePem: signer.privatePem, header: '{}', sealed: sampleSealed }) });
   const goodGrant = () => grantLine;
 
   it('the lines are one line of text-safe JSON with a versioned prefix', () => {
-    for (const [line, prefix] of [[goodRequest(), 'agent-bus-enroll-request/1 {'], [goodGrant(), 'agent-bus-enroll-grant/1 {']]) {
+    for (const [line, prefix] of [[goodRequest(), 'agent-bus-enroll-request/2 {'], [goodGrant(), 'agent-bus-enroll-grant/2 {']]) {
       assert.ok(line.startsWith(prefix));
       assert.ok(!/[\r\n]/.test(line));
       assert.match(line, /^[\x20-\x7e]+$/, 'printable ASCII only');
     }
     assert.equal(decodeRequest(goodRequest()).agent, 'agent-n');
-    assert.equal(decodeGrant(goodGrant()).v, 1);
+    assert.equal(decodeGrant(goodGrant()).v, 2);
   });
 
   for (const [name, wrap] of Object.entries(noises)) {
@@ -804,7 +814,7 @@ describe('enrollment blob transport: reading', () => {
 
   it('refuses a wrong version, the wrong kind, none, more than one, and a cut-off line', () => {
     const code = (fn) => { try { fn(); } catch (e) { return e.code; } return 'accepted'; };
-    assert.equal(code(() => decodeRequest(goodRequest().replace('request/1', 'request/2'))), 'blob_version');
+    assert.equal(code(() => decodeRequest(goodRequest().replace('request/2', 'request/1'))), 'blob_version');
     assert.equal(code(() => decodeRequest(goodGrant())), 'blob_wrong_kind');
     assert.equal(code(() => decodeGrant(goodRequest())), 'blob_wrong_kind');
     assert.equal(code(() => decodeRequest('nothing to see')), 'blob_none');
@@ -812,7 +822,7 @@ describe('enrollment blob transport: reading', () => {
     assert.equal(code(() => decodeRequest(`${goodRequest()}\n${goodGrant()}`)), 'blob_ambiguous', 'a request and a grant together are not exactly one blob');
     assert.equal(code(() => decodeRequest(goodRequest().slice(0, 80))), 'blob_malformed');
     assert.equal(code(() => decodeRequest(goodRequest().replace('{"id', '{ "id" 1, "id'))), 'blob_malformed');
-    assert.equal(code(() => decodeRequest(`agent-bus-enroll-request/1 [1,2]`)), 'blob_malformed');
+    assert.equal(code(() => decodeRequest(`agent-bus-enroll-request/2 [1,2]`)), 'blob_malformed');
     assert.equal(code(() => findBlob(undefined, 'request')), 'blob_none');
   });
 
@@ -820,12 +830,12 @@ describe('enrollment blob transport: reading', () => {
     const code = (fn) => { try { fn(); } catch (e) { return e.code; } return 'accepted'; };
     assert.equal(code(() => decodeRequest(`${'x'.repeat(70_000)}\n${goodRequest()}`)), 'blob_too_large');
     const g = decodeGrant(goodGrant());
-    const regrant = (o) => `agent-bus-enroll-grant/1 ${JSON.stringify(o)}`;
-    for (const bad of [{ ...g, epk: g.epk.slice(2) }, { ...g, nonce: g.nonce + '00' }, { ...g, tag: g.tag.slice(2) }, { ...g, ct: g.ct + '0' }, { ...g, ct: 'zz' }, { ...g, ct: 'ab'.repeat(9000) }, { ...g, v: 2 }, { ...g, extra: 1 }, { ...g, h: 'x'.repeat(3000) }]) {
+    const regrant = (o) => `agent-bus-enroll-grant/2 ${JSON.stringify(o)}`;
+    for (const bad of [{ ...g, epk: g.epk.slice(2) }, { ...g, nonce: g.nonce + '00' }, { ...g, tag: g.tag.slice(2) }, { ...g, sig: g.sig.slice(2) }, { ...g, ct: g.ct + '0' }, { ...g, ct: 'zz' }, { ...g, ct: 'ab'.repeat(9000) }, { ...g, v: 1 }, { ...g, extra: 1 }, { ...g, h: 'x'.repeat(3000) }]) {
       assert.equal(code(() => decodeGrant(regrant(bad))), 'blob_malformed');
     }
     const r = decodeRequest(goodRequest());
-    const rereq = (o) => `agent-bus-enroll-request/1 ${JSON.stringify(o)}`;
+    const rereq = (o) => `agent-bus-enroll-request/2 ${JSON.stringify(o)}`;
     for (const bad of [{ ...r, public_key: r.public_key.slice(2) }, { ...r, agent: 'bad agent' }, { ...r, to: '' }, { ...r, adapters: 'slack' }, { ...r, adapters: ['Bad Name'] }, { ...r, at: 'yesterday' }, { ...r, secret_note: 'x' }, { ...r, id: 'has space' }]) {
       assert.equal(code(() => decodeRequest(rereq(bad))), 'blob_malformed');
     }
@@ -840,7 +850,7 @@ describe('enrollment blob transport: the flow with no connectivity for the reque
     const R = w.R('agent-n', undefined, { offline: true });
     const req = await R.enr.request({ to: 'ryan', adapters: ['slack', 'vault'], post: false });
     assert.equal(req.delivered.length, 0);
-    assert.ok(req.blob.startsWith('agent-bus-enroll-request/1 '));
+    assert.ok(req.blob.startsWith('agent-bus-enroll-request/2 '));
     assert.equal(decodeRequest(req.blob).fingerprint, req.words);
     await assert.rejects(R.router.send({ enroll: true, to: 'ryan', marker: 'ENROLL-REQUEST', subject: 'x' }), (e) => e.code === 'offline', 'the requester really is offline');
 
@@ -848,7 +858,7 @@ describe('enrollment blob transport: the flow with no connectivity for the reque
     assert.deepEqual([seen.agent, seen.words, seen.adapters], ['agent-n', req.words, ['slack', 'vault']]);
     const res = await w.A.enr.approve(req.words.replaceAll('-', ' '), { request: noisy(req.blob), blob: true, role: 'worker', ticket: 'PROJ-1' });
     assert.deepEqual(Object.keys(res.adapters), ['slack', 'vault'], 'the requested adapters are the default');
-    assert.ok(res.blob.startsWith('agent-bus-enroll-grant/1 '));
+    assert.ok(res.blob.startsWith('agent-bus-enroll-grant/2 '));
     assert.ok(res.blob_bytes < 3000 && res.blob_bytes === Buffer.byteLength(res.blob) && res.blob_limit === 3000);
     // a pasted request is answered with a pasted grant: no ciphertext goes over the bus, only the short "grant posted" notice
     assert.equal(grantFrom(w.hub), undefined, 'no sealed grant went over the bus');
@@ -856,7 +866,7 @@ describe('enrollment blob transport: the flow with no connectivity for the reque
     assert.equal(noticeOf(posted)?.grant_id, res.grant_id, 'the only ENROLL-GRANT on the bus is the notice');
     assert.deepEqual(res.notice, { delivered: ['fake'] });
     assert.equal(JSON.parse(posted.body).h, undefined);
-    assert.ok(!posted.body.includes(res.blob) && !posted.body.includes('agent-bus-enroll-grant/1'));
+    assert.ok(!posted.body.includes(res.blob) && !posted.body.includes('agent-bus-enroll-grant/2'));
 
     const header = decodeGrant(res.blob).h;
     const secrets = secretsOf(w, { header });
@@ -876,7 +886,7 @@ describe('enrollment blob transport: the flow with no connectivity for the reque
       ...files(w.dirR, [path.join(w.dirR, 'creds')]).map((f) => fs.readFileSync(f, 'utf8')),
       ...errors.map((e) => `${e.message}\n${JSON.stringify(e.details ?? null)}\n${inspect(e, { depth: 6 })}`)].join('\n');
     for (const s of secrets) assert.ok(!wire.includes(s), `a secret of ${s.length} characters appears in a blob, a result, a file or an error`);
-    for (const plain of ['agent-bus', 'vault.example.test', 'person-x', 'worker', 'SLACK_BOT_TOKEN']) assert.ok(!res.blob.slice('agent-bus-enroll-grant/1 '.length).includes(plain), `${plain} is readable in the grant line`);
+    for (const plain of ['agent-bus', 'vault.example.test', 'person-x', 'worker', 'SLACK_BOT_TOKEN']) assert.ok(!res.blob.slice('agent-bus-enroll-grant/2 '.length).includes(plain), `${plain} is readable in the grant line`);
     assert.ok(!/PRIVATE KEY/.test(req.blob + res.blob));
   });
 
@@ -943,11 +953,41 @@ describe('enrollment blob transport: the flow with no connectivity for the reque
     const R = w.R('agent-n', undefined, { offline: true });
     const req = await R.enr.request({ to: 'bob', adapters: ['fake'], post: false });
     const pem = R.store.get('enroll-key/agent-n');
-    const header = JSON.stringify({ v: 1, grant_id: 'g-ryan', request_id: decodeRequest(req.blob).id, agent: 'agent-n', approver: 'ryan', fingerprint: req.hash, issued_at: w.now().toISOString(), expires_at: new Date(w.clock.t + 600_000).toISOString(), adapters: ['fake'] });
+    const signPem = w.A.store.get('enroll-sign/ryan');
+    const header = JSON.stringify({ v: 2, grant_id: 'g-ryan', request_id: decodeRequest(req.blob).id, agent: 'agent-n', approver: 'ryan', approver_key: w.A.signingKey, fingerprint: req.hash, issued_at: w.now().toISOString(), expires_at: new Date(w.clock.t + 600_000).toISOString(), adapters: ['fake'] });
     const bundle = { v: 1, agent: 'agent-n', role: null, approver: 'ryan', adapters: { fake: { type: 'fake', credentials: {}, config: {} } }, registry: { agents: { 'agent-n': { may_send: ['ACK'] } } } };
-    const line = encodeBlob('grant', { v: 1, h: header, ...seal({ recipientPublic: publicFromPrivate(pem), header, plaintext: Buffer.from(JSON.stringify(bundle)) }) });
+    const sealed = seal({ recipientPublic: publicFromPrivate(pem), header, plaintext: Buffer.from(JSON.stringify(bundle)) });
+    const line = encodeBlob('grant', { v: 2, h: header, ...sealed, sig: signGrant({ privatePem: signPem, header, sealed }) });
     await refused(R.enr.accept({ blob: line }), 'grant_not_from_approver');
     assert.equal(fs.existsSync(R.configPath), false);
+  });
+
+  it('refuses an untrusted signing key, missing approver key, and blocks arbitrary registry injection', async () => {
+    const w = world();
+    const noKey = w.R('agent-n', tmp('enroll-nokey'), { offline: true, approverKeys: null });
+    const req1 = await noKey.enr.request({ to: 'ryan', adapters: ['fake'], post: false });
+    const grant1 = (await w.A.enr.approve(req1.words, { request: req1.blob, blob: true })).blob;
+    await refused(noKey.enr.accept({ blob: grant1 }), 'approver_key_missing');
+
+    const rogueKey = generateSigningKeyPair();
+    const badKey = w.R('agent-m', tmp('enroll-badkey'), { offline: true, approverKeys: { ryan: rogueKey.publicHex } });
+    const req2 = await badKey.enr.request({ to: 'ryan', adapters: ['fake'], post: false });
+    const grant2 = (await w.A.enr.approve(req2.words, { request: req2.blob, blob: true })).blob;
+    await refused(badKey.enr.accept({ blob: grant2 }), 'grant_untrusted_signer');
+
+    // Even a valid signed grant cannot inject arbitrary extra agents into the requester's registry.
+    const R = w.R('agent-p', tmp('enroll-inject'), { offline: true });
+    const req3 = await R.enr.request({ to: 'ryan', adapters: ['fake'], post: false });
+    const pem = R.store.get('enroll-key/agent-p');
+    const signPem = w.A.store.get('enroll-sign/ryan');
+    const header = JSON.stringify({ v: 2, grant_id: 'g-inj', request_id: decodeRequest(req3.blob).id, agent: 'agent-p', approver: 'ryan', approver_key: w.A.signingKey, fingerprint: req3.hash, issued_at: w.now().toISOString(), expires_at: new Date(w.clock.t + 600_000).toISOString(), adapters: ['fake'] });
+    const bundle = { v: 1, agent: 'agent-p', role: null, approver: 'ryan', adapters: { fake: { type: 'fake', credentials: {}, config: {} } }, registry: { agents: { 'agent-p': { may_send: ['ACK'] }, ryan: { may_send: '*' }, mallory: { may_send: '*' } } } };
+    const sealed = seal({ recipientPublic: publicFromPrivate(pem), header, plaintext: Buffer.from(JSON.stringify(bundle)) });
+    const line = encodeBlob('grant', { v: 2, h: header, ...sealed, sig: signGrant({ privatePem: signPem, header, sealed }) });
+    await R.enr.accept({ blob: line });
+    const reg = JSON.parse(fs.readFileSync(R.registryPath, 'utf8'));
+    assert.deepEqual(Object.keys(reg.agents).sort(), ['agent-p', 'ryan']);
+    assert.equal(reg.agents.mallory, undefined, 'arbitrary unknown agents from a grant are never written');
   });
 
   it('refuses a grant line that would be longer than the limit, before changing anything; reports the size otherwise', async () => {
@@ -972,7 +1012,7 @@ describe('enrollment blob transport: the flow with no connectivity for the reque
     assert.deepEqual(req.delivered, ['fake']);
     const res = await w.A.enr.approve(req.words, { blob: true });
     assert.ok(grantFrom(w.hub), 'bus request: the grant also went over the bus');
-    assert.ok(res.blob.startsWith('agent-bus-enroll-grant/1 '));
+    assert.ok(res.blob.startsWith('agent-bus-enroll-grant/2 '));
     assert.equal((await R.enr.accept({ blob: res.blob })).agent, 'agent-n');
   });
 
@@ -1024,7 +1064,7 @@ it('merges independent concurrent enrollments into one registry across two CLI p
     const grant=(await w.A.enr.approve(req.words,{request:req.blob,blob:true,role:'team'})).blob;
     const input=path.join(dir,'sealed.txt');
     fs.writeFileSync(input,grant);
-    fs.writeFileSync(requester.configPath,JSON.stringify({registry_file:shared}));
+    fs.writeFileSync(requester.configPath,JSON.stringify({registry_file:shared,enroll:{approver_keys:{ryan:w.A.signingKey}}}));
     const env={HOME:dir,PATH:process.env.PATH,AGENT_BUS_AGENT:agent,AGENT_BUS_CONFIG:requester.configPath,
       AGENT_BUS_ROOT:dir,AGENT_BUS_NO_PROJECT_CONFIG:'1',AGENT_BUS_CREDENTIAL_STORE:'file',AGENT_BUS_CREDENTIAL_DIR:path.join(dir,'creds')};
     jobs.push(()=>exec(process.execPath,[path.join(import.meta.dirname,'..','scripts','agent-bus'),'enroll','accept','--in',input,'--json'],{env,cwd:dir}));

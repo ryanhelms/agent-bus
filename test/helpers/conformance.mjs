@@ -3,18 +3,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as nodeTest from 'node:test';
-import { checkCredentialSpec, checkEnrollContract } from './adapters/base.mjs';
-import { DEFAULTS } from './config.mjs';
-import { createEnvelope } from './envelope.mjs';
-import { RecordSink } from './records.mjs';
-import { Router } from './router.mjs';
-import { FileState } from './state.mjs';
-import { deepMerge, sleep } from './util.mjs';
+import { checkCapabilities, checkCredentialSpec, checkEnrollContract } from '../../lib/adapters/base.mjs';
+import { DEFAULTS } from '../../lib/config.mjs';
+import { createEnvelope } from '../../lib/envelope.mjs';
+import { RecordSink } from '../../lib/records.mjs';
+import { Router } from '../../lib/router.mjs';
+import { FileState } from '../../lib/state.mjs';
+import { deepMerge, sleep } from '../../lib/util.mjs';
 
 /**
  * REUSABLE CONFORMANCE SUITE. An adapter is done when it passes this.
  *
- *   import { conformanceSuite } from '<plugin>/lib/conformance.mjs';
+ *   import { conformanceSuite } from './helpers/conformance.mjs';
  *   conformanceSuite('slack', async () => ({
  *     adapters: { a, b, c },            // three adapters on ONE shared store, bound to agent-a, agent-b, agent-c
  *     reopen: (adapter) => newInstance, // a fresh instance bound to the same agent and store (a restart)
@@ -29,7 +29,14 @@ import { deepMerge, sleep } from './util.mjs';
 export const AGENTS = { a: 'agent-a', b: 'agent-b', c: 'agent-c' };
 
 let counter = 0;
-export const mk = (over = {}) => createEnvelope({ from: AGENTS.a, to: AGENTS.b, marker: 'PROGRESS', subject: 'PROJ-1', body: `message ${++counter}`, ...over });
+export const mk = (over = {}) => createEnvelope({
+  from: AGENTS.a,
+  to: AGENTS.b,
+  marker: 'PROGRESS',
+  subject: 'PROJ-1',
+  body: `message ${++counter}`,
+  ...over,
+});
 
 async function eventually(fn, ms = 4000) {
   const end = Date.now() + ms;
@@ -42,8 +49,14 @@ async function eventually(fn, ms = 4000) {
 }
 
 const inbox = (adapter, filter = {}) => adapter.history({ address: adapter.agent, ...filter });
-const rejects = (promise, code) => assert.rejects(promise, (e) => e.code === code || assert.fail(`expected error code ${code}, got ${e.code}: ${e.message}`) );
-const membersOf = async (adapter, room) => (await adapter.members(room)).filter((m) => m.status === 'member').map((m) => m.address).sort();
+const rejects = (promise, code) => assert.rejects(
+  promise,
+  (e) => e.code === code || assert.fail(`expected error code ${code}, got ${e.code}: ${e.message}`),
+);
+const membersOf = async (adapter, room) => (await adapter.members(room))
+  .filter((m) => m.status === 'member')
+  .map((m) => m.address)
+  .sort();
 const peers = async (adapter, room) => (await membersOf(adapter, room)).filter((m) => m !== adapter.agent);
 
 export function conformanceSuite(label, factory, { describe = nodeTest.describe, it = nodeTest.it, reconnect = false } = {}) {
@@ -54,8 +67,7 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
 
   describe(`conformance: ${label}`, () => {
     t('reports its capabilities', async ({ a }) => {
-      const caps = a.capabilities();
-      for (const k of ['rooms', 'private_rooms', 'invite', 'archive', 'threads', 'edit', 'push', 'max_size', 'rate_limit', 'retention', 'formatting']) assert.ok(k in caps, `capabilities() lacks ${k}`);
+      const caps = checkCapabilities(a.capabilities());
       assert.ok(caps.max_size > 0);
     });
 
@@ -63,7 +75,9 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
     t('declares what it needs to connect (credentialSpec) and implements the enrollment contract', async ({ a }) => {
       checkEnrollContract(a);
       const spec = checkCredentialSpec(await a.credentialSpec());
-      if (spec.some((c) => c.scope === 'per-agent')) assert.equal(typeof a.mint, 'function', 'a per-agent credential needs a mint() hook');
+      if (spec.some((c) => c.scope === 'per-agent')) {
+        assert.equal(typeof a.mint, 'function', 'a per-agent credential needs a mint() hook');
+      }
     });
 
     t('issue() returns only declared credentials, and refuses when a required one is missing', async ({ a }) => {
@@ -72,17 +86,24 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
       const full = { get: (n) => (names.has(n) ? `conformance-value-${n}` : undefined) };
       const issued = await a.issue({ agent: AGENTS.b, role: null }, full);
       assert.ok(issued && typeof issued.credentials === 'object' && typeof issued.config === 'object', 'issue() returns { credentials, config }');
-      for (const [n, v] of Object.entries(issued.credentials)) { assert.ok(names.has(n), `issued an undeclared credential ${n}`); assert.equal(typeof v, 'string'); }
-      for (const c of spec.filter((x) => x.scope === 'shared' && x.required)) assert.ok(c.name in issued.credentials, `a shared required credential (${c.name}) is issued when the approver has it`);
+      for (const [n, v] of Object.entries(issued.credentials)) {
+        assert.ok(names.has(n), `issued an undeclared credential ${n}`);
+        assert.equal(typeof v, 'string');
+      }
+      for (const c of spec.filter((x) => x.scope === 'shared' && x.required)) {
+        assert.ok(c.name in issued.credentials, `a shared required credential (${c.name}) is issued when the approver has it`);
+      }
       if (spec.some((c) => c.scope === 'shared' && c.required)) {
-        await assert.rejects(a.issue({ agent: AGENTS.b, role: null }, { get: () => undefined }), (e) => e.code === 'credential_missing' && !/conformance-value/.test(e.message));
+        await assert.rejects(
+          a.issue({ agent: AGENTS.b, role: null }, { get: () => undefined }),
+          (e) => e.code === 'credential_missing' && !/conformance-value/.test(e.message),
+        );
       }
       assert.ok(!JSON.stringify(issued.config).includes('conformance-value'), 'config carries no secret');
     });
 
     t('onEnroll() and onRevoke() return what a person must still do', async ({ a }) => {
       const spec = await a.credentialSpec();
-      // what the requester receives is what the approver's issue() produced
       const { config } = await a.issue({ agent: AGENTS.b, role: null }, { get: (n) => `conformance-value-${n}` });
       const enrolled = await a.onEnroll({ agent: AGENTS.b, role: null, config, credentials: spec.map((c) => c.name) });
       assert.ok(enrolled && typeof enrolled.config === 'object' && Array.isArray(enrolled.steps), 'onEnroll() returns { config, steps }');
@@ -122,6 +143,28 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
       } finally { sub.close(); }
     });
 
+    t('subscribe retries a message when onInbound throws without advancing the cursor', async ({ a, b }) => {
+      const seen = [];
+      let failedOnce = false;
+      const sub = await b.subscribe({ address: AGENTS.b }, async (item) => {
+        if (!failedOnce) {
+          failedOnce = true;
+          throw new Error('transient callback failure');
+        }
+        seen.push(item.envelope.id);
+      });
+      try {
+        await sleep(100);
+        const first = mk({ body: 'retry-first' });
+        const second = mk({ body: 'retry-second' });
+        await a.send(first);
+        await eventually(() => failedOnce);
+        await a.send(second);
+        await eventually(() => seen.includes(first.id) && seen.includes(second.id));
+        assert.deepEqual(seen, [first.id, second.id]);
+      } finally { sub.close(); }
+    });
+
     t('order within a thread is send order', async ({ a, b }) => {
       const sent = [];
       for (let i = 0; i < 8; i++) {
@@ -142,6 +185,15 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
       assert.equal(second.duplicate, true);
     });
 
+    t('a repeated id after reopening the sender is still delivered once', async ({ a, b }, f) => {
+      const env = mk({ body: 'restart-dedupe' });
+      const first = await a.send(env);
+      assert.equal(first.duplicate, false);
+      const reopened = f.reopen(a);
+      await reopened.send(env);
+      assert.equal((await inbox(b)).filter((x) => x.envelope.id === env.id).length, 1);
+    });
+
     t('a body over max_size is refused, one at max_size is accepted', async ({ a, b }) => {
       const max = a.capabilities().max_size;
       await rejects(a.send(mk({ body: 'x'.repeat(max + 1) })), 'too_large');
@@ -155,7 +207,12 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
       assert.equal(b.identity(got.raw), AGENTS.a);
       const forged = mk({ from: AGENTS.b, to: AGENTS.b });
       let landed = null;
-      try { await a.send(forged); landed = (await inbox(b)).find((x) => x.envelope.id === forged.id); } catch (e) { assert.equal(e.code, 'identity'); }
+      try {
+        await a.send(forged);
+        landed = (await inbox(b)).find((x) => x.envelope.id === forged.id);
+      } catch (e) {
+        assert.equal(e.code, 'identity');
+      }
       if (landed) assert.notEqual(b.identity(landed.raw), AGENTS.b, 'a forged sender must not authenticate');
     });
 
@@ -173,7 +230,6 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
       assert.deepEqual(await b2.history({ address: AGENTS.b }, after.at(-1).cursor), []);
     });
 
-    // A product with a connection (a socket) must also survive losing it. Run with { reconnect: true }.
     if (reconnect) {
       t('reconnect: after a dropped connection nothing is lost and nothing repeats', async ({ a, b }, f) => {
         const seen = [];
@@ -185,7 +241,7 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
           await send(3);
           await eventually(() => seen.length >= 3);
           await f.drop(b);
-          await send(4); // sent while the connection is down
+          await send(4);
           await eventually(() => seen.length >= 7);
           await send(2);
           await eventually(() => seen.length >= 9);
@@ -223,7 +279,7 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
       assert.equal((await a.invite('war-room', [AGENTS.b]))[0].status, 'already_invited');
       assert.deepEqual(await membersOf(a, 'war-room'), [AGENTS.a], 'an invitee is not a member until it joins');
       await b.join('war-room');
-      await b.join('war-room'); // joining twice is harmless
+      await b.join('war-room');
       assert.deepEqual(await membersOf(a, 'war-room'), [AGENTS.a, AGENTS.b]);
       assert.equal((await a.invite('war-room', [AGENTS.b]))[0].status, 'already_member');
       await rejects(c.join('war-room'), 'not_invited');
@@ -269,7 +325,7 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
       await a.send(env, { recipients: [AGENTS.b] });
       const archived = await a.archive('work-proj-1');
       assert.equal(archived.state, 'archived');
-      await a.archive('work-proj-1'); // twice is harmless
+      await a.archive('work-proj-1');
       await rejects(a.send(mk({ room: 'work-proj-1', to: 'work-proj-1' })), 'room_archived');
       await rejects(a.invite('work-proj-1', [AGENTS.c]), 'room_archived');
       await rejects(b.join('work-proj-1'), 'room_archived');
@@ -282,7 +338,12 @@ export function conformanceSuite(label, factory, { describe = nodeTest.describe,
 
 /** Build a Router over one agent's adapter, sharing the state and record directories. */
 export function routerFor(adapter, { dir, overrides = {}, now } = {}) {
-  const config = deepMerge(structuredClone(DEFAULTS), { routes: [adapter.name], root: dir, record: { queue_dir: path.join(dir, 'records') }, ...overrides });
+  const config = deepMerge(structuredClone(DEFAULTS), {
+    routes: [adapter.name],
+    root: dir,
+    record: { queue_dir: path.join(dir, 'records') },
+    ...overrides,
+  });
   const state = new FileState(path.join(dir, 'state'));
   const sink = new RecordSink({ dir: config.record.queue_dir, ticketPattern: config.record.ticket_pattern });
   return new Router({ config, adapters: new Map([[adapter.name, adapter]]), self: adapter.agent, state, sink, now });
@@ -293,7 +354,11 @@ export function routerConformance(label, factory, { describe = nodeTest.describe
     const f = await factory();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-rc-'));
     try {
-      const r = { a: routerFor(f.adapters.a, { dir }), b: routerFor(f.adapters.b, { dir }), c: routerFor(f.adapters.c, { dir }) };
+      const r = {
+        a: routerFor(f.adapters.a, { dir }),
+        b: routerFor(f.adapters.b, { dir }),
+        c: routerFor(f.adapters.c, { dir }),
+      };
       await fn(r, f.adapters, dir);
     } finally {
       await f.cleanup?.();
@@ -339,15 +404,20 @@ export function routerConformance(label, factory, { describe = nodeTest.describe
       await r.a.createRoom({ name: 'work-proj-1', private: false });
       await r.b.join('work-proj-1');
       await r.a.archive('work-proj-1');
-      await assert.rejects(r.a.send({ to: 'work-proj-1', room: 'work-proj-1', marker: 'PROGRESS', subject: 'PROJ-1', body: 'x' }), (e) => e.code === 'room_archived');
+      await assert.rejects(
+        r.a.send({ to: 'work-proj-1', room: 'work-proj-1', marker: 'PROGRESS', subject: 'PROJ-1', body: 'x' }),
+        (e) => e.code === 'room_archived',
+      );
       const markers = (await r.b.receive()).messages.map((m) => m.envelope.marker);
       assert.ok(markers.includes('ROOM-ARCHIVED'));
     });
 
     t('a repeated create with the same name is idempotent', async (r) => {
       const one = await r.a.createRoom({ name: 'work-proj-1', purpose: 'first' });
-      const scoped = [...r.a.adapters.values()].some(a => a.capabilities().private_room_visibility === 'members');
-      if (scoped) await assert.rejects(r.b.createRoom({ name: 'work-proj-1', purpose: 'second' }), err => err.code === 'name_unavailable');
+      const scoped = [...r.a.adapters.values()].some((a) => a.capabilities().private_room_visibility === 'members');
+      if (scoped) {
+        await assert.rejects(r.b.createRoom({ name: 'work-proj-1', purpose: 'second' }), (err) => err.code === 'name_unavailable');
+      }
       const two = await (scoped ? r.a : r.b).createRoom({ name: 'work-proj-1', purpose: 'second' });
       assert.equal(one.created, true);
       assert.equal(two.created, false);

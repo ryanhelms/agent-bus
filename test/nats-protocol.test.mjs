@@ -17,32 +17,65 @@ import {binary,natsFixture} from './helpers/nats-server.mjs';
 
 const message=(extra={})=>createEnvelope({from:'agent-a',to:'agent-b',marker:'PROGRESS',subject:'Review',body:'update',...extra});
 const configFor=(f,home)=>({...structuredClone(DEFAULTS),root:path.join(f.root,home),routes:['nats'],adapters:{nats:{...f.configs,type:'nats'}},
-  record:{...DEFAULTS.record,queue_dir:path.join(f.root,home,'records')},protocol:{publishers:['admin']}});
+  record:{...DEFAULTS.record,queue_dir:path.join(f.root,home,'records')},protocol:{publishers:['agent-d']}});
 
 test('NATS fences an already-checked enqueue, rejects stale room controls and recovers a staged activation and original receipts', {skip:!binary,timeout:30000},async()=>{
   const f=await natsFixture();
-  const config=configFor(f,'admin'),env=f.envFor('authority');
-  const {a,b}=f.adapters;
+  const directory=path.join(f.root,'identities');
+  fs.mkdirSync(directory,{mode:0o700});
+  const config=configFor(f,'admin');
+  config.agent='agent-d';
+  config.identity={directory,collision_policy:'name'};
+  const env=f.envFor('agent-d');
+  const makeSession=async (actor,home)=>{
+    const cfg=configFor(f,home);
+    cfg.agent=actor;cfg.identity=config.identity;
+    const actorEnv={...f.envFor(actor),HOME:cfg.root,AGENT_BUS_CONNECTION_ID:home};
+    const identity=await ensureIdentity({config:cfg,principal:actor,host:'codex',session:home,title:home,cwd:f.root,env:actorEnv});
+    return {cfg,identity,env:actorEnv};
+  };
+  const sa=await makeSession('agent-a','sess-a');
+  const sb=await makeSession('agent-b','sess-b');
+  const sd=await makeSession('agent-d','sess-d');
+  const registry={
+    agents:{
+      'agent-a':{may_send:'*',identity_devices:[sa.identity.device]},
+      'agent-b':{may_send:'*',identity_devices:[sb.identity.device]},
+      'agent-d':{may_send:'*',identity_devices:[sd.identity.device]},
+    },
+    roles:{},
+  };
+  config.registry=registry;
+  for(const s of [sa,sb,sd]){s.cfg.registry=registry;await s.identity.refresh();}
+  const {NatsAdapter}=await import('../lib/adapters/nats.mjs');
+  const a=new NatsAdapter({agent:sa.identity.mailbox,principal:'agent-a',identity:sa.identity,config:f.configs,env:sa.env});
+  const b=new NatsAdapter({agent:sb.identity.mailbox,principal:'agent-b',identity:sb.identity,config:f.configs,env:sb.env});
   const gate=Promise.withResolvers(), seen=Promise.withResolvers();
   let guard=false, runtime, publisher;
   try {
     const rawLegacy=message({id:'before-protocol'});
-    await a.send(rawLegacy);
+    await f.adapters.a.send(rawLegacy);
     initProtocolKeys({config});
-    runtime=await protocolRuntime({config,env});
-    publisher=await protocolRuntime({config,env,beforeActivate:async stage=>{
-      await protocolBarrier(config,env)(stage);
+    runtime=await protocolRuntime({config,env,identity:sd.identity});
+    publisher=await protocolRuntime({config,env,identity:sd.identity,beforeActivate:async stage=>{
+      await protocolBarrier(config,sd.env,sd.identity)(stage);
       throw Error('simulated publisher restart after journal fence');
     }});
     const first=await runtime.registry.current();
     const snapshot=await runtime.prepare(message({id:'original'}));
     const inFlight=await runtime.prepare(message({id:'racing'}));
     await f.stopAuthority();
-    await f.startAuthority(config,{registry:{async current(){
-      const head=await runtime.registry.current();
-      if(guard){guard=false;seen.resolve();await gate.promise;}
-      return head;
-    }}});
+    await f.startAuthority(config,{registry:{
+      async current(){
+        const head=await runtime.registry.current();
+        if(guard){guard=false;seen.resolve();await gate.promise;}
+        return head;
+      },
+      get:rev=>runtime.registry.get(rev),
+    }});
+    // Unsigned RPCs are strictly refused when the authority runs with busConfig.
+    const unsigned=f.make('agent-a');
+    await assert.rejects(unsigned.rpc('health'),{code:'identity'});
     a.setProtocol(runtime);
     await a.send(snapshot);
     await a.createRoom({name:'current',private:false});
@@ -53,31 +86,37 @@ test('NATS fences an already-checked enqueue, rejects stale room controls and re
     const staleRejected=assert.rejects(pending,{code:'protocol_staged'});
     await seen.promise;
     const bundle={...builtinProtocol,id:'review-v1',fields:{checked:{type:'boolean'}},rules:{'REVIEW-COMPLETE':{required:['fields.checked']}}};
-    await assert.rejects(publisher.registry.publish(bundle,{actor:'admin',expectedRevision:first.revision}),/simulated publisher restart/);
+    await assert.rejects(publisher.registry.publish(bundle,{actor:'agent-d',expectedRevision:first.revision}),/simulated publisher restart/);
     gate.resolve();
     await staleRejected;
     assert.equal((await runtime.registry.current()).sequence,0);
     await assert.rejects(a.createRoom({name:'during-cutover'}),{code:'protocol_staged'});
     assert.equal((await a.send(snapshot)).duplicate,true);
-    const next=await runtime.registry.resume({actor:'admin',expectedRevision:first.revision});
+    // An unauthorized agent cannot install a protocol barrier via RPC.
+    const stagedProof=await runtime.registry.stagedProof();
+    const stagedMeta=await runtime.registry.staged();
+    await assert.rejects(a.rpc('protocol_barrier',{previous:first,next:{...stagedMeta,bundle:stagedProof.activation.bundle},staged:stagedProof}),{code:'protocol_forbidden'});
+    const next=await runtime.registry.resume({actor:'agent-d',expectedRevision:first.revision});
     assert.equal(next.sequence,1);
     await f.addReplica(config);
     const duplicate=await a.send(snapshot);
     assert.equal(duplicate.duplicate,true);
     await assert.rejects(a.send(snapshot,{recipients:['agent-c']}),{code:'protocol_stale'});
     await assert.rejects(a.send({...snapshot,body:'different'}),{code:'submission_conflict'});
-    const raw=f.make('agent-a');
-    await assert.rejects(raw.rpc('create',{name:'stale-room',subject:null,purpose:'',private:false,protocol:snapshot.protocol}),{code:'protocol_stale'});
-    await assert.rejects(raw.rpc('join',{name:'current'}),{code:'protocol_stale'});
-    const revised=await runtime.prepare(message({marker:'REVIEW-COMPLETE',protocol_fields:{checked:false}}));
-    await assert.rejects(raw.send(createEnvelope({...revised,id:'invalid',protocol_fields:{}})),{code:'protocol_rule'});
-    await a.send(revised);
-    assert.equal((await a.createRoom({name:'after-cutover'})).created,true);
-    const inbox=await b.history();
-    assert.deepEqual(inbox.map(x=>x.envelope.id),[rawLegacy.id,snapshot.id,revised.id]);
-    assert.equal(b.verifiedLegacy(inbox[0].raw),true);
-    assert.equal(b.verifiedLegacy(inbox[2].raw),false);
-  } finally {gate.resolve();await publisher?.close();await runtime?.close();await f.cleanup();}
+    const raw=new NatsAdapter({agent:sa.identity.mailbox,principal:'agent-a',identity:sa.identity,config:f.configs,env:sa.env});
+    try {
+      await assert.rejects(raw.rpc('create',{name:'stale-room',subject:null,purpose:'',private:false,protocol:snapshot.protocol}),{code:'protocol_stale'});
+      await assert.rejects(raw.rpc('join',{name:'current'}),{code:'protocol_stale'});
+      const revised=await runtime.prepare(message({marker:'REVIEW-COMPLETE',protocol_fields:{checked:false}}));
+      await assert.rejects(raw.send(createEnvelope({...revised,id:'invalid',protocol_fields:{}})),{code:'protocol_rule'});
+      await a.send(revised);
+      assert.equal((await a.createRoom({name:'after-cutover'})).created,true);
+      const inbox=await b.history();
+      assert.deepEqual(inbox.map(x=>x.envelope.id),[rawLegacy.id,snapshot.id,revised.id]);
+      assert.equal(b.verifiedLegacy(inbox[0].raw),true);
+      assert.equal(b.verifiedLegacy(inbox[2].raw),false);
+    } finally {await raw.close();}
+  } finally {gate.resolve();await a.close();await b.close();await publisher?.close();await runtime?.close();await f.cleanup();}
 });
 
 test('two named sessions share their enrolled login while separate rooms, sealed history and one-time RPC proofs survive multiple authorities', {skip:!binary,timeout:30000},async()=>{

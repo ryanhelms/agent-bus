@@ -57,21 +57,42 @@ describe('plugin hygiene', () => {
     }
   });
 
+  it('keeps versions aligned across all manifests and .mcp.json', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    const claude = JSON.parse(fs.readFileSync(path.join(ROOT, '.claude-plugin', 'plugin.json'), 'utf8'));
+    const codex = JSON.parse(fs.readFileSync(path.join(ROOT, '.codex-plugin', 'plugin.json'), 'utf8'));
+    const mcp = JSON.parse(fs.readFileSync(path.join(ROOT, '.mcp.json'), 'utf8'));
+    assert.equal(claude.version, pkg.version, '.claude-plugin/plugin.json version must match package.json');
+    assert.equal(codex.version, pkg.version, '.codex-plugin/plugin.json version must match package.json');
+    assert.equal(mcp.mcpServers['agent-bus'].args[2], pkg.version, '.mcp.json version arg must match package.json');
+  });
+
   it('loads without installing dependencies and scopes network code to its providers', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     assert.equal(pkg.dependencies, undefined);
     assert.equal(pkg.devDependencies, undefined);
     // The Node runtime ships its NATS SDK; only the maintainer build uses npm.
-    const NETWORK = new Set([path.join('lib', 'adapters', 'slack.mjs'), path.join('lib', 'adapters', 'slack-socket.mjs'), path.join('lib', 'vendor', 'nats-sdk.mjs')]);
-    for (const f of all.filter((x) => /\.(mjs|js)$/.test(x) && !x.includes(`${path.sep}test${path.sep}`))) {
+    const NETWORK = new Set([
+      path.join('lib', 'adapters', 'slack.mjs'),
+      path.join('lib', 'adapters', 'slack-socket.mjs'),
+      path.join('lib', 'vendor', 'nats-sdk.mjs'),
+    ]);
+    const isRuntimeSource = (file) => {
+      const rel = path.relative(ROOT, file);
+      if (rel.startsWith(`test${path.sep}`)) return false;
+      if (rel.startsWith(`scripts${path.sep}vendor-nats${path.sep}`)) return false;
+      return /\.(mjs|cjs|js)$/.test(rel) || rel === path.join('scripts', 'agent-bus');
+    };
+    for (const f of all.filter(isRuntimeSource)) {
       const text = fs.readFileSync(f, 'utf8');
       const rel = path.relative(ROOT, f);
-      if (rel.startsWith('scripts' + path.sep + 'vendor-nats' + path.sep)) continue;
-      assert.ok(!/^(?:import|export)[^;\n]*from '(?!node:|\.)/m.test(text), `${f} imports a package`);
+      assert.ok(!/^(?:import|export)[^;\n]*from\s+['"](?!node:|\.)/m.test(text), `${rel} imports an external package`);
+      assert.ok(!/\bimport\(\s*['"](?!node:|\.)/.test(text), `${rel} dynamically imports an external package`);
+      assert.ok(!/\brequire\(\s*['"](?!node:|\.)/.test(text), `${rel} requires an external package`);
       if (!NETWORK.has(rel)) {
-        assert.ok(!/node:(http|https|net|tls|dgram|dns)['"]/.test(text), `${f} imports a network module`);
-        assert.ok(!/\bfetch\(/.test(text), `${f} calls fetch`);
-        assert.ok(!/\bWebSocket\b/.test(text), `${f} uses WebSocket`);
+        assert.ok(!/node:(http|https|net|tls|dgram|dns)['"]/.test(text), `${rel} imports a network module`);
+        assert.ok(!/\bfetch\(/.test(text), `${rel} calls fetch`);
+        assert.ok(!/\bWebSocket\b/.test(text), `${rel} uses WebSocket`);
       }
     }
   });

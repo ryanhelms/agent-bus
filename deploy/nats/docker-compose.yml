@@ -2,11 +2,17 @@
 # Before the first start: make certificates, render nats-server.conf, and create broker.env (see README.md).
 services:
   broker:
-    image: nats:2-alpine
+    image: nats:2.15.3-alpine
     command: ["-c", "/etc/nats/nats-server.conf"]
     env_file: broker.env            # NATS_PASS_<LOGIN>=... for each login; keep this file private
     ports:
       - "${NATS_BIND:?set NATS_BIND to the host's tailnet address}:4222:4222"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "4222"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
     volumes:
       - ./nats-server.conf:/etc/nats/nats-server.conf:ro
       - ./certs/server.pem:/certs/server.pem:ro
@@ -14,10 +20,12 @@ services:
       - jetstream:/data
     restart: unless-stopped
   authority:
-    image: node:22-alpine
+    image: node:22.14.0-alpine
     working_dir: /plugin
     command: ["node", "scripts/agent-bus", "nats", "serve", "nats"]
-    depends_on: [broker]
+    depends_on:
+      broker:
+        condition: service_healthy
     env_file: authority.env         # AUTHORITY_NATS_PASSWORD=... only
     environment:
       AGENT_BUS_CONFIG: /config/agent-bus.json

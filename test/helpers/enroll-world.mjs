@@ -70,6 +70,7 @@ export function world({ rules, env = {}, approverId = 'coord', extraAgents = {} 
   const enroller = (e = {}) => new Enroller({ router, store: A.store, registryPath: A.registryPath, userConfigPath: path.join(dirA, 'config.json'), env: { ...approverEnv, ...e }, now, ephemeral: () => ephemeral });
   A.enr = enroller();
   A.withEnv = enroller;
+  A.signingKey = A.enr.approverPublicKey().public_key;
   const factory = (agent) => (name, type) => {
     if (type === 'slack') return new SlackAdapter({ agent, name, env: {} });
     if (type === 'vault') return new VaultAdapter({ agent, hub });
@@ -77,7 +78,7 @@ export function world({ rules, env = {}, approverId = 'coord', extraAgents = {} 
     throw new Error(`no test adapter of type ${type}`);
   };
   const R = (agent = 'agent-n', dir = dirR) => {
-    const r = { router: mkRouter(new Map([['fake', new DeadAdapter({ agent, hub })]]), agent, dir, { routes: ['fake'], adapters: { fake: { type: 'fake' } } }), dir, store: new FileStore({ dir: path.join(dir, 'creds') }), registryPath: path.join(dir, 'registry.json'), configPath: path.join(dir, 'config.json') };
+    const r = { router: mkRouter(new Map([['fake', new DeadAdapter({ agent, hub })]]), agent, dir, { routes: ['fake'], adapters: { fake: { type: 'fake' } }, enroll: { approver_keys: { [approverId]: A.signingKey } } }), dir, store: new FileStore({ dir: path.join(dir, 'creds') }), registryPath: path.join(dir, 'registry.json'), configPath: path.join(dir, 'config.json') };
     r.enr = new Enroller({ router: r.router, store: r.store, registryPath: r.registryPath, userConfigPath: r.configPath, env: {}, now, adapterFactory: factory(agent) });
     return r;
   };

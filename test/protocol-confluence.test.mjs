@@ -189,3 +189,14 @@ test('protocol export writes the active revision as a page that protocol compile
   const inline=bus(['protocol','export']);
   assert.equal(JSON.parse(inline.out).markdown,fs.readFileSync(file,'utf8'));
 });
+
+test('protocol export and compile round-trip a bundle with routes set (after protocol switch)',()=>{
+  const withRoutes=validateBundle({
+    schema:1,id:'routed-v1',title:'Routed protocol',instructions:'Use the shared bus.',
+    capabilities:['routes-v1'],allow_other_markers:true,fields:{},rules:{},routes:['nats','slack'],
+  });
+  const exported=renderProtocolPage(head(withRoutes));
+  const restored=compileConfluencePage({url,pageVersion:2,title:withRoutes.title,markdown:exported.markdown});
+  assert.deepEqual(restored.bundle.routes,['nats','slack']);
+  assert.deepEqual(withoutSource(restored.bundle),withoutSource(withRoutes));
+});

@@ -36,7 +36,12 @@ it('attributes an overnight window to its opening day', () => {
 });
 
 it('uses the first possible instant through a skipped hour or a repeated opening', () => {
-  const zone = {tz:'America/New_York',days:[7]};
-  assert.equal(nextOpen({...zone,start:'02:30',end:'03:10'},new Date('2026-03-08T06:59Z')).toISOString(),'2026-03-08T07:00:00.000Z');
-  assert.equal(nextOpen({...zone,start:'01:30',end:'01:35'},new Date('2026-11-01T05:45Z')).toISOString(),'2026-11-01T06:30:00.000Z');
+  const zone = { tz: 'America/New_York', days: [7] };
+  assert.equal(nextOpen({ ...zone, start: '02:30', end: '03:10' }, new Date('2026-03-08T06:59Z')).toISOString(), '2026-03-08T07:00:00.000Z');
+  assert.equal(nextOpen({ ...zone, start: '01:30', end: '01:35' }, new Date('2026-11-01T05:45Z')).toISOString(), '2026-11-01T06:30:00.000Z');
+});
+
+it('covers 23:59 when end is omitted or set to 24:00', () => {
+  assert.equal(withinHours({ tz: 'UTC', days: [1] }, new Date('2026-12-07T23:59:00Z')), true);
+  assert.equal(withinHours({ tz: 'UTC', days: [1], start: '00:00', end: '24:00' }, new Date('2026-12-07T23:59:00Z')), true);
 });

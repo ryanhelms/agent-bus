@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,15 +37,48 @@ function cliRun(args,extra={},cwd=workspace) {
 }
 const req = (id,method,params={}) => ({jsonrpc:'2.0',id,method,params});
 const call = (id,name,args={}) => req(id,'tools/call',{name,arguments:args});
-function rpc(requests,extra={},cwd=workspace) {
-  const input=requests.map(r=>JSON.stringify(r)).join('\n')+'\n';
-  const r=spawnSync(process.execPath,manifest.args,{env:{...env,...extra},cwd,input,encoding:'utf8',timeout:15000});
-  assert.equal(r.status,0,r.stderr);
-  return r.stdout.trim().split('\n').filter(Boolean).map(s=>JSON.parse(s));
+async function rpc(requests, extra = {}, cwd = workspace) {
+  const child = spawn(process.execPath, manifest.args, { env: { ...env, ...extra }, cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (d) => { stderr += d; });
+  const lines = [];
+  const waiters = [];
+  let buf = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (d) => {
+    buf += d;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (waiters.length) waiters.shift()(msg);
+      else lines.push(msg);
+    }
+  });
+  const nextLine = () => (lines.length ? Promise.resolve(lines.shift()) : new Promise((r) => waiters.push(r)));
+  const out = [];
+  try {
+    for (const r of requests) {
+      child.stdin.write(JSON.stringify(r) + '\n');
+      if (r.id !== undefined) out.push(await nextLine());
+    }
+    child.stdin.end();
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(code, 0, stderr);
+    return out;
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL');
+  }
 }
 const value = r=>JSON.parse(r.result.content[0].text);
 
-it('discovers all tools from both plugin manifests and preserves CLI identity, permissions and idempotency', () => {
+it('discovers all tools from both plugin manifests and preserves CLI identity, permissions and idempotency', async () => {
   assert.equal(codexPackage.mcpServers,'./.mcp.json');
   assert.equal(claudePackage.mcpServers,'./.mcp.json');
   const init=req(1,'initialize',{protocolVersion:'2025-06-18'});
@@ -55,7 +88,7 @@ it('discovers all tools from both plugin manifests and preserves CLI identity, p
   assert.equal(direct.value.envelope.from,'sender');
   const expected=['ack','identity_ensure','identity_join','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_switch','protocol_validate','protocol_versions','reply','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
   for(const environment of [{CLAUDE_PLUGIN_ROOT:plugin},{}]) {
-    const [started, catalog, sent, inbox, denied, injection, conflict]=rpc([
+    const [started, catalog, sent, inbox, denied, injection, conflict]=await rpc([
       init,req(2,'tools/list'),call(3,'send',send),call(4,'inbox'),
       call(5,'send',{...send,submission_id:'forbidden',marker:'READY'}),
       call(6,'send',{...send,agent:'other'}),call(7,'send',{...send,body:'different'})
@@ -69,43 +102,43 @@ it('discovers all tools from both plugin manifests and preserves CLI identity, p
     assert.equal(injection.error.code,-32602);
     assert.equal(value(conflict).code,'submission_conflict');
   }
-  const [inbox,ack,after]=rpc([call(8,'inbox'),call(9,'ack',{id:direct.value.envelope.id}),call(10,'inbox')],{AGENT_BUS_AGENT:'reader'});
+  const [inbox,ack,after]=await rpc([call(8,'inbox'),call(9,'ack',{id:direct.value.envelope.id}),call(10,'inbox')],{AGENT_BUS_AGENT:'reader'});
   assert.deepEqual(value(inbox).map(e=>e.id),[direct.value.envelope.id]);
   assert.deepEqual(value(ack).acked,[direct.value.envelope.id]);
   assert.deepEqual(value(after),[]);
   assert.deepEqual(cliRun(['inbox','--all'],{AGENT_BUS_AGENT:'reader'}).value.map(e=>e.id),[direct.value.envelope.id]);
 });
 
-it('send needs no submission ID, and reply answers a message by its ID in the same thread', () => {
-  const [sent]=rpc([call(1,'send',{to:'reader',marker:'PROGRESS',subject:'which route now',body:'tell me'})]);
+it('send needs no submission ID, and reply answers a message by its ID in the same thread', async () => {
+  const [sent]=await rpc([call(1,'send',{to:'reader',marker:'PROGRESS',subject:'which route now',body:'tell me'})]);
   assert.equal(sent.result.isError,false);
   const first=value(sent).envelope;
   assert.equal(first.thread,'which-route-now');
-  const [replied,after]=rpc([call(2,'reply',{id:first.id,body:'noted',marker:'ACK'}),call(3,'inbox')],{AGENT_BUS_AGENT:'reader'});
+  const [replied,after]=await rpc([call(2,'reply',{id:first.id,body:'noted',marker:'ACK'}),call(3,'inbox')],{AGENT_BUS_AGENT:'reader'});
   assert.equal(replied.result.isError,false);
   const answer=value(replied);
   assert.deepEqual([answer.envelope.to,answer.envelope.marker,answer.envelope.subject,answer.envelope.thread,answer.envelope.reply_to],['sender','ACK',first.subject,first.thread,first.id]);
   assert.deepEqual(answer.acked,[first.id]);
   assert.deepEqual(value(after),[]);
-  const [back,again]=rpc([call(4,'inbox'),call(5,'inbox')]);
+  const [back,again]=await rpc([call(4,'inbox'),call(5,'inbox')]);
   assert.deepEqual(value(back).map(m=>[m.marker,m.class,m.closed]),[['ACK','reply',true]]);
   assert.deepEqual(value(again),[],'an answer to your own message is closed once read');
 });
 
-it('enforces private room visibility from the CLI-backed MCP entry points', () => {
-  const [created,invited]=rpc([call(1,'room_create',{room:'work-fixture',private:true}),call(2,'room_invite',{room:'work-fixture',agent:'reader'})]);
+it('enforces private room visibility from the CLI-backed MCP entry points', async () => {
+  const [created,invited]=await rpc([call(1,'room_create',{room:'work-fixture',private:true}),call(2,'room_invite',{room:'work-fixture',agent:'reader'})]);
   assert.equal(created.result.isError,false);
   assert.equal(invited.result.isError,false);
-  const [joined,members]=rpc([call(3,'room_join',{room:'work-fixture'}),call(4,'room_members',{room:'work-fixture'})],{AGENT_BUS_AGENT:'reader'});
+  const [joined,members]=await rpc([call(3,'room_join',{room:'work-fixture'}),call(4,'room_members',{room:'work-fixture'})],{AGENT_BUS_AGENT:'reader'});
   assert.equal(joined.result.isError,false);
   assert.equal(members.result.isError,false);
   const outsider={AGENT_BUS_AGENT:'other'};
-  const [denied,archiveDenied]=rpc([call(5,'room_join',{room:'work-fixture'}),call(6,'room_archive',{room:'work-fixture'})],outsider);
+  const [denied,archiveDenied]=await rpc([call(5,'room_join',{room:'work-fixture'}),call(6,'room_archive',{room:'work-fixture'})],outsider);
   assert.equal(denied.result.isError,true);
   assert.equal(value(denied).code,cliRun(['room','join','work-fixture'],outsider).value.code);
   assert.equal(archiveDenied.result.isError,true);
   assert.equal(value(archiveDenied).code,'forbidden');
-  const [ownerArchive]=rpc([call(7,'room_archive',{room:'work-fixture'})]);
+  const [ownerArchive]=await rpc([call(7,'room_archive',{room:'work-fixture'})]);
   assert.equal(ownerArchive.result.isError,false);
 });
 
@@ -124,14 +157,14 @@ it('forwards read-only requests to the CLI and rejects attempts to override the 
   assert.deepEqual(commands,[['status'],['requests'],['room','list'],['inbox','--thread','PROJ-1','--limit','2']]);
 });
 
-it('uses only the caller’s exact workspace settings and global registry for read-only MCP status', () => {
+it('uses only the caller’s exact workspace settings and global registry for read-only MCP status', async () => {
   const child=path.join(workspace,'nested');
   fs.mkdirSync(child);
   fs.writeFileSync(path.join(child,'.agent-bus.json'),JSON.stringify({
     agent:'unregistered',project_scope:'ancestors',rooms:{max_open:2}
   }));
   for (const cwd of [workspace,child]) {
-    const [response]=rpc([call(1,'status')],{},cwd);
+    const [response]=await rpc([call(1,'status')],{},cwd);
     assert.equal(response.result.isError,false);
     const status=value(response);
     const direct=cliRun(['status'],{},cwd);
@@ -141,5 +174,60 @@ it('uses only the caller’s exact workspace settings and global registry for re
     assert.deepEqual(status.config_files,[env.AGENT_BUS_CONFIG,path.join(cwd,'.agent-bus.json')]);
     assert.deepEqual(status.config_files,direct.value.config_files);
     assert.deepEqual(status.rooms,{open:0,archived:0});
+  }
+});
+
+it('accepts array routes in protocol_switch, validates items, and preserves literal "-" bodies in send and reply', async () => {
+  const [initKeys, switched, badArray, badItem] = await rpc([
+    call(1, 'protocol_init', {}),
+    call(2, 'protocol_switch', { routes: ['local'] }),
+    call(3, 'protocol_switch', { routes: 'local' }),
+    call(4, 'protocol_switch', { routes: ['Bad Route!'] }),
+  ]);
+  assert.equal(initKeys.result.isError, false);
+  assert.equal(switched.result.isError, false);
+  assert.deepEqual(value(switched).bundle?.routes ?? value(switched).routes, ['local']);
+  assert.equal(badArray.error.code, -32602);
+  assert.equal(badItem.error.code, -32602);
+
+  const [sent] = await rpc([call(5, 'send', { to: 'reader', marker: 'PROGRESS', subject: 'dash body', body: '-' })]);
+  assert.equal(sent.result.isError, false);
+  assert.equal(value(sent).envelope.body, '-');
+  const [replied] = await rpc([call(6, 'reply', { id: value(sent).envelope.id, body: '-', marker: 'ACK' })], { AGENT_BUS_AGENT: 'reader' });
+  assert.equal(replied.result.isError, false);
+  assert.equal(value(replied).envelope.body, '-');
+});
+
+it('handles concurrent MCP requests and notifications/cancelled without head-of-line blocking', async () => {
+  const child = spawn(process.execPath, manifest.args, { env, cwd: workspace, stdio: ['pipe', 'pipe', 'pipe'] });
+  const received = [];
+  let buf = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (d) => {
+    buf += d;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (line) received.push(JSON.parse(line));
+    }
+  });
+  try {
+    child.stdin.write(JSON.stringify(call(1, 'status')) + '\n');
+    child.stdin.write(JSON.stringify(req(2, 'ping')) + '\n');
+    child.stdin.write(JSON.stringify(call(3, 'status')) + '\n');
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 3 } }) + '\n');
+    child.stdin.end();
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(code, 0);
+    // Ping answers before or alongside status; cancelled request 3 produces no reply.
+    assert.ok(received.some((m) => m.id === 2 && m.result));
+    assert.ok(received.some((m) => m.id === 1 && m.result));
+    assert.equal(received.some((m) => m.id === 3), false);
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL');
   }
 });

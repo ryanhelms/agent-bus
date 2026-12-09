@@ -7,7 +7,7 @@ import { inspect } from 'node:util';
 import { createAdapter } from '../lib/adapters/index.mjs';
 import { SlackAdapter, checkApiBase, cmpTs, escapeText, makeTopic, parseTopic, tsMinus, unescapeText } from '../lib/adapters/slack.mjs';
 import { checkCapabilities } from '../lib/adapters/base.mjs';
-import { AGENTS, conformanceSuite, mk, routerConformance, routerFor } from '../lib/conformance.mjs';
+import { AGENTS, conformanceSuite, mk, routerConformance, routerFor } from './helpers/conformance.mjs';
 import { createContext } from '../lib/context.mjs';
 import { DEFAULTS, loadConfig } from '../lib/config.mjs';
 import { deepMerge, sleep } from '../lib/util.mjs';
@@ -169,9 +169,38 @@ describe('slack adapter: rate limits', () => {
       const env = mk();
       const receipt = await a.send(env);
       assert.equal(receipt.duplicate, false);
-      assert.deepEqual(waits, [1000, 1000]);
+      assert.equal(waits.length, 2);
+      for (const ms of waits) assert.ok(ms >= 1000 && ms <= 1250, `expected jittered 1s wait, got ${ms}`);
       assert.equal(w.fake.requests.filter((r) => r.method === 'chat.postMessage').length, 3);
       assert.equal(w.fake.allMessages('agent-bus').filter((m) => m.metadata?.event_type === 'agent_bus_envelope').length, 1);
+    } finally { await w.cleanup(); }
+  });
+
+  it('caps huge Retry-After headers and preserves cursor when subscribe callback throws', async () => {
+    const w = await workspace({ pollMs: 25 });
+    try {
+      const waits = [];
+      const a = w.make(AGENTS.a, { sleepImpl: async (ms) => { waits.push(ms); }, randomImpl: () => 0.5 });
+      w.fake.limits.push({ method: 'chat.postMessage', times: 1, retryAfter: 999999 });
+      await a.send(mk());
+      assert.equal(waits.length, 1);
+      assert.ok(waits[0] >= 60_000 && waits[0] <= 60_250, `expected capped Retry-After wait, got ${waits[0]}`);
+
+      const b = w.make(AGENTS.b, { pollMs: 25 });
+      const seen = [];
+      let failedOnce = false;
+      const sub = await b.subscribe({ address: AGENTS.b }, async (item) => {
+        if (!failedOnce) {
+          failedOnce = true;
+          throw new Error('transient handler failure');
+        }
+        seen.push(item.envelope.id);
+      });
+      const env = mk({ body: 'retry-me' });
+      await a.send(env);
+      await eventually(() => seen.includes(env.id));
+      assert.deepEqual(seen, [env.id]);
+      sub.close();
     } finally { await w.cleanup(); }
   });
 
@@ -538,8 +567,8 @@ describe('human channel through the router: closed registry, receipts', () => {
         assert.ok(got.messages.every(x=>x.kind==='person'&&x.protocol_source==='provider'));
         assert.ok(got.messages[0].envelope.id.endsWith(old.ts));
         assert.ok(got.messages[1].envelope.id.endsWith(fresh.ts));
-        assert.equal(got.errors[0].code,'protocol_unversioned');
-        assert.deepEqual(got.rejected,[]);
+        assert.deepEqual(got.errors,[]);
+        assert.deepEqual(got.rejected.map(r=>r.reason),['protocol_unversioned']);
       }finally{await rt.close();}
     });
   });
@@ -1195,4 +1224,28 @@ it('uses the persisted Slack thread locator when a lost reply was posted under a
     assert.equal(retry.delivered[0].receipt.duplicate,true);
     assert.equal(channel.messages.length,2);
   } finally {await w.cleanup();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+it('forces room and clears via on human marker envelopes and computes recipients from envelope.to', async () => {
+  const w = await workspace();
+  try {
+    const ch = w.fake.byName('agent-bus');
+    const a = w.make(AGENTS.a, { users: { 'person-x': 'U01HUMAN001' }, humanTo: AGENTS.a });
+    const b = w.make(AGENTS.b, { users: { 'person-x': 'U01HUMAN001' }, humanTo: AGENTS.a });
+    const c = w.make(AGENTS.c, { users: { 'person-x': 'U01HUMAN001' }, humanTo: AGENTS.a });
+    ch.messages.push({
+      ts: '1700000001.000001',
+      user: 'U01HUMAN001',
+      text: `person-x: QUESTION Check this\nbody text\n\nbus-meta: ${JSON.stringify({ to: AGENTS.b, room: 'secret-room', via: ['fake-hop'] })}`,
+    });
+    const seenA = await a.history({ address: AGENTS.a });
+    const seenB = await b.history({ address: AGENTS.b });
+    const seenC = await c.history({ address: AGENTS.c });
+    assert.equal(seenA.length, 0, 'humanTo default does not receive when bus-meta specifies envelope.to');
+    assert.equal(seenB.length, 1);
+    assert.equal(seenB[0].envelope.to, AGENTS.b);
+    assert.equal(seenB[0].envelope.room, null, 'human bus-meta cannot spoof room');
+    assert.deepEqual(seenB[0].envelope.via, [], 'human bus-meta cannot spoof via');
+    assert.equal(seenC.length, 0);
+  } finally { await w.cleanup(); }
 });

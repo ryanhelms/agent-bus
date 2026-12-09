@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {test} from 'node:test';
-import {mk} from '../lib/conformance.mjs';
+import {mk} from './helpers/conformance.mjs';
 import {agentToken} from '../lib/adapters/nats-subjects.mjs';
 import {createMailbox,mailboxBuckets} from '../lib/mailbox.mjs';
 import {openJetStream} from '../lib/nats-client.mjs';

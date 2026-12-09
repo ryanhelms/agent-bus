@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { conformanceSuite, routerConformance, AGENTS } from '../lib/conformance.mjs';
+import { conformanceSuite, routerConformance, AGENTS } from './helpers/conformance.mjs';
 import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
 import { LocalAdapter } from '../lib/adapters/local.mjs';
 import { VaultAdapter } from './helpers/enroll-adapters.mjs';

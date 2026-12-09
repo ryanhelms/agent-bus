@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
-import { routerFor } from '../lib/conformance.mjs';
+import { routerFor } from './helpers/conformance.mjs';
 
 let dir;
 let hub;
@@ -74,9 +74,9 @@ describe('rooms: policy', () => {
     await a.createRoom({ name: 'r1' });
     t += 25 * 3600_000;
     await a.createRoom({ name: 'r2' });
-    const list = a.listRooms({ state: 'open' });
+    const list = await a.listRooms({ state: 'open' });
     assert.deepEqual(list.map((r) => [r.name, r.idle]), [['r1', true], ['r2', false]]);
-    assert.deepEqual(a.listRooms({ idle: true }).map((r) => r.name), ['r1']);
+    assert.deepEqual((await a.listRooms({ idle: true })).map((r) => r.name), ['r1']);
   });
 });
 
@@ -145,7 +145,7 @@ describe('rooms: records and hooks', () => {
     await a.createRoom({ name: 'r2', subject: 'PROJ-1' });
     const out = await a.archiveSubject('PROJ-1');
     assert.deepEqual(out.map((o) => o.ok), [true, true]);
-    assert.equal(a.listRooms({ state: 'open' }).length, 0);
+    assert.equal((await a.listRooms({ state: 'open' })).length, 0);
   });
 
   it('sends a bare "to" that names a room into that room', async () => {

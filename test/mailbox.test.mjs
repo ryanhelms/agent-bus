@@ -27,6 +27,8 @@ function memory() {
           if (values.get(key)?.revision !== old) throw error();
           values.set(key, {value, revision: ++seq}); return seq;
         },
+        async delete(key) { values.delete(key); },
+        async purge(key) { values.delete(key); },
         async *keys(filter) {
           for (const key of values.keys()) if (key.startsWith(filter.slice(0, -1))) yield key;
         },
@@ -226,4 +228,32 @@ test('sessions open their enrolled principal bucket and isolate floors, receipts
   assert.equal((await a2.state.outbox('draft-one').list()).length,1);
   assert.equal((await b.state.outbox('draft-two').list()).length,0);
   assert.deepEqual([...new Set(mem.opens.map(x=>x.name))],[mailboxBuckets(config.mailbox,'alice').mailbox]);
+});
+
+test('KVRows.leased preserves fn error when finally release fails and KVRecordSink partitions keys by status',async t=>{
+  const {ctx,mem}=mailboxFixture(t);
+  const a=ctx('alice');
+  // Trigger a lease steal while fn is running, then throw a distinct error from fn: fn's error must not be masked by stale_lease.
+  const box=a.state.outbox('alice');
+  await assert.rejects(
+    box.rows.leased('outbound.errtest',async()=>{
+      const row=await box.rows.row('outbound.errtest');
+      await box.rows.cas('outbound.errtest',row.rev,{owner:'stealer',until:Date.now()+60000,data:null});
+      throw new Error('original-work-failure');
+    }),
+    /original-work-failure/,
+  );
+
+  // Partitioned record keys: done record moves out of records.pending.* into records.done.*.
+  const env={id:'rec-part-1',from:'alice',to:'bob',marker:'HANDOFF',subject:'PROJ-9',body:'hi',thread:'PROJ-9',ts:new Date().toISOString()};
+  const wrote=await a.sink.write(env);
+  assert.equal(wrote.queued,true);
+  const claimed=await a.sink.claim({limit:5});
+  assert.equal(claimed.length,1);
+  await a.sink.done(env.id,{ref:'comment-1',lease:claimed[0].lease});
+  assert.equal((await a.sink.list('pending')).length,0);
+  assert.equal((await a.sink.list('done')).length,1);
+  assert.equal((await a.sink.get(env.id)).state,'done');
+  assert.equal((await a.sink.write(env)).duplicate,true);
+  assert.ok(mem.opens.length >= 2);
 });

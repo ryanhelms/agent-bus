@@ -37,7 +37,7 @@ describe('standing approval: the flow with no person', () => {
     const req = await ask(R);
     const res = await w.A.enr.autoApprove({ request: fence(req.blob), identity: WHO, where: 'PROJ-108' });
     assert.deepEqual(res.auto, { rule: 0, identity: WHO, where: 'PROJ-108', used_today: 1, limit: 2 });
-    assert.ok(res.blob.startsWith('agent-bus-enroll-grant/1 ') && res.blob_bytes < 3000);
+    assert.ok(res.blob.startsWith('agent-bus-enroll-grant/2 ') && res.blob_bytes < 3000);
     assert.deepEqual(Object.keys(res.adapters), ['slack', 'vault']);
     assert.equal(w.A.router.agents['agent-n'].may_send.includes('ACK'), true);
     assert.deepEqual(w.A.router.roles.worker, ['agent-n']);
@@ -47,7 +47,7 @@ describe('standing approval: the flow with no person', () => {
     const notices = w.hub.box('agent-n').inbox.map((m) => m.envelope).filter((e) => e.marker === 'ENROLL-GRANT');
     assert.equal(notices.length, 1);
     assert.deepEqual([noticeOf(notices[0]).where, noticeOf(notices[0]).grant_id, res.notice], ['PROJ-108', res.grant_id, { delivered: ['fake'] }]);
-    assert.ok(!notices[0].body.includes('agent-bus-enroll-grant/1') && JSON.parse(notices[0].body).ct === undefined);
+    assert.ok(!notices[0].body.includes('agent-bus-enroll-grant/2') && JSON.parse(notices[0].body).ct === undefined);
 
     const secrets = secretsOf(w, { header: decodeGrant(res.blob).h });
     assert.ok(R.store.get('enroll-key/agent-n').includes('PRIVATE KEY'), 'positive control');
@@ -398,7 +398,7 @@ describe('standing approval: a project folder cannot shape it', () => {
     fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ root: path.join(home, 'root'), registry: { agents: { coord: { may_send: '*', kind: 'agent' } }, roles: {}, approvers: ['ryan'], auto_approve: [RULE] } }));
     const bin = path.join(import.meta.dirname, '..', 'scripts', 'agent-bus');
     const env = { PATH: process.env.PATH, HOME: home, AGENT_BUS_CONFIG: path.join(home, 'config.json'), AGENT_BUS_AGENT: 'coord', AGENT_BUS_CREDENTIAL_STORE: 'file', AGENT_BUS_CREDENTIAL_DIR: path.join(home, 'creds') };
-    const run = (extra) => spawnSync(process.execPath, [bin, 'enroll', 'approve', '--auto', '--authenticated-as', `jira:${WHO.id}`, '--in', 'agent-bus-enroll-request/1 {}', '--json'], { env: { ...env, ...extra }, cwd: project, encoding: 'utf8' });
+    const run = (extra) => spawnSync(process.execPath, [bin, 'enroll', 'approve', '--auto', '--authenticated-as', `jira:${WHO.id}`, '--in', 'agent-bus-enroll-request/2 {}', '--json'], { env: { ...env, ...extra }, cwd: project, encoding: 'utf8' });
     assert.equal(JSON.parse(run({}).stdout).code, 'project_config_present');
     assert.notEqual(JSON.parse(run({ AGENT_BUS_NO_PROJECT_CONFIG: '1' }).stdout).code, 'project_config_present');
   });

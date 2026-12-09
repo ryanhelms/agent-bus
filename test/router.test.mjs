@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
 import { LocalAdapter } from '../lib/adapters/local.mjs';
 import { createEnvelope } from '../lib/envelope.mjs';
-import { routerFor } from '../lib/conformance.mjs';
+import { routerFor } from './helpers/conformance.mjs';
 
 let dir;
 let hub;
@@ -91,7 +91,13 @@ describe('router: registry and allowlist', () => {
     const { messages, rejected } = await a.receive();
     assert.deepEqual(messages.map((m) => m.envelope.body), ['fine']);
     assert.deepEqual(rejected.map((r) => r.reason).sort(), ['not_allowed', 'unknown_sender']);
-    assert.equal((await a.receive()).rejected.length, 0, 'a refusal is final: it is not reconsidered');
+    // Permanent rejections (not_allowed) are cached and not reconsidered; transient ones (unknown_sender) can recover once the sender is enrolled.
+    const second = await a.receive();
+    assert.deepEqual(second.rejected.map((r) => r.reason), ['unknown_sender']);
+    a.config.registry.agents['agent-x'] = { may_send: ['PROGRESS'] };
+    const recovered = await a.receive();
+    assert.ok(recovered.messages.some((m) => m.envelope.from === 'agent-x'));
+    assert.equal(recovered.rejected.length, 0);
   });
 
   it('refuses gate markers that arrive over a shared login', async () => {
