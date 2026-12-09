@@ -2,7 +2,7 @@
 # Before the first start: make certificates, render nats-server.conf, and create broker.env (see README.md).
 services:
   broker:
-    image: nats:2.10.27-alpine
+    image: nats:2.15.3-alpine
     command: ["-c", "/etc/nats/nats-server.conf"]
     env_file: broker.env            # NATS_PASS_<LOGIN>=... for each login; keep this file private
     ports:

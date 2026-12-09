@@ -18,10 +18,10 @@ jobs:
           node-version: 24
       - name: Install nats-server for NATS integration tests
         run: |
-          NATS_VER=v2.10.27
+          NATS_VER=v2.15.3
           TARBALL="nats-server-${NATS_VER}-linux-amd64.tar.gz"
           curl -fsSL "https://github.com/nats-io/nats-server/releases/download/${NATS_VER}/${TARBALL}" -o "/tmp/${TARBALL}"
-          echo "0c3f53edaf1acccc41866d49d9c3626c9de8c9138b2fc11bbadfd3a4eb544ef1  /tmp/${TARBALL}" | sha256sum -c -
+          echo "32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797  /tmp/${TARBALL}" | sha256sum -c -
           tar -xzf "/tmp/${TARBALL}" -C /tmp
           sudo install -m 0755 "/tmp/nats-server-${NATS_VER}-linux-amd64/nats-server" /usr/local/bin/nats-server
           nats-server --version
