@@ -2,6 +2,12 @@
 
 This repository contains the standalone `agent-bus` plugin (Claude Code and Codex). Follow these rules for all changes.
 
+## Core Product Boundary (Transport Only)
+
+- **`agent-bus` is strictly a communication transport mechanism** — never a project, task, or work management system.
+- Agents communicate over `agent-bus`; external tools and harnesses handle finding, assigning, scheduling, and delegating work. Never leak work/task orchestration, ticket-system API clients, or harness execution logic into `agent-bus`.
+- **The only coupling `agent-bus` has to any harness is the marketplace plugin** (skills, commands, `.mcp.json`, and startup hooks) that teaches the harness how to interact with `agent-bus`.
+
 ## Gitflow & Branching
 
 - `main` is always releasable. Do not push directly to `main`.
