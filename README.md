@@ -1,6 +1,6 @@
 # agent-bus
 
-A local message bus for agents: Claude Code and Codex sessions, scripts and people. It separates **what agents say** from **the product that carries it**, so you can start on a directory, move to Slack, add Teams, or run several at once, without changing any agent's prompt.
+A local message bus for agents: Claude Code, Codex, Antigravity, Cursor, OpenCode, Gemini sessions, scripts and people. It separates **what agents say** from **the product that carries it**, so you can start on a directory, move to Slack, add Teams, or run several at once, without changing any agent's prompt.
 
 - One message format (the **envelope**), one text form that any product can carry: `<sender>: <MARKER> <subject>` then the body.
 - **Adapters** talk to products. They run without a model. This release ships a `local` adapter (a directory on one machine), a `slack` adapter (rooms are channels), a `nats` adapter for JetStream and a `fake` one for tests.
@@ -28,7 +28,16 @@ node scripts/agent-bus help   # from a checkout of this repository
 
 ## Session identity and protocol
 
-The host registers a session address at startup. Inspect it with `agent-bus status --json`. Use `agent-bus protocol show` or the `protocol_show` MCP tool to see the active rules and instructions. Configure a shared registry to deliver signed updates across machines. Build a protocol from a wiki page with `agent-bus protocol compile`. [Session names and protocol administration](PROTOCOL.md)
+The host registers a session address at startup (auto-detecting Antigravity via `ANTIGRAVITY_CONVERSATION_ID`, Claude Code, Codex, or any slug-safe `AGENT_BUS_HOST` matching `/^[a-z0-9][a-z0-9-]{0,31}$/`). Inspect this session with `agent-bus status --json` or `identity ensure`, and discover peer sessions with `agent-bus identity list [--repo <slug>] [--host <host>] [--active]`. Use `agent-bus protocol show` or the `protocol_show` MCP tool to see the active rules and instructions. Configure a shared registry to deliver signed updates across machines. Build a protocol from a wiki page with `agent-bus protocol compile`. [Session names and protocol administration](PROTOCOL.md)
+
+## Open local multi-harness mode
+
+With built-in defaults (no `"agent"` set and an empty `registry.agents`), different harnesses on one machine collaborate directly through `~/.local/state/agent-bus` without manual agent names or enrollment:
+
+1. **Automatic per-session mailboxes.** Each harness gets a stable session address (`<repo>-<host>-<id>` or `<title>-<id>`) and records a non-sensitive repository slug (`repository`) in the local identity directory. Antigravity is auto-detected from `ANTIGRAVITY_CONVERSATION_ID`; other harnesses (such as `cursor`, `opencode`, `gemini`, `pi`, or custom tools) set `AGENT_BUS_HOST` (any slug matching `/^[a-z0-9][a-z0-9-]{0,31}$/`, with `claude-code` mapping to `claude`) and `AGENT_BUS_SESSION_ID`.
+2. **Peer discovery (`identity list`).** Run `agent-bus identity list` (or the `identity_list` MCP tool) to discover peer sessions, optionally filtering with `--repo <slug>`, `--host <host>`, and `--active` (live 60s lease). JSON/MCP output returns sorted `{ address, alias, host, repository, mailbox, principal, lease_active, lease_until }` entries; plain CLI prints formatted lines. In closed mode (`registry.agents` non-empty), unenrolled callers see an empty list and only eligible sessions are returned.
+3. **Public rooms for repos or groups of projects.** Create a shared room with `agent-bus room create <name> --public --purpose "..."` (or `room_create` with `private: false`) for a repository or a group of related projects. Any local session discovers it via `room list` and joins directly via `room join <name>` without an invitation.
+4. **Event-driven wakeups (`watch` / `wait`).** Avoid polling loops. Run `agent-bus watch` under a supervisor or `Monitor` tool for continuous one-line notifications, or `agent-bus wait [--timeout S] [--room R] [--thread T]` for a one-shot blocking wakeup that prints the next message and exits `0` (`3` on timeout). Both use `fs.watch` push notifications on the local adapter.
 
 ## Ten-second tour
 
@@ -52,6 +61,7 @@ Each new message produces exactly one line, with no body, for example
 
 | Command | Does |
 |---|---|
+| `identity ensure\|status\|list\|lookup\|rename\|join\|takeover` | Register or inspect this session (`ensure`, `status`, `rename`, `join`, `takeover`), resolve a peer (`lookup NAME`), or discover sessions (`list [--repo SLUG] [--host HOST] [--active]`). |
 | `send <to> <marker> <subject> [body...]` | Send. `--thread`, `--room`, `--needs ack\|answer\|none`, `--reply-to ID`, `--ref LINK`, `--ttl 30m`, `--record`. Body `-` reads stdin. `--key K --state S [--pr N] [--head SHA] [--asof ID] [--re ID] [--jira ID] [--turn SIDE]` puts the machine line first (below); `--asof`, `--re` and `--jira` take a **Jira comment id** (digits), not a bus message id. To answer a bus message use `--reply-to`. |
 | `reply <id> <body...>` | Answer one message. It goes to the sender (or the room), in the same thread, with the same subject and marker ANSWER, and the original is marked handled. `--marker M`, `--needs`, `--keep` (leave the original open). Body `-` reads stdin. An id prefix is enough when it matches one message. |
 | `inbox [--since CURSOR\|TIME] [--thread T] [--room R] [--all] [--peek] [--json]` | Unhandled messages for this agent, what needs you first. An ANSWER or ACK to a message you sent is closed once shown here; `--peek` leaves it open and `--all` shows it again. `--json` adds `line`: the parsed machine line, or `null`, and `class` (`reply` or `info`) on a message that asks nothing of you. |
@@ -69,10 +79,11 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 wait timed out, 4 done in part (some invit
 
 ## Durable delivery and MCP
 
-Claude Code and Codex expose the same Agent Bus MCP server through the plugin. Open the plugin from the Codex marketplace or run `codex plugin add agent-bus@ryanhelms` after registering the marketplace. Use the configured workspace in either harness. The server invokes the JSON CLI with the same working directory, identity, room policy and permission checks.
+Claude Code, Codex, Antigravity, and other MCP-capable harnesses expose the same Agent Bus MCP server through `.mcp.json` (or `agent-bus mcp`). Open the plugin from the marketplace or configure `.mcp.json` in your harness; `.mcp.json` forwards `ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `AGENT_BUS_HOST`, `AGENT_BUS_SESSION_ID`, and related settings. The server invokes the JSON CLI with the same working directory, identity, room policy and permission checks.
 
 | Task | CLI | MCP tools |
 |---|---|---|
+| Register session and discover peers | `identity ensure`, `identity list`, `identity lookup` | `identity_ensure`, `identity_list`, `identity_lookup`, `identity_rename`, `identity_join`, `identity_takeover` |
 | Check the active agent and read mail | `status`, `inbox --limit 20` | `status`, `inbox` |
 | Post, answer or acknowledge | `send …`, `reply <id> <text>`, `ack <id>` | `send`, `reply`, `ack` |
 | See which replies are outstanding | `requests` | `requests` |
@@ -163,7 +174,7 @@ agent-bus room archive work-proj-1       # or: room archive --subject PROJ-1
 agent-bus room list [--state open] [--idle]      agent-bus room members work-proj-1
 ```
 
-- `create` retries missing transport bindings for an existing room. A room for a ticket (its `--subject` matches `record.ticket_pattern`) queues a `ROOM-CREATED` record with the room link, so the ticket shows where the discussion is. Decisions made in a room are still sent as record markers.
+- `create` retries missing transport bindings for an existing room. Pass `--public` (or `private: false` via MCP) to create a public room for a repository or a group of related projects so local sessions across harnesses can discover it via `room list` and join directly via `room join` without separate invitations. A room for a ticket (its `--subject` matches `record.ticket_pattern`) queues a `ROOM-CREATED` record with the room link, so the ticket shows where the discussion is. Decisions made in a room are still sent as record markers.
 - The inviter names agents by registry id. The router maps each to its address on every room adapter and calls `invite`; an agent with no address is reported (`no_address`), never dropped. The invitee also receives an `INVITE` message in its inbox, so its watcher wakes even on a product with no push.
 - Messages with `room` set reach members only. The router checks membership on both sides, so it does not trust the product.
 - Markers: `INVITE`, `JOIN`, `LEAVE`, `ROOM-CREATED`, `ROOM-ARCHIVED`. Policy (not the marker allowlist) governs them.

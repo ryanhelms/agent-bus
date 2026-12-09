@@ -7,8 +7,10 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {DEFAULTS} from '../lib/config.mjs';
 import {createContext} from '../lib/context.mjs';
-import {ensureIdentity,publicIdentity,importIdentityBinding,verifyBusOperation} from '../lib/identity.mjs';
+import {ensureIdentity,listIdentitySessions,publicIdentity,importIdentityBinding,verifyBusOperation} from '../lib/identity.mjs';
 import {identityCommand} from '../lib/identity-command.mjs';
+import {launchIdentity,mcpHostEnvironment} from '../lib/identity-host.mjs';
+import {identityDirectory} from '../lib/identity-directory.mjs';
 import {parseText,toText,createEnvelope} from '../lib/envelope.mjs';
 
 function world(t,policy='separate'){
@@ -249,4 +251,124 @@ test('a directory writer cannot forge or move a shared delivery claim',async t=>
   await assert.rejects(session.handled('two'),{code:'claim_invalid'});
   await dir.change(key('one'),()=>({...original,done:false}));
   await assert.rejects(session.handled('one'),{code:'claim_invalid'});
+});
+
+test('generalized AGENT_BUS_HOST, claude-code alias, and ANTIGRAVITY_CONVERSATION_ID auto-detection',async t=>{
+  const w=world(t),cfg=w.config('multi');
+  const repoDir=path.join(w.base,'repo-alpha');
+  fs.mkdirSync(path.join(repoDir,'.git'),{recursive:true});
+
+  // Auto-detect Antigravity via ANTIGRAVITY_CONVERSATION_ID.
+  const antiA=await ensureIdentity({config:cfg,cwd:repoDir,env:{HOME:w.base,ANTIGRAVITY_CONVERSATION_ID:'conv-one'}});
+  assert.equal(antiA.host,'antigravity');
+  assert.equal(antiA.repository,'repo-alpha');
+  assert.equal(antiA.alias,'repo-alpha-antigravity');
+  assert.equal(publicIdentity(antiA).repository,'repo-alpha');
+
+  // Same conversation ID resumes the same address; different ID allocates a distinct address.
+  assert.equal((await ensureIdentity({config:cfg,cwd:repoDir,env:{HOME:w.base,ANTIGRAVITY_CONVERSATION_ID:'conv-one'}})).address,antiA.address);
+  const antiB=await ensureIdentity({config:cfg,cwd:repoDir,env:{HOME:w.base,ANTIGRAVITY_CONVERSATION_ID:'conv-two'}});
+  assert.notEqual(antiB.address,antiA.address);
+
+  // Explicit AGENT_BUS_HOST supports arbitrary slug-safe hosts and claude-code alias, while rejecting invalid slugs.
+  for(const hostName of ['cursor','opencode','gemini','pi']){
+    const s=await ensureIdentity({config:cfg,cwd:repoDir,env:{HOME:w.base,AGENT_BUS_HOST:hostName,AGENT_BUS_SESSION_ID:hostName+'-1'}});
+    assert.equal(s.host,hostName);
+    assert.equal(s.alias,'repo-alpha-'+hostName);
+    assert.equal(launchIdentity({config:cfg,cwd:repoDir,env:{HOME:w.base,AGENT_BUS_HOST:hostName}}).standalone,false);
+  }
+  const claudeAlias=await ensureIdentity({config:cfg,cwd:repoDir,env:{HOME:w.base,AGENT_BUS_HOST:'claude-code',AGENT_BUS_SESSION_ID:'cc-1'}});
+  assert.equal(claudeAlias.host,'claude');
+  assert.equal(claudeAlias.alias,'repo-alpha-claude');
+
+  // Invalid AGENT_BUS_HOST falls back cleanly instead of poisoning aliases or directories.
+  const invalidHost=launchIdentity({config:cfg,cwd:repoDir,env:{HOME:w.base,AGENT_BUS_HOST:'Invalid Host!'}});
+  assert.equal(invalidHost.host,'cli');
+  assert.equal(launchIdentity({config:cfg,cwd:repoDir,env:{HOME:w.base,AGENT_BUS_HOST:'a'.repeat(33)}}).host,'cli');
+  assert.equal(launchIdentity({config:cfg,cwd:repoDir,env:{HOME:w.base,AGENT_BUS_HOST:'cli',ANTIGRAVITY_CONVERSATION_ID:'conv-one'}}).host,'cli');
+  assert.equal(mcpHostEnvironment({name:'antigravity-mcp-client'},{}).AGENT_BUS_HOST,'antigravity');
+
+  // Non-git folder and home directory record repository as null.
+  const noGitDir=path.join(w.base,'plain-folder');fs.mkdirSync(noGitDir);
+  const plain=await ensureIdentity({config:cfg,cwd:noGitDir,env:{HOME:w.base,AGENT_BUS_HOST:'cursor',AGENT_BUS_SESSION_ID:'c-plain'}});
+  assert.equal(plain.repository,null);
+  const atHome=await ensureIdentity({config:cfg,cwd:w.base,env:{HOME:w.base,AGENT_BUS_HOST:'cursor',AGENT_BUS_SESSION_ID:'c-home'}});
+  assert.equal(atHome.repository,null);
+});
+
+test('identity list filters by repo/host/active, handles legacy v2 rows without repository, and enforces open vs closed registry rules',async t=>{
+  const w=world(t),cfg=w.config('open');
+  const repoA=path.join(w.base,'project-one'),repoB=path.join(w.base,'project-two');
+  fs.mkdirSync(path.join(repoA,'.git'),{recursive:true});
+  fs.mkdirSync(path.join(repoB,'.git'),{recursive:true});
+  let time=Date.now();
+  const now=()=>time;
+
+  const sAnti=await ensureIdentity({config:cfg,cwd:repoA,env:{HOME:w.base,ANTIGRAVITY_CONVERSATION_ID:'ag-1'},now});
+  const sClaude=await ensureIdentity({config:cfg,cwd:repoA,env:{HOME:w.base,AGENT_BUS_HOST:'claude',AGENT_BUS_SESSION_ID:'cl-1'},now});
+  time+=61_000;
+  const sCursor=await ensureIdentity({config:cfg,cwd:repoB,env:{HOME:w.base,AGENT_BUS_HOST:'cursor',AGENT_BUS_SESSION_ID:'cu-1'},now});
+
+  // Simulate an older v2 registration row lacking the `repository` property (re-signed with its original payload, or stripped in a copied row? Wait: dir rows are signed, so we verify backwards compatibility via reading a validly signed row without `repository`!).
+  const dir=identityDirectory(cfg,{});
+  const {createPrivateKey,createPublicKey,generateKeyPairSync,sign}=await import('node:crypto');
+  const {hash}=await import('../lib/identity-host.mjs');
+  const canonical=(obj)=>Buffer.from(JSON.stringify(obj,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v));
+  const kp=()=>{const{publicKey,privateKey}=generateKeyPairSync('ed25519');return{pub:publicKey.export({type:'spki',format:'der'}).toString('base64'),priv:privateKey.export({type:'pkcs8',format:'der'}).toString('base64')};};
+  const sig=(priv,v)=>sign(null,canonical(v),createPrivateKey({key:Buffer.from(priv,'base64'),format:'der',type:'pkcs8'})).toString('base64');
+  const dev=kp(),ses=kp(),legacyId=hash(ses.pub),legacyAddr='legacy-codex-'+legacyId.slice(0,10);
+  const cert={device:dev.pub,session:ses.pub,principal:null};
+  const endorsement=sig(dev.priv,['agent-bus-cert-v1',cert]);
+  const legacyData={id:legacyId,address:legacyAddr,alias:'legacy-codex',source:'folder',host:'codex',mailbox:legacyAddr,policy:'separate',needs_name:false,legacy:false,lease:{owner:'old-owner',until:time+60_000}};
+  const legacyRow={cert,endorsement,data:legacyData,sig:sig(ses.priv,['agent-bus-dir-row-v1',{cert,endorsement,data:legacyData}])};
+  await dir.change('sessions.'+legacyId,()=>legacyRow);
+
+  // All valid unexpired sessions in open mode, sorted by address, with exact fields.
+  const all=await listIdentitySessions({config:cfg,env:{HOME:w.base},now});
+  assert.deepEqual(all.map(s=>s.address),[sAnti.address,sClaude.address,sCursor.address,legacyAddr].sort());
+  const antiEntry=all.find(s=>s.address===sAnti.address);
+  assert.deepEqual(Object.keys(antiEntry).sort(),['address','alias','host','lease_active','lease_until','mailbox','principal','repository']);
+  assert.equal(antiEntry.host,'antigravity');
+  assert.equal(antiEntry.repository,'project-one');
+  assert.equal(antiEntry.principal,null);
+  assert.equal(antiEntry.lease_active,false);
+  assert.equal(Number.isFinite(Date.parse(antiEntry.lease_until)),true);
+  const legacyEntry=all.find(s=>s.address===legacyAddr);
+  assert.equal(legacyEntry.repository,null);
+  assert.equal(legacyEntry.host,'codex');
+  assert.equal(legacyEntry.lease_active,true);
+
+  // Filter by --repo, --host (including claude-code alias), and --active.
+  assert.deepEqual((await identityCommand({args:['list'],flags:{repo:'project-one'},config:cfg,env:{HOME:w.base},cwd:repoA,now})).map(s=>s.address),[sAnti.address,sClaude.address].sort());
+  assert.deepEqual((await identityCommand({args:['list'],flags:{host:'claude-code'},config:cfg,env:{HOME:w.base},cwd:repoA,now})).map(s=>s.address),[sClaude.address]);
+  assert.deepEqual((await identityCommand({args:['list'],flags:{host:'cursor',active:true},config:cfg,env:{HOME:w.base},cwd:repoA,now})).map(s=>s.address),[sCursor.address]);
+  assert.deepEqual((await identityCommand({args:['list'],flags:{repo:'project-one',active:true},config:cfg,env:{HOME:w.base},cwd:repoA,now})),[]);
+
+  // Running `identity list --host antigravity` as another host does not register a new session or hijack host.
+  const countBefore=Object.keys(await dir.list('sessions.')).length;
+  const antiList=await identityCommand({args:['list'],flags:{host:'antigravity'},config:cfg,env:{HOME:w.base,AGENT_BUS_HOST:'cli'},cwd:repoA,now});
+  assert.deepEqual(antiList.map(s=>s.address),[sAnti.address]);
+  assert.equal(Object.keys(await dir.list('sessions.')).length,countBefore);
+
+  // TTL-expired session (>30 days past lease) is excluded.
+  time+=31*86_400_000;
+  const fresh=await ensureIdentity({config:cfg,cwd:repoA,env:{HOME:w.base,AGENT_BUS_HOST:'gemini',AGENT_BUS_SESSION_ID:'g-1'},now});
+  assert.deepEqual((await listIdentitySessions({config:cfg,env:{HOME:w.base},now})).map(s=>s.address),[fresh.address]);
+
+  // Closed registry rules: unenrolled callers see [], enrolled callers see only eligible enrolled sessions.
+  const closedA=w.config('closed-a'),closedB=w.config('closed-b'),strangerCfg=w.config('stranger');
+  closedA.agent='alice';closedB.agent='bob';strangerCfg.agent='mallory';
+  const reg={agents:{alice:{may_send:'*'},bob:{may_send:'*'}},roles:{}};
+  for(const c of [closedA,closedB,strangerCfg])c.registry=reg;
+  const alice=await ensureIdentity({config:closedA,cwd:repoA,env:{HOME:w.base,ANTIGRAVITY_CONVERSATION_ID:'alice-1'},now});
+  const bob=await ensureIdentity({config:closedB,cwd:repoB,env:{HOME:w.base,AGENT_BUS_HOST:'claude',AGENT_BUS_SESSION_ID:'bob-1'},now});
+  closedA.registry.agents.alice.identity_devices=[alice.device];
+  closedA.registry.agents.bob.identity_devices=[bob.device];
+  closedB.registry=closedA.registry;strangerCfg.registry=closedA.registry;
+  await ensureIdentity({config:strangerCfg,cwd:repoA,env:{HOME:w.base,AGENT_BUS_HOST:'cursor',AGENT_BUS_SESSION_ID:'mal-1'},now});
+  const anonCfg=w.config('anon');anonCfg.registry=closedA.registry;
+  assert.deepEqual(await identityCommand({args:['list'],config:anonCfg,env:{HOME:w.base},cwd:repoA,now}),[]);
+  assert.deepEqual(await identityCommand({args:['list'],config:strangerCfg,env:{HOME:w.base},cwd:repoA,now}),[]);
+  const visibleToAlice=await identityCommand({args:['list'],config:closedA,env:{HOME:w.base},cwd:repoA,now});
+  assert.deepEqual(visibleToAlice.map(s=>({address:s.address,principal:s.principal})),[{address:alice.address,principal:'alice'},{address:bob.address,principal:'bob'}].sort((a,b)=>a.address.localeCompare(b.address)));
 });

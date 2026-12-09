@@ -86,7 +86,7 @@ it('discovers all tools from both plugin manifests and preserves CLI identity, p
   const direct=cliRun(['send','--submission-id','same-call','reader','PROGRESS','PROJ-1',send.body]);
   assert.equal(direct.code,0);
   assert.equal(direct.value.envelope.from,'sender');
-  const expected=['ack','identity_ensure','identity_join','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_switch','protocol_validate','protocol_versions','reply','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
+  const expected=['ack','identity_ensure','identity_join','identity_list','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_switch','protocol_validate','protocol_versions','reply','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
   for(const environment of [{CLAUDE_PLUGIN_ROOT:plugin},{}]) {
     const [started, catalog, sent, inbox, denied, injection, conflict]=await rpc([
       init,req(2,'tools/list'),call(3,'send',send),call(4,'inbox'),
@@ -230,4 +230,48 @@ it('handles concurrent MCP requests and notifications/cancelled without head-of-
   } finally {
     if (child.exitCode === null) child.kill('SIGKILL');
   }
+});
+
+it('exposes identity_list via MCP, forwards ANTIGRAVITY_CONVERSATION_ID, and honors filters and closed-registry visibility', async () => {
+  assert.ok(manifest.env_vars.includes('ANTIGRAVITY_CONVERSATION_ID'));
+  const openRoot = path.join(home, 'open-bus');
+  const openCfg = path.join(home, 'open-config.json');
+  fs.writeFileSync(openCfg, JSON.stringify({ agent: null }));
+  const repoA = path.join(home, 'repo-alpha');
+  const repoB = path.join(home, 'repo-beta');
+  fs.mkdirSync(path.join(repoA, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(repoB, '.git'), { recursive: true });
+
+  const openEnv = { AGENT_BUS_CONFIG: openCfg, AGENT_BUS_ROOT: openRoot, AGENT_BUS_NO_PROJECT_CONFIG: '1' };
+  const [antiEnsure] = await rpc([call(1, 'identity_ensure')], { ...openEnv, ANTIGRAVITY_CONVERSATION_ID: 'ag-mcp-1' }, repoA);
+  const [claudeEnsure] = await rpc([call(2, 'identity_ensure')], { ...openEnv, AGENT_BUS_HOST: 'claude', AGENT_BUS_SESSION_ID: 'cl-mcp-1' }, repoA);
+  const [cursorEnsure] = await rpc([call(3, 'identity_ensure')], { ...openEnv, AGENT_BUS_HOST: 'cursor', AGENT_BUS_SESSION_ID: 'cu-mcp-1' }, repoB);
+  assert.equal(value(antiEnsure).host, 'antigravity');
+  assert.equal(value(antiEnsure).repository, 'repo-alpha');
+
+  const [all, byRepo, byHost, badArgs] = await rpc([
+    call(4, 'identity_list'),
+    call(5, 'identity_list', { repo: 'repo-alpha', active: true }),
+    call(6, 'identity_list', { host: 'cursor' }),
+    call(7, 'identity_list', { repo: '' }),
+  ], openEnv, repoA);
+  assert.deepEqual(value(all).map((s) => s.address), [value(antiEnsure).address, value(claudeEnsure).address, value(cursorEnsure).address].sort());
+  assert.deepEqual(value(byRepo).map((s) => s.address), [value(antiEnsure).address, value(claudeEnsure).address].sort());
+  assert.deepEqual(value(byHost).map((s) => s.address), [value(cursorEnsure).address]);
+  assert.equal(badArgs.error.code, -32602);
+
+  // Closed registry: unenrolled session sees [], enrolled session sees enrolled peers.
+  const [senderEnsure, deniedList] = await rpc([
+    call(8, 'identity_ensure'),
+    call(9, 'identity_list'),
+  ], { AGENT_BUS_AGENT: 'stranger', AGENT_BUS_HOST: 'antigravity', AGENT_BUS_SESSION_ID: 'stranger-1' });
+  assert.equal(value(senderEnsure).enrolled, false);
+  assert.deepEqual(value(deniedList), []);
+
+  const [enrolledEnsure, enrolledList] = await rpc([
+    call(10, 'identity_ensure'),
+    call(11, 'identity_list', { active: true }),
+  ], { AGENT_BUS_HOST: 'antigravity', AGENT_BUS_SESSION_ID: 'sender-1' });
+  assert.equal(value(enrolledEnsure).enrolled, true);
+  assert.deepEqual(value(enrolledList).map((s) => s.address), [value(enrolledEnsure).address]);
 });
