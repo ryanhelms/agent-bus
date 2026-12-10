@@ -1,0 +1,134 @@
+{
+  "v": 1,
+  "cases": [
+    {
+      "name": "empty_object",
+      "value": {},
+      "strict": true,
+      "canonical": "{}",
+      "sha256_hex": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "sha256_base64": "RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o="
+    },
+    {
+      "name": "empty_array",
+      "value": [],
+      "strict": true,
+      "canonical": "[]",
+      "sha256_hex": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "sha256_base64": "T1PNoYwrqgwDVLtfmj7L5e0Sq02OEbqHPC8RFhICuUU="
+    },
+    {
+      "name": "primitives",
+      "value": [
+        null,
+        true,
+        false,
+        0,
+        0,
+        42,
+        -7.5,
+        "hello"
+      ],
+      "strict": true,
+      "canonical": "[null,true,false,0,0,42,-7.5,\"hello\"]",
+      "sha256_hex": "8a1a9fbff584b75bce343da701ec0243c98f009e2050b61f46d6e72fc79fdd5e",
+      "sha256_base64": "ihqfv/WEt1vOND2nAewCQ8mPAJ4gULYfRtbnL8ef3V4="
+    },
+    {
+      "name": "nested_sorted_keys",
+      "value": {
+        "z": 1,
+        "a": {
+          "d": 4,
+          "b": [
+            3,
+            {
+              "y": "yes",
+              "x": "no"
+            }
+          ]
+        },
+        "m": null
+      },
+      "strict": true,
+      "canonical": "{\"a\":{\"b\":[3,{\"x\":\"no\",\"y\":\"yes\"}],\"d\":4},\"m\":null,\"z\":1}",
+      "sha256_hex": "3b50f1f509b9f87660bcf721626055a4afda60ff4a2b7e63d749521514271a07",
+      "sha256_base64": "O1Dx9Qm5+HZgvPchYmBVpK/aYP9KK35j10lSFRQnGgc="
+    },
+    {
+      "name": "html_and_unicode_literal",
+      "value": {
+        "url": "https://example.test/api?a=1&b=2",
+        "tag": "<agent-alpha> & \"quoted\"",
+        "unicode": "café 🚀 Ω"
+      },
+      "strict": true,
+      "canonical": "{\"tag\":\"<agent-alpha> & \\\"quoted\\\"\",\"unicode\":\"café 🚀 Ω\",\"url\":\"https://example.test/api?a=1&b=2\"}",
+      "sha256_hex": "e710888e6e681d2f7fbf528de3baaf544a5b1f8d921d195ecd8ed6b4a48a5cc2",
+      "sha256_base64": "5xCIjm5oHS9/v1KN47qvVEpbH42SHRlezY7WtKSKXMI="
+    },
+    {
+      "name": "non_strict_drops_undefined",
+      "value": {
+        "b": 2,
+        "a": 1,
+        "nested": {
+          "ok": true
+        }
+      },
+      "strict": false,
+      "canonical": "{\"a\":1,\"b\":2,\"nested\":{\"ok\":true}}",
+      "sha256_hex": "c0d765d8f17610e43c90471122d9110e6f030026c220bf464b4eca8f851cf28b",
+      "sha256_base64": "wNdl2PF2EOQ8kEcRItkRDm8DACbCIL9GS07Kj4Uc8os="
+    }
+  ],
+  "strict_rejected_kinds": [
+    "NaN",
+    "Infinity",
+    "undefined"
+  ],
+  "drop_unsafe_keys": {
+    "input_raw_json": "{\"ok\":1,\"__proto__\":{\"polluted\":true},\"nested\":[{\"constructor\":\"bad\",\"keep\":\"yes\"}]}",
+    "expected": {
+      "ok": 1,
+      "nested": [
+        {
+          "keep": "yes"
+        }
+      ]
+    }
+  },
+  "deep_merge": {
+    "base": {
+      "a": {
+        "x": 1,
+        "y": 2
+      },
+      "list": [
+        1,
+        2
+      ],
+      "keep": true
+    },
+    "over": {
+      "a": {
+        "y": 9,
+        "z": 3
+      },
+      "list": [
+        3
+      ]
+    },
+    "expected": {
+      "a": {
+        "x": 1,
+        "y": 9,
+        "z": 3
+      },
+      "list": [
+        3
+      ],
+      "keep": true
+    }
+  }
+}

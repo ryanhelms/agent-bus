@@ -1,0 +1,188 @@
+{
+  "v": 1,
+  "envelope": {
+    "id": "ee60eedc-bdad-4573-8abe-42174f876c02",
+    "room": "work-proj-101",
+    "thread": "PROJ-101",
+    "from": "agent-alpha",
+    "to": "work-proj-101",
+    "marker": "HANDOFF",
+    "subject": "PROJ-101 Implement summary endpoint",
+    "body": "agent-alpha: HANDOFF key=PROJ-101 pr=42 head=0123456789ab state=queued turn=agent-beta\n\nPlease implement & add tests.",
+    "refs": [
+      "https://example.test/spec",
+      "git:commit/abcdef12"
+    ],
+    "reply_to": null,
+    "needs": "ack",
+    "ts": "2026-12-10T01:00:00.000Z",
+    "ttl": 1800,
+    "via": [
+      "local"
+    ],
+    "v": "abcdef123456"
+  },
+  "to_text": {
+    "meta_true": "agent-alpha: HANDOFF PROJ-101 Implement summary endpoint\nagent-alpha: HANDOFF key=PROJ-101 pr=42 head=0123456789ab state=queued turn=agent-beta\n\nPlease implement & add tests.\n\nbus-meta: {\"id\":\"ee60eedc-bdad-4573-8abe-42174f876c02\",\"room\":\"work-proj-101\",\"thread\":\"PROJ-101\",\"to\":\"work-proj-101\",\"refs\":[\"https://example.test/spec\",\"git:commit/abcdef12\"],\"reply_to\":null,\"needs\":\"ack\",\"ts\":\"2026-12-10T01:00:00.000Z\",\"ttl\":1800,\"via\":[\"local\"],\"v\":\"abcdef123456\"}",
+    "meta_id": "agent-alpha: HANDOFF PROJ-101 Implement summary endpoint\nagent-alpha: HANDOFF key=PROJ-101 pr=42 head=0123456789ab state=queued turn=agent-beta\n\nPlease implement & add tests.\n\nbus-id: ee60eedc-bdad-4573-8abe-42174f876c02",
+    "meta_false": "agent-alpha: HANDOFF PROJ-101 Implement summary endpoint\nagent-alpha: HANDOFF key=PROJ-101 pr=42 head=0123456789ab state=queued turn=agent-beta\n\nPlease implement & add tests."
+  },
+  "parse_text": {
+    "from_meta_true": {
+      "id": "ee60eedc-bdad-4573-8abe-42174f876c02",
+      "room": "work-proj-101",
+      "thread": "PROJ-101",
+      "from": "agent-alpha",
+      "to": "work-proj-101",
+      "marker": "HANDOFF",
+      "subject": "PROJ-101 Implement summary endpoint",
+      "body": "agent-alpha: HANDOFF key=PROJ-101 pr=42 head=0123456789ab state=queued turn=agent-beta\n\nPlease implement & add tests.",
+      "refs": [
+        "https://example.test/spec",
+        "git:commit/abcdef12"
+      ],
+      "reply_to": null,
+      "needs": "ack",
+      "ts": "2026-12-10T01:00:00.000Z",
+      "ttl": 1800,
+      "via": [
+        "local"
+      ],
+      "v": "abcdef123456"
+    },
+    "from_meta_false": {
+      "id": "h-7351bfc7c99b62346dac14bd1a1c7a0b",
+      "room": null,
+      "thread": "PROJ-101",
+      "from": "agent-alpha",
+      "to": "agent-beta",
+      "marker": "HANDOFF",
+      "subject": "PROJ-101 Implement summary endpoint",
+      "body": "agent-alpha: HANDOFF key=PROJ-101 pr=42 head=0123456789ab state=queued turn=agent-beta\n\nPlease implement & add tests.",
+      "refs": [],
+      "reply_to": null,
+      "needs": "none",
+      "ts": "2026-12-10T01:00:00.000Z",
+      "ttl": null,
+      "via": []
+    }
+  },
+  "machine_line": {
+    "fields_input": {
+      "key": "PROJ-101",
+      "state": "ready",
+      "pr": 42,
+      "head": "0123456789ABCDEF123456",
+      "asof": "1001",
+      "re": "1002",
+      "refId": "1003",
+      "turn": "agent-beta"
+    },
+    "normalized_fields": {
+      "key": "PROJ-101",
+      "pr": 42,
+      "head": "0123456789ab",
+      "state": "ready",
+      "extra": {
+        "asof": "1001",
+        "re": "1002",
+        "jira": "1003",
+        "turn": "agent-beta"
+      }
+    },
+    "formatted_line": "agent-alpha: VERIFY-REQUEST key=PROJ-101 pr=42 head=0123456789ab state=ready asof=1001 re=1002 jira=1003 turn=agent-beta",
+    "with_machine_line_body": "agent-alpha: VERIFY-REQUEST key=PROJ-101 pr=42 head=0123456789ab state=ready asof=1001 re=1002 jira=1003 turn=agent-beta\n\nPlease verify this PR.",
+    "parsed_with_trailing_prose": {
+      "sender": "agent-alpha",
+      "marker": "VERIFY-REQUEST",
+      "key": "PROJ-101",
+      "pr": 42,
+      "head": "0123456789ab",
+      "state": "ready",
+      "extra": {
+        "asof": "1001",
+        "re": "1002",
+        "jira": "1003",
+        "turn": "agent-beta"
+      }
+    }
+  },
+  "default_threads": [
+    {
+      "subject": "PROJ-101 fix flaky test",
+      "expected": "PROJ-101"
+    },
+    {
+      "subject": "Re: PROJ-101 fix flaky test",
+      "expected": "PROJ-101"
+    },
+    {
+      "subject": "Fwd: Re: timing probe",
+      "expected": "timing-probe"
+    },
+    {
+      "subject": "deploy",
+      "expected": "deploy"
+    },
+    {
+      "subject": "Café & Architecture Review!",
+      "expected": "cafe-architecture-review"
+    }
+  ],
+  "person_text": [
+    {
+      "input": "@agent-alpha STOP: hold the rollout",
+      "parsed": {
+        "to": "agent-alpha",
+        "marker": "STOP",
+        "subject": "hold the rollout",
+        "body": ""
+      }
+    },
+    {
+      "input": "@agent-beta please inspect PROJ-101\nFull details on second line.",
+      "parsed": {
+        "to": "agent-beta",
+        "marker": "ASK",
+        "subject": "please inspect PROJ-101",
+        "body": "please inspect PROJ-101\nFull details on second line."
+      }
+    },
+    {
+      "input": "STATUS check queue depth",
+      "parsed": {
+        "to": null,
+        "marker": "STATUS",
+        "subject": "check queue depth",
+        "body": ""
+      }
+    },
+    {
+      "input": "@agent-alpha   ",
+      "parsed": null
+    },
+    {
+      "input": "plain text without mention",
+      "parsed": {
+        "to": null,
+        "marker": "ASK",
+        "subject": "plain text without mention",
+        "body": ""
+      }
+    }
+  ],
+  "invalid_envelope_cases": [
+    {
+      "name": "body_with_bus_meta_line",
+      "problems": [
+        "body may not contain a line that starts with \"bus-meta:\" or \"bus-id:\""
+      ]
+    },
+    {
+      "name": "too_many_refs",
+      "problems": [
+        "refs must be a list of links with no whitespace"
+      ]
+    }
+  ]
+}

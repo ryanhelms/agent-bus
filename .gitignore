@@ -5,3 +5,10 @@
 /graft/
 
 node_modules/
+
+# Go build & release artifacts (never commit binaries)
+/bin/
+/dist/
+/agent-bus
+*.exe
+coverage.out

@@ -1,0 +1,562 @@
+{
+  "v": 1,
+  "builtin": {
+    "bundle": {
+      "schema": 1,
+      "id": "agent-bus",
+      "title": "Agent Bus compatibility baseline",
+      "instructions": "",
+      "allow_other_markers": true,
+      "capabilities": [
+        "message-rules-v1",
+        "instructions-v1",
+        "machine-lines-v1",
+        "routes-v1"
+      ],
+      "fields": {},
+      "rules": {}
+    },
+    "digest": "8e689df58d241de71b6abe42ee68a3f8cd03591e362bbba32cd44201bb48fc01",
+    "revision": "1e95afdabd644e1bf8110847fe532150fe944ae14008485c4ea40bb9f6731ac2"
+  },
+  "publisher_key": {
+    "public_hex": "99b8a216c41e85e91a5c79844fb07bd3f271666f725ad8168772954254fddf89",
+    "spki_der_b64": "MCowBQYDK2VwAyEAmbiiFsQehekaXHmET7B70/JxZm9yWtgWh3KVQlT934k=",
+    "spki_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAmbiiFsQehekaXHmET7B70/JxZm9yWtgWh3KVQlT934k=\n-----END PUBLIC KEY-----\n"
+  },
+  "namespace": "team-golden",
+  "chain": [
+    {
+      "key": "versions.000000000001",
+      "raw": {
+        "activation": {
+          "v": 1,
+          "namespace": "team-golden",
+          "sequence": 1,
+          "previous": "1e95afdabd644e1bf8110847fe532150fe944ae14008485c4ea40bb9f6731ac2",
+          "action": "publish",
+          "target": null,
+          "actor": "coordinator",
+          "at": "2026-12-10T02:00:00.000Z",
+          "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40",
+          "bundle": {
+            "schema": 1,
+            "id": "team-review",
+            "title": "Team Review Rules",
+            "instructions": "Always verify tests & cite evidence before READY.",
+            "allow_other_markers": true,
+            "capabilities": [
+              "message-rules-v1",
+              "instructions-v1",
+              "machine-lines-v1",
+              "routes-v1"
+            ],
+            "fields": {
+              "reviewer": {
+                "type": "string"
+              },
+              "risk_level": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              },
+              "passes": {
+                "type": "integer"
+              },
+              "verified": {
+                "type": "boolean"
+              }
+            },
+            "rules": {
+              "HANDOFF": {
+                "required": [
+                  "body",
+                  "fields.reviewer",
+                  "machine.key"
+                ],
+                "needs": "ack",
+                "states": [
+                  "queued",
+                  "ready"
+                ]
+              },
+              "EPIC-REVIEW": {
+                "required": [
+                  "body",
+                  "fields.risk_level"
+                ],
+                "needs": "answer"
+              }
+            },
+            "routes": [
+              "nats"
+            ],
+            "source": {
+              "page_id": "42",
+              "page_version": 7,
+              "title": "Team Review Rules"
+            }
+          },
+          "managed": false,
+          "fences": [],
+          "baseline": {
+            "schema": 1,
+            "id": "agent-bus",
+            "title": "Agent Bus compatibility baseline",
+            "instructions": "",
+            "allow_other_markers": true,
+            "capabilities": [
+              "message-rules-v1",
+              "instructions-v1",
+              "machine-lines-v1",
+              "routes-v1"
+            ],
+            "fields": {},
+            "rules": {}
+          }
+        },
+        "signature": "699zImmqZ0t8DI2a6T3Bmgw1SC1fW44+78Lr03Bv7q29tFSeJ9E2tz919VGxWFvJU8vf6WKHuLbBVX2p/IzmAA=="
+      },
+      "verified_revision": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+      "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40"
+    },
+    {
+      "key": "versions.000000000002",
+      "raw": {
+        "activation": {
+          "v": 1,
+          "namespace": "team-golden",
+          "sequence": 2,
+          "previous": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+          "action": "publish",
+          "target": null,
+          "actor": "coordinator",
+          "at": "2026-12-10T02:00:01.000Z",
+          "digest": "5a6e378a698e4971b880a495ab472b171769cc0268719900af1546f2e82a715b",
+          "bundle": {
+            "schema": 1,
+            "id": "team-review",
+            "title": "Team Review Rules v2",
+            "instructions": "Updated v2 rules: include risk_level.",
+            "allow_other_markers": false,
+            "capabilities": [
+              "message-rules-v1",
+              "instructions-v1"
+            ],
+            "fields": {
+              "risk_level": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              }
+            },
+            "rules": {
+              "EPIC-REVIEW": {
+                "required": [
+                  "body",
+                  "fields.risk_level"
+                ],
+                "needs": "answer"
+              },
+              "ACK": {
+                "required": []
+              }
+            }
+          },
+          "managed": false,
+          "fences": []
+        },
+        "signature": "WsyaCdaOMiIxGDb7MS57+YW58ndAYmk0T3sSCgp39JOSz3zOeB4ZygTGkPhw6jdSYphyJZ5NS9UBwXI7LUb4BQ=="
+      },
+      "verified_revision": "710e67fdb8042baa593f186c1d8d460289395c85c3832ac4be7d360c6094eb7a",
+      "digest": "5a6e378a698e4971b880a495ab472b171769cc0268719900af1546f2e82a715b"
+    },
+    {
+      "key": "versions.000000000003",
+      "raw": {
+        "activation": {
+          "v": 1,
+          "namespace": "team-golden",
+          "sequence": 3,
+          "previous": "710e67fdb8042baa593f186c1d8d460289395c85c3832ac4be7d360c6094eb7a",
+          "action": "rollback",
+          "target": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+          "actor": "coordinator",
+          "at": "2026-12-10T02:00:02.000Z",
+          "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40",
+          "bundle": {
+            "schema": 1,
+            "id": "team-review",
+            "title": "Team Review Rules",
+            "instructions": "Always verify tests & cite evidence before READY.",
+            "allow_other_markers": true,
+            "capabilities": [
+              "message-rules-v1",
+              "instructions-v1",
+              "machine-lines-v1",
+              "routes-v1"
+            ],
+            "fields": {
+              "reviewer": {
+                "type": "string"
+              },
+              "risk_level": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              },
+              "passes": {
+                "type": "integer"
+              },
+              "verified": {
+                "type": "boolean"
+              }
+            },
+            "rules": {
+              "HANDOFF": {
+                "required": [
+                  "body",
+                  "fields.reviewer",
+                  "machine.key"
+                ],
+                "needs": "ack",
+                "states": [
+                  "queued",
+                  "ready"
+                ]
+              },
+              "EPIC-REVIEW": {
+                "required": [
+                  "body",
+                  "fields.risk_level"
+                ],
+                "needs": "answer"
+              }
+            },
+            "routes": [
+              "nats"
+            ],
+            "source": {
+              "page_id": "42",
+              "page_version": 7,
+              "title": "Team Review Rules"
+            }
+          },
+          "managed": false,
+          "fences": []
+        },
+        "signature": "FolGA5f5fRcxS0nMxxGaruz2dhnUGOu0pQ4RaBWaIGoNIzGWgGZQR4Hta9XzY0Vvy9hkqa6ZGTYYbma6du0mAQ=="
+      },
+      "verified_revision": "c603b5822016f4f707d57ebfba7b7c6c9ac98864e2ea0f836fc15c0ce0dbdea9",
+      "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40"
+    }
+  ],
+  "staged_abort": {
+    "stage_key": "stages.000000000004",
+    "stage_row": {
+      "activation": {
+        "v": 1,
+        "namespace": "team-golden",
+        "sequence": 4,
+        "previous": "c603b5822016f4f707d57ebfba7b7c6c9ac98864e2ea0f836fc15c0ce0dbdea9",
+        "action": "publish",
+        "target": null,
+        "actor": "coordinator",
+        "at": "2026-12-10T02:00:10.000Z",
+        "digest": "f76adde465cd0133bf94269c5a995a445899c3ddebc033ffa2c5372559593573",
+        "bundle": {
+          "schema": 1,
+          "id": "team-review",
+          "title": "Aborted Stage 4",
+          "instructions": "Temporary stage",
+          "allow_other_markers": true,
+          "capabilities": [
+            "instructions-v1"
+          ],
+          "fields": {},
+          "rules": {}
+        },
+        "managed": false,
+        "fences": []
+      },
+      "signature": "SvVIyX1wb81dR9HKUAZmHtUy4CfDIqlfFGJxr96klmBnBhgudZV3Zdx+shPSjX53sYieuu3oiMxLjC4m9D56Cw=="
+    },
+    "stage_revision": "da16f6f9f22546c1c11ef76f7eccf6dea88ab1ce6da8fdd3d1d117d404a521ee",
+    "abort_key": "aborts.000000000004",
+    "abort_row": {
+      "abort": {
+        "v": 1,
+        "namespace": "team-golden",
+        "sequence": 4,
+        "attempt": 0,
+        "stage_revision": "da16f6f9f22546c1c11ef76f7eccf6dea88ab1ce6da8fdd3d1d117d404a521ee",
+        "actor": "coordinator",
+        "reason": "superseded",
+        "at": "2026-12-10T02:00:03.000Z"
+      },
+      "signature": "hWOT2MEyOhXDYYVSOrfmNXOO7MCInLjvHJ4wLwVVAcQnAfJuD4V1MIt32wFsBbEIYsVuiO4X4w000cerpG6vCg=="
+    }
+  },
+  "enforcement": {
+    "bundle": {
+      "schema": 1,
+      "id": "team-review",
+      "title": "Team Review Rules",
+      "instructions": "Always verify tests & cite evidence before READY.",
+      "allow_other_markers": true,
+      "capabilities": [
+        "message-rules-v1",
+        "instructions-v1",
+        "machine-lines-v1",
+        "routes-v1"
+      ],
+      "fields": {
+        "reviewer": {
+          "type": "string"
+        },
+        "risk_level": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "passes": {
+          "type": "integer"
+        },
+        "verified": {
+          "type": "boolean"
+        }
+      },
+      "rules": {
+        "HANDOFF": {
+          "required": [
+            "body",
+            "fields.reviewer",
+            "machine.key"
+          ],
+          "needs": "ack",
+          "states": [
+            "queued",
+            "ready"
+          ]
+        },
+        "EPIC-REVIEW": {
+          "required": [
+            "body",
+            "fields.risk_level"
+          ],
+          "needs": "answer"
+        }
+      },
+      "routes": [
+        "nats"
+      ],
+      "source": {
+        "page_id": "42",
+        "page_version": 7,
+        "title": "Team Review Rules"
+      }
+    },
+    "valid_envelope": {
+      "id": "3f9b8d8c-378c-4869-8d83-5638375f0fd7",
+      "room": "work-proj-101",
+      "thread": "PROJ-101",
+      "from": "agent-alpha",
+      "to": "work-proj-101",
+      "marker": "HANDOFF",
+      "subject": "PROJ-101 Signed stamped envelope",
+      "body": "agent-alpha: HANDOFF key=PROJ-101 state=queued\n\nPlease review & verify.",
+      "refs": [
+        "https://example.test/commit/abc123"
+      ],
+      "reply_to": null,
+      "needs": "ack",
+      "ts": "2026-12-10T02:01:00.000Z",
+      "ttl": 3600,
+      "via": [
+        "nats"
+      ],
+      "v": "0123456789ab",
+      "protocol": {
+        "id": "team-review",
+        "sequence": 1,
+        "revision": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+        "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40"
+      },
+      "protocol_fields": {
+        "reviewer": "agent-beta",
+        "risk_level": "medium",
+        "passes": 3,
+        "verified": true
+      },
+      "session_auth": {
+        "id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd",
+        "sig": "iY6twjkdtQHCoJpiMGHq9hXzmAa7IxLqriBv+s+acFGgIyWvR2AoipSWkJiXb5NNpEbNVZRkRc22QTfSwGMLDA=="
+      }
+    },
+    "invalid_envelope": {
+      "id": "3f9b8d8c-378c-4869-8d83-5638375f0fd7",
+      "room": "work-proj-101",
+      "thread": "PROJ-101",
+      "from": "agent-alpha",
+      "to": "work-proj-101",
+      "marker": "HANDOFF",
+      "subject": "PROJ-101 Signed stamped envelope",
+      "body": "agent-alpha: HANDOFF key=PROJ-101 state=queued\n\nPlease review & verify.",
+      "refs": [
+        "https://example.test/commit/abc123"
+      ],
+      "reply_to": null,
+      "needs": "ack",
+      "ts": "2026-12-10T02:01:00.000Z",
+      "ttl": 3600,
+      "via": [
+        "nats"
+      ],
+      "v": "0123456789ab",
+      "protocol": {
+        "id": "team-review",
+        "sequence": 1,
+        "revision": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+        "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40"
+      },
+      "protocol_fields": {
+        "risk_level": "medium"
+      },
+      "session_auth": {
+        "id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd",
+        "sig": "iY6twjkdtQHCoJpiMGHq9hXzmAa7IxLqriBv+s+acFGgIyWvR2AoipSWkJiXb5NNpEbNVZRkRc22QTfSwGMLDA=="
+      }
+    },
+    "expected_error_code": "protocol_rule"
+  },
+  "markdown_codec": {
+    "confluence": {
+      "input": {
+        "url": "https://wiki.example.test/wiki/spaces/TEAM/pages/42/Team+Coordination",
+        "page_version": 7,
+        "title": "Team Coordination",
+        "markdown": "# Team Coordination\n\nAlways link evidence before marking READY.\n\n## Agent Bus rules\n\n```json\n{\"id\":\"team-md\",\"allow_other_markers\":true,\"capabilities\":[\"message-rules-v1\",\"instructions-v1\"],\"fields\":{\"reviewer\":{\"type\":\"string\"}},\"rules\":{\"HANDOFF\":{\"required\":[\"body\",\"fields.reviewer\"],\"needs\":\"ack\"}}}\n```\n"
+      },
+      "compiled": {
+        "bundle": {
+          "schema": 1,
+          "id": "team-md",
+          "title": "Team Coordination",
+          "instructions": "# Team Coordination\n\nAlways link evidence before marking READY.",
+          "allow_other_markers": true,
+          "capabilities": [
+            "message-rules-v1",
+            "instructions-v1"
+          ],
+          "fields": {
+            "reviewer": {
+              "type": "string"
+            }
+          },
+          "rules": {
+            "HANDOFF": {
+              "required": [
+                "body",
+                "fields.reviewer"
+              ],
+              "needs": "ack"
+            }
+          },
+          "source": {
+            "page_id": "42",
+            "page_version": 7,
+            "title": "Team Coordination"
+          }
+        },
+        "digest": "e65bfda868fbc91e8d84dd0334694f1fc777c1b0cc3bb5f73693a6b4973cc436",
+        "backup": null,
+        "has_rules_block": true,
+        "rule_count": 1,
+        "instructions_bytes": 63
+      },
+      "rendered_rev1": {
+        "markdown": "Always verify tests & cite evidence before READY.\n\n## Agent Bus rules\n\n```json\n{\n  \"id\": \"team-review\",\n  \"allow_other_markers\": true,\n  \"capabilities\": [\n    \"message-rules-v1\",\n    \"instructions-v1\",\n    \"machine-lines-v1\",\n    \"routes-v1\"\n  ],\n  \"fields\": {\n    \"reviewer\": {\n      \"type\": \"string\"\n    },\n    \"risk_level\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"low\",\n        \"medium\",\n        \"high\"\n      ]\n    },\n    \"passes\": {\n      \"type\": \"integer\"\n    },\n    \"verified\": {\n      \"type\": \"boolean\"\n    }\n  },\n  \"rules\": {\n    \"HANDOFF\": {\n      \"required\": [\n        \"body\",\n        \"fields.reviewer\",\n        \"machine.key\"\n      ],\n      \"needs\": \"ack\",\n      \"states\": [\n        \"queued\",\n        \"ready\"\n      ]\n    },\n    \"EPIC-REVIEW\": {\n      \"required\": [\n        \"body\",\n        \"fields.risk_level\"\n      ],\n      \"needs\": \"answer\"\n    }\n  },\n  \"routes\": [\n    \"nats\"\n  ]\n}\n```\n\n## Agent Bus backup\n\nThis page is a copy of the active Agent Bus protocol. The registry is the source of truth. Do not edit this page: publish a new revision instead.\n\n```json\n{\n  \"title\": \"Team Review Rules\",\n  \"revision\": \"16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5\",\n  \"sequence\": 1,\n  \"digest\": \"9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40\",\n  \"published_by\": \"coordinator\",\n  \"published_at\": \"2026-12-10T02:00:00.000Z\",\n  \"imported_from\": {\n    \"page_id\": \"42\",\n    \"page_version\": 7,\n    \"title\": \"Team Review Rules\"\n  }\n}\n```\n",
+        "revision": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+        "sequence": 1,
+        "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40",
+        "title": "Team Review Rules",
+        "bytes": 1486
+      }
+    },
+    "markdown_yaml": {
+      "input": {
+        "title": "YAML Protocol",
+        "source": {
+          "type": "markdown",
+          "ref": "protocol.md",
+          "version": 3,
+          "title": "YAML Protocol"
+        },
+        "markdown": "# YAML Protocol\n\nFollow these rules.\n\n```agent-bus-protocol\nid: yaml-proto\nallow_other_markers: false\ncapabilities:\n  - message-rules-v1\n  - instructions-v1\nfields:\n  scope:\n    type: string\n    enum: [core, ui]\nrules:\n  HANDOFF:\n    required: [body, fields.scope]\n    needs: ack\n```\n"
+      },
+      "compiled": {
+        "bundle": {
+          "schema": 1,
+          "id": "yaml-proto",
+          "title": "YAML Protocol",
+          "instructions": "# YAML Protocol\n\nFollow these rules.",
+          "allow_other_markers": false,
+          "capabilities": [
+            "message-rules-v1",
+            "instructions-v1"
+          ],
+          "fields": {
+            "scope": {
+              "type": "string",
+              "enum": [
+                "core",
+                "ui"
+              ]
+            }
+          },
+          "rules": {
+            "HANDOFF": {
+              "required": [
+                "body",
+                "fields.scope"
+              ],
+              "needs": "ack"
+            }
+          },
+          "source": {
+            "type": "markdown",
+            "ref": "protocol.md",
+            "version": 3,
+            "title": "YAML Protocol"
+          }
+        },
+        "digest": "ad9f89a0b10cc2d71192f318171a94629a8ddcb4399cb4ac4ef496c96876f2b3",
+        "backup": null,
+        "has_rules_block": true,
+        "rule_count": 1,
+        "instructions_bytes": 36,
+        "format": "yaml"
+      },
+      "rendered_rev1": {
+        "markdown": "Always verify tests & cite evidence before READY.\n\n## Agent Bus rules\n\n```json\n{\n  \"id\": \"team-review\",\n  \"allow_other_markers\": true,\n  \"capabilities\": [\n    \"message-rules-v1\",\n    \"instructions-v1\",\n    \"machine-lines-v1\",\n    \"routes-v1\"\n  ],\n  \"fields\": {\n    \"reviewer\": {\n      \"type\": \"string\"\n    },\n    \"risk_level\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"low\",\n        \"medium\",\n        \"high\"\n      ]\n    },\n    \"passes\": {\n      \"type\": \"integer\"\n    },\n    \"verified\": {\n      \"type\": \"boolean\"\n    }\n  },\n  \"rules\": {\n    \"HANDOFF\": {\n      \"required\": [\n        \"body\",\n        \"fields.reviewer\",\n        \"machine.key\"\n      ],\n      \"needs\": \"ack\",\n      \"states\": [\n        \"queued\",\n        \"ready\"\n      ]\n    },\n    \"EPIC-REVIEW\": {\n      \"required\": [\n        \"body\",\n        \"fields.risk_level\"\n      ],\n      \"needs\": \"answer\"\n    }\n  },\n  \"routes\": [\n    \"nats\"\n  ]\n}\n```\n\n## Agent Bus backup\n\nThis document is a copy of the active Agent Bus protocol. The registry is the source of truth. Do not edit this copy: publish a new revision instead.\n\n```json\n{\n  \"title\": \"Team Review Rules\",\n  \"revision\": \"16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5\",\n  \"sequence\": 1,\n  \"digest\": \"9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40\",\n  \"published_by\": \"coordinator\",\n  \"published_at\": \"2026-12-10T02:00:00.000Z\",\n  \"imported_from\": {\n    \"page_id\": \"42\",\n    \"page_version\": 7,\n    \"title\": \"Team Review Rules\"\n  }\n}\n```\n",
+        "title": "Team Review Rules",
+        "revision": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+        "sequence": 1,
+        "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40",
+        "bytes": 1490
+      }
+    }
+  }
+}

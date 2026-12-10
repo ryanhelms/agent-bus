@@ -1,0 +1,768 @@
+{
+  "v": 1,
+  "namespaces": [
+    {
+      "namespace": "bus",
+      "subjects": {
+        "namespace": "bus",
+        "stream": "ABUS_bus",
+        "events": "bus.events",
+        "rpc": "bus.rpc.",
+        "reply": "bus.reply.",
+        "wake": "bus.wake."
+      },
+      "event_stream": {
+        "name": "ABUS_bus",
+        "subjects": [
+          "bus.events"
+        ],
+        "storage": "file",
+        "retention": "limits",
+        "discard": "new",
+        "deny_delete": true,
+        "deny_purge": true,
+        "allow_rollup_hdrs": false,
+        "allow_msg_ttl": false
+      },
+      "nonce_stream": {
+        "name": "ABNONCE_bus",
+        "subjects": [
+          "bus.nonces.*"
+        ],
+        "storage": "file",
+        "max_age_ns": 90000000000,
+        "retention": "limits",
+        "discard": "new",
+        "deny_delete": true,
+        "deny_purge": true,
+        "allow_rollup_hdrs": false,
+        "allow_msg_ttl": false
+      }
+    },
+    {
+      "namespace": "agent_bus",
+      "subjects": {
+        "namespace": "agent_bus",
+        "stream": "ABUS_agent_bus",
+        "events": "agent_bus.events",
+        "rpc": "agent_bus.rpc.",
+        "reply": "agent_bus.reply.",
+        "wake": "agent_bus.wake."
+      },
+      "event_stream": {
+        "name": "ABUS_agent_bus",
+        "subjects": [
+          "agent_bus.events"
+        ],
+        "storage": "file",
+        "retention": "limits",
+        "discard": "new",
+        "deny_delete": true,
+        "deny_purge": true,
+        "allow_rollup_hdrs": false,
+        "allow_msg_ttl": false
+      },
+      "nonce_stream": {
+        "name": "ABNONCE_agent_bus",
+        "subjects": [
+          "agent_bus.nonces.*"
+        ],
+        "storage": "file",
+        "max_age_ns": 90000000000,
+        "retention": "limits",
+        "discard": "new",
+        "deny_delete": true,
+        "deny_purge": true,
+        "allow_rollup_hdrs": false,
+        "allow_msg_ttl": false
+      }
+    },
+    {
+      "namespace": "team-prod-1",
+      "subjects": {
+        "namespace": "team-prod-1",
+        "stream": "ABUS_team-prod-1",
+        "events": "team-prod-1.events",
+        "rpc": "team-prod-1.rpc.",
+        "reply": "team-prod-1.reply.",
+        "wake": "team-prod-1.wake."
+      },
+      "event_stream": {
+        "name": "ABUS_team-prod-1",
+        "subjects": [
+          "team-prod-1.events"
+        ],
+        "storage": "file",
+        "retention": "limits",
+        "discard": "new",
+        "deny_delete": true,
+        "deny_purge": true,
+        "allow_rollup_hdrs": false,
+        "allow_msg_ttl": false
+      },
+      "nonce_stream": {
+        "name": "ABNONCE_team-prod-1",
+        "subjects": [
+          "team-prod-1.nonces.*"
+        ],
+        "storage": "file",
+        "max_age_ns": 90000000000,
+        "retention": "limits",
+        "discard": "new",
+        "deny_delete": true,
+        "deny_purge": true,
+        "allow_rollup_hdrs": false,
+        "allow_msg_ttl": false
+      }
+    }
+  ],
+  "agent_tokens": [
+    {
+      "agent": "agent-alpha",
+      "agent_hex": "6167656e742d616c706861",
+      "roundtrip": "agent-alpha",
+      "mailbox_buckets": {
+        "mailbox": "AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d",
+        "records": "AGENT_BUS_MAILBOX_RECORDS"
+      }
+    },
+    {
+      "agent": "agent-beta",
+      "agent_hex": "6167656e742d62657461",
+      "roundtrip": "agent-beta",
+      "mailbox_buckets": {
+        "mailbox": "AGENT_BUS_MAILBOX_981b8c6dd305f45b6786d80f228ce49d",
+        "records": "AGENT_BUS_MAILBOX_RECORDS"
+      }
+    },
+    {
+      "agent": "operator",
+      "agent_hex": "6f70657261746f72",
+      "roundtrip": "operator",
+      "mailbox_buckets": {
+        "mailbox": "AGENT_BUS_MAILBOX_06e55b633481f7bb072957eabcf110c9",
+        "records": "AGENT_BUS_MAILBOX_RECORDS"
+      }
+    },
+    {
+      "agent": "alice.1_test",
+      "agent_hex": "616c6963652e315f74657374",
+      "roundtrip": "alice.1_test",
+      "mailbox_buckets": {
+        "mailbox": "AGENT_BUS_MAILBOX_0e8402208a186f4b206e7231d7f8a127",
+        "records": "AGENT_BUS_MAILBOX_RECORDS"
+      }
+    }
+  ],
+  "cursors": [
+    {
+      "seq": 0,
+      "cursor": "0000000000000000"
+    },
+    {
+      "seq": 1,
+      "cursor": "0000000000000001"
+    },
+    {
+      "seq": 42,
+      "cursor": "0000000000000042"
+    },
+    {
+      "seq": 999999999999,
+      "cursor": "0000999999999999"
+    }
+  ],
+  "role_grants": {
+    "messaging": {
+      "publish": {
+        "allow": [
+          "bus.rpc.6167656e742d616c706861"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "bus.reply.6167656e742d616c706861.*",
+          "bus.wake.6167656e742d616c706861"
+        ]
+      }
+    },
+    "authority": {
+      "publish": {
+        "allow": [
+          "$JS.API.STREAM.INFO.ABUS_bus",
+          "$JS.API.STREAM.MSG.GET.ABUS_bus",
+          "$JS.API.STREAM.INFO.ABNONCE_bus",
+          "$JS.API.STREAM.MSG.GET.ABNONCE_bus",
+          "bus.events",
+          "bus.nonces.*",
+          "bus.reply.>",
+          "bus.wake.>"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "bus.rpc.*",
+          "_INBOX.authority.>"
+        ]
+      }
+    },
+    "mailbox": {
+      "publish": {
+        "allow": [
+          "$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d",
+          "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d",
+          "$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d.>",
+          "$KV.AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d.>",
+          "$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_RECORDS",
+          "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_RECORDS",
+          "$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_RECORDS.>",
+          "$KV.AGENT_BUS_MAILBOX_RECORDS.>"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "_INBOX.alpha.>"
+        ]
+      }
+    },
+    "directory_rw": {
+      "publish": {
+        "allow": [
+          "$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES",
+          "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES",
+          "$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>",
+          "$KV.AGENT_BUS_IDENTITIES.>"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "_INBOX.alpha.>"
+        ]
+      }
+    },
+    "directory_ro": {
+      "publish": {
+        "allow": [
+          "$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES",
+          "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES",
+          "$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "_INBOX.authority.>"
+        ]
+      }
+    },
+    "protocol_reader": {
+      "publish": {
+        "allow": [
+          "$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL",
+          "$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL",
+          "$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>",
+          "$KV.TEAM_PROTOCOL.receipts.99b1d23983d285eb64aa2e321f429dd6678a40ec15149dc258098ed6a5bd536d.*"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "_INBOX.alpha.>",
+          "$KV.TEAM_PROTOCOL.versions.*"
+        ]
+      }
+    },
+    "protocol_publisher": {
+      "publish": {
+        "allow": [
+          "$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL",
+          "$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL",
+          "$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>",
+          "$KV.TEAM_PROTOCOL.>"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "_INBOX.operator.>",
+          "$KV.TEAM_PROTOCOL.versions.*"
+        ]
+      }
+    },
+    "extension_tap": {
+      "publish": {
+        "allow": [
+          "$JS.API.STREAM.INFO.ABUS_bus",
+          "$JS.API.STREAM.MSG.GET.ABUS_bus"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "_INBOX.ui_bridge.>",
+          "bus.events"
+        ]
+      }
+    },
+    "extension_bridge": {
+      "publish": {
+        "allow": [
+          "$JS.API.STREAM.INFO.ABUS_bus",
+          "$JS.API.STREAM.MSG.GET.ABUS_bus",
+          "bus.rpc.6167656e742d616c706861",
+          "bus.rpc.6167656e742d62657461",
+          "$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES",
+          "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES",
+          "$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>",
+          "$KV.AGENT_BUS_IDENTITIES.>",
+          "$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL",
+          "$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL",
+          "$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>",
+          "$KV.TEAM_PROTOCOL.receipts.*.*"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "_INBOX.slack_bridge.>",
+          "bus.events",
+          "bus.reply.6167656e742d616c706861.*",
+          "bus.wake.6167656e742d616c706861",
+          "bus.reply.6167656e742d62657461.*",
+          "bus.wake.6167656e742d62657461",
+          "$KV.TEAM_PROTOCOL.versions.*"
+        ]
+      }
+    },
+    "merged_sample": {
+      "publish": {
+        "allow": [
+          "bus.rpc.6167656e742d616c706861",
+          "$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES",
+          "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES",
+          "$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>",
+          "$KV.AGENT_BUS_IDENTITIES.>"
+        ]
+      },
+      "subscribe": {
+        "allow": [
+          "bus.reply.6167656e742d616c706861.*",
+          "bus.wake.6167656e742d616c706861",
+          "_INBOX.alpha.>"
+        ]
+      }
+    }
+  },
+  "broker_spec": {
+    "input": {
+      "namespaces": [
+        "bus"
+      ],
+      "port": 4222,
+      "buckets": {
+        "mailbox": "AGENT_BUS_MAILBOX",
+        "identity": "AGENT_BUS_IDENTITIES",
+        "protocol": "TEAM_PROTOCOL"
+      },
+      "tls": {
+        "cert_file": "/certs/server.pem",
+        "key_file": "/certs/server.key"
+      },
+      "store_dir": "/data",
+      "people": [
+        {
+          "login": "operator",
+          "agents": [
+            "operator"
+          ],
+          "publisher": true
+        },
+        {
+          "login": "alpha",
+          "agents": [
+            "agent-alpha"
+          ]
+        },
+        {
+          "login": "beta",
+          "agents": [
+            "agent-beta"
+          ]
+        }
+      ],
+      "extensions": [
+        {
+          "login": "ui-bridge",
+          "role": "extension",
+          "bridge": false
+        },
+        {
+          "login": "slack-bridge",
+          "role": "extension",
+          "bridge": true,
+          "agents": [
+            "agent-alpha",
+            "agent-beta"
+          ]
+        }
+      ]
+    },
+    "checked": {
+      "namespace": "bus",
+      "namespaces": [
+        "bus"
+      ],
+      "buckets": {
+        "mailbox": "AGENT_BUS_MAILBOX",
+        "identity": "AGENT_BUS_IDENTITIES",
+        "protocol": "TEAM_PROTOCOL"
+      },
+      "tls": {
+        "cert_file": "/certs/server.pem",
+        "key_file": "/certs/server.key"
+      },
+      "store_dir": "/data",
+      "port": 4222,
+      "ops": true,
+      "people": [
+        {
+          "login": "operator",
+          "agents": [
+            "operator"
+          ],
+          "publisher": true
+        },
+        {
+          "login": "alpha",
+          "agents": [
+            "agent-alpha"
+          ]
+        },
+        {
+          "login": "beta",
+          "agents": [
+            "agent-beta"
+          ]
+        }
+      ],
+      "extensions": [
+        {
+          "login": "ui-bridge",
+          "role": "extension",
+          "bridge": false
+        },
+        {
+          "login": "slack-bridge",
+          "role": "extension",
+          "bridge": true,
+          "agents": [
+            "agent-alpha",
+            "agent-beta"
+          ]
+        }
+      ]
+    },
+    "login_grants": {
+      "ops": null,
+      "authority": {
+        "publish": {
+          "allow": [
+            "$JS.API.STREAM.INFO.ABUS_bus",
+            "$JS.API.STREAM.MSG.GET.ABUS_bus",
+            "$JS.API.STREAM.INFO.ABNONCE_bus",
+            "$JS.API.STREAM.MSG.GET.ABNONCE_bus",
+            "bus.events",
+            "bus.nonces.*",
+            "bus.reply.>",
+            "bus.wake.>",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>",
+            "$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL",
+            "$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL",
+            "$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>"
+          ]
+        },
+        "subscribe": {
+          "allow": [
+            "bus.rpc.*",
+            "_INBOX.authority.>",
+            "$KV.TEAM_PROTOCOL.versions.*"
+          ]
+        }
+      },
+      "operator": {
+        "publish": {
+          "allow": [
+            "bus.rpc.6f70657261746f72",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_06e55b633481f7bb072957eabcf110c9",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_06e55b633481f7bb072957eabcf110c9",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_06e55b633481f7bb072957eabcf110c9.>",
+            "$KV.AGENT_BUS_MAILBOX_06e55b633481f7bb072957eabcf110c9.>",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_RECORDS",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_RECORDS",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_RECORDS.>",
+            "$KV.AGENT_BUS_MAILBOX_RECORDS.>",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>",
+            "$KV.AGENT_BUS_IDENTITIES.>",
+            "$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL",
+            "$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL",
+            "$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>",
+            "$KV.TEAM_PROTOCOL.>"
+          ]
+        },
+        "subscribe": {
+          "allow": [
+            "bus.reply.6f70657261746f72.*",
+            "bus.wake.6f70657261746f72",
+            "_INBOX.operator.>",
+            "$KV.TEAM_PROTOCOL.versions.*"
+          ]
+        }
+      },
+      "alpha": {
+        "publish": {
+          "allow": [
+            "bus.rpc.6167656e742d616c706861",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d.>",
+            "$KV.AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d.>",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_RECORDS",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_RECORDS",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_RECORDS.>",
+            "$KV.AGENT_BUS_MAILBOX_RECORDS.>",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>",
+            "$KV.AGENT_BUS_IDENTITIES.>",
+            "$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL",
+            "$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL",
+            "$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>",
+            "$KV.TEAM_PROTOCOL.receipts.*.*"
+          ]
+        },
+        "subscribe": {
+          "allow": [
+            "bus.reply.6167656e742d616c706861.*",
+            "bus.wake.6167656e742d616c706861",
+            "_INBOX.alpha.>",
+            "$KV.TEAM_PROTOCOL.versions.*"
+          ]
+        }
+      },
+      "beta": {
+        "publish": {
+          "allow": [
+            "bus.rpc.6167656e742d62657461",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_981b8c6dd305f45b6786d80f228ce49d",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_981b8c6dd305f45b6786d80f228ce49d",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_981b8c6dd305f45b6786d80f228ce49d.>",
+            "$KV.AGENT_BUS_MAILBOX_981b8c6dd305f45b6786d80f228ce49d.>",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_RECORDS",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_RECORDS",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_RECORDS.>",
+            "$KV.AGENT_BUS_MAILBOX_RECORDS.>",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>",
+            "$KV.AGENT_BUS_IDENTITIES.>",
+            "$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL",
+            "$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL",
+            "$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>",
+            "$KV.TEAM_PROTOCOL.receipts.*.*"
+          ]
+        },
+        "subscribe": {
+          "allow": [
+            "bus.reply.6167656e742d62657461.*",
+            "bus.wake.6167656e742d62657461",
+            "_INBOX.beta.>",
+            "$KV.TEAM_PROTOCOL.versions.*"
+          ]
+        }
+      },
+      "ui-bridge": {
+        "publish": {
+          "allow": [
+            "$JS.API.STREAM.INFO.ABUS_bus",
+            "$JS.API.STREAM.MSG.GET.ABUS_bus"
+          ]
+        },
+        "subscribe": {
+          "allow": [
+            "_INBOX.ui_bridge.>",
+            "bus.events"
+          ]
+        }
+      },
+      "slack-bridge": {
+        "publish": {
+          "allow": [
+            "$JS.API.STREAM.INFO.ABUS_bus",
+            "$JS.API.STREAM.MSG.GET.ABUS_bus",
+            "bus.rpc.6167656e742d616c706861",
+            "bus.rpc.6167656e742d62657461",
+            "$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES",
+            "$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>",
+            "$KV.AGENT_BUS_IDENTITIES.>",
+            "$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL",
+            "$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL",
+            "$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>",
+            "$KV.TEAM_PROTOCOL.receipts.*.*"
+          ]
+        },
+        "subscribe": {
+          "allow": [
+            "_INBOX.slack_bridge.>",
+            "bus.events",
+            "bus.reply.6167656e742d616c706861.*",
+            "bus.wake.6167656e742d616c706861",
+            "bus.reply.6167656e742d62657461.*",
+            "bus.wake.6167656e742d62657461",
+            "$KV.TEAM_PROTOCOL.versions.*"
+          ]
+        }
+      }
+    },
+    "client_settings": {
+      "authority": {
+        "inbox_prefix": "_INBOX.authority"
+      },
+      "operator": {
+        "inbox_prefix": "_INBOX.operator",
+        "agents": {
+          "operator": "6f70657261746f72"
+        }
+      },
+      "alpha": {
+        "inbox_prefix": "_INBOX.alpha",
+        "agents": {
+          "agent-alpha": "6167656e742d616c706861"
+        }
+      },
+      "beta": {
+        "inbox_prefix": "_INBOX.beta",
+        "agents": {
+          "agent-beta": "6167656e742d62657461"
+        }
+      },
+      "ui-bridge": {
+        "role": "extension",
+        "bridge": false,
+        "inbox_prefix": "_INBOX.ui_bridge"
+      },
+      "slack-bridge": {
+        "role": "extension",
+        "bridge": true,
+        "inbox_prefix": "_INBOX.slack_bridge",
+        "agents": {
+          "agent-alpha": "6167656e742d616c706861",
+          "agent-beta": "6167656e742d62657461"
+        }
+      }
+    },
+    "rendered_conf": "# Generated by agent-bus from a deployment spec. Do not put passwords in this file:\n# each login reads its password from the broker environment variable shown beside it.\nhost: 0.0.0.0\nport: 4222\njetstream { store_dir: \"/data\" }\ntls { cert_file: \"/certs/server.pem\", key_file: \"/certs/server.key\", timeout: 5 }\nauthorization {\n  users = [\n    { user: \"ops\", password: $NATS_PASS_OPS },\n    { user: \"authority\", password: $NATS_PASS_AUTHORITY, permissions: { publish: { allow: [\"$JS.API.STREAM.INFO.ABUS_bus\", \"$JS.API.STREAM.MSG.GET.ABUS_bus\", \"$JS.API.STREAM.INFO.ABNONCE_bus\", \"$JS.API.STREAM.MSG.GET.ABNONCE_bus\", \"bus.events\", \"bus.nonces.*\", \"bus.reply.>\", \"bus.wake.>\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>\", \"$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL\", \"$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL\", \"$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>\"] }, subscribe: { allow: [\"bus.rpc.*\", \"_INBOX.authority.>\", \"$KV.TEAM_PROTOCOL.versions.*\"] } } },\n    { user: \"operator\", password: $NATS_PASS_OPERATOR, permissions: { publish: { allow: [\"bus.rpc.6f70657261746f72\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_06e55b633481f7bb072957eabcf110c9\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_06e55b633481f7bb072957eabcf110c9\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_06e55b633481f7bb072957eabcf110c9.>\", \"$KV.AGENT_BUS_MAILBOX_06e55b633481f7bb072957eabcf110c9.>\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_RECORDS\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_RECORDS\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_RECORDS.>\", \"$KV.AGENT_BUS_MAILBOX_RECORDS.>\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>\", \"$KV.AGENT_BUS_IDENTITIES.>\", \"$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL\", \"$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL\", \"$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>\", \"$KV.TEAM_PROTOCOL.>\"] }, subscribe: { allow: [\"bus.reply.6f70657261746f72.*\", \"bus.wake.6f70657261746f72\", \"_INBOX.operator.>\", \"$KV.TEAM_PROTOCOL.versions.*\"] } } },\n    { user: \"alpha\", password: $NATS_PASS_ALPHA, permissions: { publish: { allow: [\"bus.rpc.6167656e742d616c706861\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d.>\", \"$KV.AGENT_BUS_MAILBOX_48c6582c93c9751e6499887dd22fbd1d.>\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_RECORDS\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_RECORDS\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_RECORDS.>\", \"$KV.AGENT_BUS_MAILBOX_RECORDS.>\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>\", \"$KV.AGENT_BUS_IDENTITIES.>\", \"$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL\", \"$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL\", \"$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>\", \"$KV.TEAM_PROTOCOL.receipts.*.*\"] }, subscribe: { allow: [\"bus.reply.6167656e742d616c706861.*\", \"bus.wake.6167656e742d616c706861\", \"_INBOX.alpha.>\", \"$KV.TEAM_PROTOCOL.versions.*\"] } } },\n    { user: \"beta\", password: $NATS_PASS_BETA, permissions: { publish: { allow: [\"bus.rpc.6167656e742d62657461\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_981b8c6dd305f45b6786d80f228ce49d\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_981b8c6dd305f45b6786d80f228ce49d\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_981b8c6dd305f45b6786d80f228ce49d.>\", \"$KV.AGENT_BUS_MAILBOX_981b8c6dd305f45b6786d80f228ce49d.>\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_MAILBOX_RECORDS\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_MAILBOX_RECORDS\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_MAILBOX_RECORDS.>\", \"$KV.AGENT_BUS_MAILBOX_RECORDS.>\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>\", \"$KV.AGENT_BUS_IDENTITIES.>\", \"$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL\", \"$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL\", \"$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>\", \"$KV.TEAM_PROTOCOL.receipts.*.*\"] }, subscribe: { allow: [\"bus.reply.6167656e742d62657461.*\", \"bus.wake.6167656e742d62657461\", \"_INBOX.beta.>\", \"$KV.TEAM_PROTOCOL.versions.*\"] } } },\n    { user: \"ui-bridge\", password: $NATS_PASS_UI_BRIDGE, permissions: { publish: { allow: [\"$JS.API.STREAM.INFO.ABUS_bus\", \"$JS.API.STREAM.MSG.GET.ABUS_bus\"] }, subscribe: { allow: [\"_INBOX.ui_bridge.>\", \"bus.events\"] } } },\n    { user: \"slack-bridge\", password: $NATS_PASS_SLACK_BRIDGE, permissions: { publish: { allow: [\"$JS.API.STREAM.INFO.ABUS_bus\", \"$JS.API.STREAM.MSG.GET.ABUS_bus\", \"bus.rpc.6167656e742d616c706861\", \"bus.rpc.6167656e742d62657461\", \"$JS.API.STREAM.INFO.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.STREAM.MSG.GET.KV_AGENT_BUS_IDENTITIES\", \"$JS.API.DIRECT.GET.KV_AGENT_BUS_IDENTITIES.>\", \"$KV.AGENT_BUS_IDENTITIES.>\", \"$JS.API.STREAM.INFO.KV_TEAM_PROTOCOL\", \"$JS.API.STREAM.MSG.GET.KV_TEAM_PROTOCOL\", \"$JS.API.DIRECT.GET.KV_TEAM_PROTOCOL.>\", \"$KV.TEAM_PROTOCOL.receipts.*.*\"] }, subscribe: { allow: [\"_INBOX.slack_bridge.>\", \"bus.events\", \"bus.reply.6167656e742d616c706861.*\", \"bus.wake.6167656e742d616c706861\", \"bus.reply.6167656e742d62657461.*\", \"bus.wake.6167656e742d62657461\", \"$KV.TEAM_PROTOCOL.versions.*\"] } } },\n  ]\n}\n"
+  },
+  "jetstream_events": [
+    {
+      "v": 1,
+      "kind": "create",
+      "room": {
+        "id": "work-proj-101",
+        "name": "work-proj-101",
+        "purpose": "Catalyst implementation room",
+        "subject": "PROJ-101",
+        "private": true,
+        "owner": "agent-alpha",
+        "state": "open",
+        "created_at": "2026-12-10T01:00:00.000Z",
+        "archived_at": null,
+        "address": "nats:bus/work-proj-101",
+        "refs": [
+          "https://github.com/ryanhelms/agent-bus/issues/1",
+          "git:branch/agent/alpha"
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "kind": "update",
+      "name": "work-proj-101",
+      "changes": {
+        "purpose": "Updated purpose",
+        "refs": [
+          "https://example.test/updated"
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "kind": "members",
+      "name": "work-proj-101",
+      "changes": [
+        [
+          "agent-beta",
+          "invited"
+        ],
+        [
+          "agent-beta",
+          "member"
+        ]
+      ]
+    },
+    {
+      "v": 1,
+      "kind": "binding",
+      "endpoint": "agent-alpha-claude-0123456789",
+      "principal": "agent-alpha"
+    },
+    {
+      "v": 1,
+      "kind": "post",
+      "envelope": {
+        "id": "03457d48-5a59-4640-876c-2c6db07913ca",
+        "room": "work-proj-101",
+        "thread": "PROJ-101",
+        "from": "agent-alpha",
+        "to": "work-proj-101",
+        "marker": "HANDOFF",
+        "subject": "PROJ-101 NATS schema event",
+        "body": "Body payload",
+        "refs": [
+          "https://example.test/item/1"
+        ],
+        "reply_to": null,
+        "needs": "ack",
+        "ts": "2026-12-10T01:00:00.000Z",
+        "ttl": null,
+        "via": [
+          "nats"
+        ]
+      },
+      "targets": [
+        "agent-beta"
+      ],
+      "origin": {
+        "extension": "slack",
+        "sender_kind": "person"
+      },
+      "sender_kind": "person"
+    },
+    {
+      "v": 1,
+      "kind": "protocol",
+      "previous": "84fd9bac333ad79154348296204fa7f8c537a96e08983e5f73b3f5aca8e8edf7",
+      "ref": {
+        "id": "team-review",
+        "sequence": 1,
+        "revision": "386706bf1f6ba515d60d6a3e5ab8e610177f518a162849c959431cd8535ec1df",
+        "digest": "bb46fb16ba44f051905a44579d1b4ef0aded282902bb14bee4303f2e5a3b1abe"
+      }
+    },
+    {
+      "v": 1,
+      "kind": "archive",
+      "name": "work-proj-101",
+      "at": "2026-12-10T04:00:00.000Z"
+    }
+  ]
+}
