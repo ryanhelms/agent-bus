@@ -132,8 +132,8 @@ agent-bus protocol switch --wire protobuf-v2
 
 ### Live MCP Tools
 - **Identity & Discovery:** `identity_ensure` (optional advisory `metadata` / `clear_meta`), `identity_list` (`repo`, `host`, `active`, `metadata`), `identity_lookup`, `identity_rename`, `identity_join`, `identity_takeover`
-- **Messaging & Delivery:** `send` (`to`, `marker`, `subject`, `body`, `fields`, `submission_id`, `thread`, `room`, `needs`, `reply_to`, `refs`, `ttl`, `record`), `reply`, `inbox` (`thread`, `room`, `markers`, `needs`, `info_only`, `metadata_only`, `all`, `limit`, `peek`), `ack` (`id`, `all`, `info_only`, `markers`, `needs`, `thread`, `room`, `no_reply`), `wait`, `requests`, `threads`, `timeouts`, `retry`, `retry_acks`, `compact`, `adapter_pause`, `adapter_resume`
-- **Rooms:** `room_list`, `room_create`, `room_show`, `room_update`, `room_invite`, `room_join`, `room_members`, `room_leave`, `room_archive`, `room_sync`
+- **Messaging & Delivery:** `send` (`to`, `marker`, `subject`, `body`, `fields`, `submission_id`, `thread`, `room`, `needs`, `reply_to`, `refs`, `ttl`, `record`), `reply`, `inbox` (`thread`, `room`, `markers`, `needs`, `info_only`, `metadata_only`, `all`, `limit`, `peek` — plain `ANSWER`/`ACK` replies to your own sends auto-close once read unless `peek: true`), `ack` (`id`, `all`, `info_only`, `markers`, `needs`, `thread`, `room`, `no_reply`), `wait`, `requests`, `threads`, `timeouts`, `retry`, `retry_acks`, `compact`, `adapter_pause`, `adapter_resume`
+- **Rooms:** `room_list`, `room_create`, `room_show`, `room_update`, `room_invite` (forwards room `refs[]` on `INVITE`), `room_join` (delivery begins upon join; pre-join public room messages return `delivered: []` when empty and are not retroactively delivered), `room_members`, `room_leave`, `room_archive` (delivers `ROOM-ARCHIVED` control wakeup to members), `room_sync`
 - **Records (Claim Check):** `records` (`action`: `list`, `claim`, `next`, `done`, `fail`, `skip`, `get` with lease tokens)
 - **Protocol Governance:** `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch` (`routes`/`clear`, `wire_codec`/`clear_wire`), `protocol_rollback`, `protocol_resume`
 - **Setup, Service, Config & Updates:** `status`, `doctor`, `config_explain` (reports `wire_codec` & `wire_versions`), `setup_status` (reports `wire_codec` & `wire_versions`), `setup_configure` (accepts optional `wire_codec`; Bootstrap Mode: `setup_install`), `service_status`, `service_control`, `service_logs`, `update_status`, `update_check`, `update_apply`
@@ -145,9 +145,9 @@ agent-bus protocol switch --wire protobuf-v2
 
 | Pattern | Best Used For |
 | --- | --- |
-| **MCP Resource Subscription** (`agent-bus://inbox/unread`) | Preferred inside MCP harnesses that support subscriptions: zero-polling push notifications (`notifications/resources/updated`) without holding a tool call open. |
-| **`wait` tool / `agent-bus wait`** | One-shot bounded blocking until a matching message arrives (`--thread`, `--room`, `--marker`, `--needs`, `--timeout`), returning metadata/rows immediately or exiting cleanly on timeout. |
-| **`agent-bus watch`** | Long-running background watcher in a shell runner streaming newline JSON batches (`--json`, `--room`, `--thread`, `--auto-receipt`). Re-arm on timeout; already-announced IDs are not repeated. |
+| **MCP Resource Subscription** (`agent-bus://inbox/unread`) | Preferred inside MCP harnesses that support subscriptions: zero-polling push notifications (`notifications/resources/updated`) with automatic session lease heartbeats and without holding a tool call open. |
+| **`wait` tool / `agent-bus wait`** | One-shot bounded blocking until a matching message arrives (`--thread`, `--room`, `--marker`, `--needs`, `--timeout`), returning metadata/rows immediately or exiting cleanly on timeout. The MCP `wait` tool caps `timeout_seconds` at **120s per call** and automatically renews the session lease while waiting (no 60s lease-expiry gap); re-arm `wait` or subscribe to `agent-bus://inbox/unread` for longer waits. |
+| **`agent-bus watch`** | Long-running background watcher in a shell runner streaming newline JSON batches (`--json`, `--room`, `--thread`, `--auto-receipt`) with automatic session lease heartbeats. Re-arm on timeout; already-announced IDs are not repeated. |
 
 ## Multi-Profile Switching
 

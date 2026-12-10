@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ryanhelms/agent-bus/internal/bus"
@@ -306,7 +307,8 @@ func formatInboxLines(rows []map[string]any) string {
 }
 
 func cmdInbox(ctx context.Context, rt *Runtime, flags ParsedFlags) error {
-	bc, err := rt.openBus(ctx, flags, true, true, false)
+	readOnly := flags.Bool("peek") || flags.Bool("metadata-only") || flags.Bool("all") || flags.Bool("include-handled")
+	bc, err := rt.openBus(ctx, flags, readOnly, true, false)
 	if err != nil {
 		return err
 	}
@@ -373,33 +375,74 @@ func cmdWait(ctx context.Context, rt *Runtime, flags ParsedFlags) (int, error) {
 		markersList = append(markersList, strings.ToUpper(m))
 	}
 
+	var roomPtr *string
+	if rm := flags.Str("room"); rm != "" {
+		roomPtr = &rm
+	}
+
 	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
-	for {
-		_, rows, err := bc.Inbox(ctx, bus.InboxOptions{
+	var gotItems []router.InboxItem
+	var errMu sync.Mutex
+	var lastErr error
+	_, watchErr := bus.WatchInbox(ctx, bc.Router, bus.WatchOptions{
+		Filter: router.ReceiveFilter{
 			Thread:         flags.Str("thread"),
-			Room:           flags.Str("room"),
+			Room:           roomPtr,
 			Markers:        markersList,
 			Needs:          needs,
 			IncludeHandled: flags.Bool("include-handled"),
-			Peek:           flags.Bool("peek"),
-		})
-		if err != nil {
-			return buserr.Classify(err).CLIExit, err
-		}
-		if len(rows) > 0 {
-			rt.print(flags, rows, formatInboxLines(rows))
-			return ExitOK, nil
-		}
-		if timeoutSec == 0 || !time.Now().Before(deadline) {
-			rt.print(flags, []map[string]any{}, "timeout: no matching messages")
-			return ExitTimeout, nil
-		}
-		select {
-		case <-ctx.Done():
-			return ExitTimeout, ctx.Err()
-		case <-time.After(150 * time.Millisecond):
-		}
+			DryRun:         true,
+		},
+		Once:     true,
+		Deadline: deadline,
+		Interval: 150 * time.Millisecond,
+		OnBatch: func(items []router.InboxItem) {
+			if len(gotItems) == 0 && len(items) > 0 {
+				gotItems = items
+			}
+		},
+		OnError: func(e error) {
+			if e != nil {
+				errMu.Lock()
+				lastErr = e
+				errMu.Unlock()
+			}
+		},
+	})
+	if watchErr != nil {
+		return buserr.Classify(watchErr).CLIExit, watchErr
 	}
+	if len(gotItems) > 0 {
+		rows := make([]map[string]any, 0, len(gotItems))
+		for _, m := range gotItems {
+			if m.Envelope == nil {
+				continue
+			}
+			b, _ := json.Marshal(m.Envelope)
+			var row map[string]any
+			_ = json.Unmarshal(b, &row)
+			kind := m.Kind
+			if kind == "" {
+				kind = "agent"
+			}
+			row["adapter"] = m.Adapter
+			row["cursor"] = m.Cursor
+			row["held"] = m.Held
+			row["handled"] = m.Handled
+			row["kind"] = kind
+			rows = append(rows, row)
+		}
+		rt.print(flags, rows, formatInboxLines(rows))
+		return ExitOK, nil
+	}
+	errMu.Lock()
+	surfacedErr := lastErr
+	errMu.Unlock()
+	if surfacedErr != nil {
+		return buserr.Classify(surfacedErr).CLIExit, surfacedErr
+	}
+	rt.print(flags, []map[string]any{}, "timeout: no matching messages")
+	return ExitTimeout, nil
 }
 
 func cmdWatch(ctx context.Context, rt *Runtime, flags ParsedFlags) (int, error) {

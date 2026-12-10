@@ -798,7 +798,7 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 
 	reg.Register(ToolDef{
 		Name:        "send",
-		Description: "Send through the configured routes. To answer a message, prefer reply. A submission ID is optional: give one, and reuse it, to make a retry of the same message safe.",
+		Description: "Send through the configured routes. To answer a message, prefer reply. Room broadcasts deliver only to currently joined members (returning delivered: [] if no other members have joined yet; pre-join messages are not retroactively delivered on room_join). A submission ID is optional: give one, and reuse it, to make a retry of the same message safe.",
 		InputSchema: objSchema(map[string]any{
 			"to":            strProp("Recipient agent id, role name, or room name."),
 			"marker":        strProp("Uppercase message marker (e.g. PROGRESS, QUESTION, HANDOFF)."),
@@ -1154,7 +1154,7 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 	})
 	reg.Register(ToolDef{
 		Name:        "room_join",
-		Description: "Join a room as the configured identity.",
+		Description: "Join an open room as the configured identity. Delivery starts from join onward; messages posted before joining are not retroactively delivered.",
 		InputSchema: objSchema(map[string]any{"room": strProp("Room name to join.")}, "room"),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			bc, err := openBus(ctx, env)
@@ -1197,7 +1197,7 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 	})
 	reg.Register(ToolDef{
 		Name:        "room_archive",
-		Description: "Archive a room as its owner or administrator.",
+		Description: "Archive a room as its owner or administrator and deliver a ROOM-ARCHIVED notice to current members.",
 		InputSchema: objSchema(map[string]any{"room": strProp("Room name to archive.")}, "room"),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			bc, err := openBus(ctx, env)

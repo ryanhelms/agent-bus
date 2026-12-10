@@ -26,9 +26,11 @@ function record(line) {
 
 function finish() {
   if (antigravityMode) {
-    process.stdout.write(
-      `${JSON.stringify({ decision: "continue", systemMessage: lines.join("\n") })}\n`,
-    );
+    const message = lines.join("\n").trim();
+    const payload = message
+      ? { injectSteps: [{ systemMessage: { systemMessage: message } }] }
+      : {};
+    process.stdout.write(`${JSON.stringify(payload)}\n`);
   }
 }
 

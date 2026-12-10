@@ -91,6 +91,7 @@ type EnsureOptions struct {
 	Registry        map[string]any
 	Directory       Directory
 	State           state.Store
+	LeaseTTLMS      int64        // optional override for session lease TTL in ms (default DefaultLeaseTTLMS)
 	Now             func() int64 // epoch ms
 }
 
@@ -123,10 +124,12 @@ type Session struct {
 	sessionPub string
 	cert       Cert
 	endorse    string
+	leaseTTLMS int64
 	now        func() int64
 
-	mu   sync.RWMutex
-	rows map[string]*DirRow // indexed by cert session id (hex) and address
+	leaseMu sync.Mutex
+	mu      sync.RWMutex
+	rows    map[string]*DirRow // indexed by cert session id (hex) and address
 }
 
 type localDeviceKey struct {
@@ -216,6 +219,11 @@ func EnsureIdentity(ctx context.Context, opts EnsureOptions) (*Session, error) {
 		return nil, err
 	}
 
+	ttlMS := opts.LeaseTTLMS
+	if ttlMS <= 0 {
+		ttlMS = DefaultLeaseTTLMS
+	}
+
 	sess := &Session{
 		ID:         sessID,
 		Host:       host,
@@ -234,6 +242,7 @@ func EnsureIdentity(ctx context.Context, opts EnsureOptions) (*Session, error) {
 		sessionPub: bind.Cert.Session,
 		cert:       bind.Cert,
 		endorse:    bind.Endorsement,
+		leaseTTLMS: ttlMS,
 		now:        nowFn,
 		rows:       make(map[string]*DirRow),
 	}
@@ -342,7 +351,7 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 			}
 		}
 
-		s.LeaseUntil = now + DefaultLeaseTTLMS
+		s.LeaseUntil = now + s.leaseTTL()
 		data := SessionData{
 			ID:         s.ID,
 			Address:    s.Address,
@@ -397,27 +406,67 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 	return nil
 }
 
+// LeaseTTL returns the session's configured lease duration.
+func (s *Session) LeaseTTL() time.Duration {
+	return time.Duration(s.leaseTTL()) * time.Millisecond
+}
+
+func (s *Session) leaseTTL() int64 {
+	if s != nil && s.leaseTTLMS > 0 {
+		return s.leaseTTLMS
+	}
+	return DefaultLeaseTTLMS
+}
+
+// LeaseRemaining returns the remaining lifetime on the current session lease.
+func (s *Session) LeaseRemaining() time.Duration {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	until := s.LeaseUntil
+	s.mu.RUnlock()
+	rem := until - s.now()
+	if rem <= 0 {
+		return 0
+	}
+	return time.Duration(rem) * time.Millisecond
+}
+
+// RenewLease extends this session's writable lease in the directory safely across concurrent callers.
+func (s *Session) RenewLease(ctx context.Context) error {
+	if s == nil || s.dir == nil {
+		return nil
+	}
+	return s.Refresh(ctx, true)
+}
+
 // Refresh reloads verified sessions from Directory and optionally validates/extends lease.
 func (s *Session) Refresh(ctx context.Context, write bool) error {
 	if write {
+		s.leaseMu.Lock()
+		defer s.leaseMu.Unlock()
 		if s.NeedsName {
 			return errors.New("name_required", "duplicate session alias requires --rename")
 		}
 		now := s.now()
 		var blockedErr error
+		var nextUntil int64
 		_, err := s.dir.Change(ctx, "sessions."+s.ID, func(cur map[string]any) (map[string]any, any, error) {
 			if cur != nil {
 				var curRow DirRow
 				raw, _ := json.Marshal(cur)
 				if json.Unmarshal(raw, &curRow) == nil {
 					if curRow.Data.Lease.Owner != "" && curRow.Data.Lease.Owner != s.LeaseOwner && curRow.Data.Lease.Until > now {
+						s.mu.Lock()
 						s.Writable = false
+						s.mu.Unlock()
 						blockedErr = errors.New("lease_held", "session lease held by another client")
 						return nil, nil, nil
 					}
 				}
 			}
-			s.LeaseUntil = now + DefaultLeaseTTLMS
+			nextUntil = now + s.leaseTTL()
 			data := SessionData{
 				ID:         s.ID,
 				Address:    s.Address,
@@ -432,7 +481,7 @@ func (s *Session) Refresh(ctx context.Context, write bool) error {
 				Metadata:   s.Metadata,
 				Lease: Lease{
 					Owner: s.LeaseOwner,
-					Until: s.LeaseUntil,
+					Until: nextUntil,
 				},
 			}
 			sig, _ := signTuple(s.sessionKey, []any{DirRowTag, map[string]any{
@@ -453,6 +502,10 @@ func (s *Session) Refresh(ctx context.Context, write bool) error {
 		if blockedErr != nil {
 			return blockedErr
 		}
+		s.mu.Lock()
+		s.LeaseUntil = nextUntil
+		s.Writable = true
+		s.mu.Unlock()
 	}
 	reloaded, err := loadVerifiedRows(ctx, s.dir)
 	if err != nil {

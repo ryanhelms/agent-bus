@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ryanhelms/agent-bus/internal/adapters"
@@ -481,13 +482,13 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 	// ---- Blocking Wakeup & Delivery Recovery ----
 	reg.Register(ToolDef{
 		Name:        "wait",
-		Description: "Block up to timeout_seconds until one matching unread message arrives and return metadata only (without body). Returns timed_out=true cleanly on timeout.",
+		Description: "Block up to timeout_seconds (capped at 120s per call; session lease is automatically renewed while waiting) until one matching unread message arrives and return metadata only (without body). Re-arm wait or subscribe to agent-bus://inbox/unread for longer waits. Returns timed_out=true cleanly on timeout.",
 		InputSchema: objSchema(map[string]any{
 			"timeout_seconds": map[string]any{
 				"type":        "integer",
 				"minimum":     0,
 				"maximum":     120,
-				"description": "Maximum seconds to wait for a matching message (default 30, max 120).",
+				"description": "Maximum seconds to wait for a matching message (default 30, capped at 120 per call; re-arm for longer waits).",
 			},
 			"room":    strProp("Filter messages by room name.", map[string]any{"minLength": 1, "maxLength": 128}),
 			"thread":  strProp("Filter messages by thread identifier.", map[string]any{"minLength": 1, "maxLength": 200}),
@@ -534,6 +535,8 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 
 			deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
 			var matched map[string]any
+			var errMu sync.Mutex
+			var fatalErr error
 			_, err = bus.WatchInbox(ctx, bc.Router, bus.WatchOptions{
 				Filter: router.ReceiveFilter{
 					Thread:  strVal(args["thread"]),
@@ -554,11 +557,24 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 						}
 					}
 				},
+				OnError: func(e error) {
+					if e != nil && (buserr.HasCode(e, "identity") || buserr.HasCode(e, "lease_held")) {
+						errMu.Lock()
+						fatalErr = e
+						errMu.Unlock()
+					}
+				},
 			})
 			if err != nil {
 				return nil, false, err
 			}
 			if matched == nil {
+				errMu.Lock()
+				surfacedErr := fatalErr
+				errMu.Unlock()
+				if surfacedErr != nil {
+					return nil, false, surfacedErr
+				}
 				return map[string]any{"timed_out": true, "message": nil}, false, nil
 			}
 			return map[string]any{"timed_out": false, "message": matched}, false, nil

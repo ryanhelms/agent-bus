@@ -128,7 +128,46 @@ type InboxOptions struct {
 	Limit          int
 }
 
+// sentMessageIDs gathers IDs of messages sent by this identity from both local outbox state and adapter outbox history.
+func (c *Context) sentMessageIDs(ctx context.Context) map[string]struct{} {
+	ids := map[string]struct{}{}
+	if c.Router == nil || c.Router.Self == "" {
+		return ids
+	}
+	if c.State != nil {
+		if savedList, err := c.State.Outbox(c.Router.Self).List(ctx); err == nil {
+			for _, saved := range savedList {
+				if e := decodeOutboxEnvelope(saved); e != nil && e.ID != "" {
+					ids[e.ID] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, ad := range c.Adapters {
+		if ad == nil {
+			continue
+		}
+		if c.State != nil {
+			if paused, _ := c.State.IsPaused(ctx, ad.Name()); paused {
+				continue
+			}
+		}
+		hist, err := ad.History(ctx, adapters.HistoryFilter{Address: c.AddressFor(c.Endpoint, ad), Box: "outbox"})
+		if err != nil {
+			continue
+		}
+		for _, item := range hist {
+			if item.Envelope != nil && item.Envelope.ID != "" && item.Envelope.From == c.Router.Self {
+				ids[item.Envelope.ID] = struct{}{}
+			}
+		}
+	}
+	return ids
+}
+
 // Inbox reads and classifies messages without code duplication between CLI and MCP.
+// Plain ANSWER/ACK replies to messages sent by this identity are auto-closed once read
+// unless Peek, IncludeHandled, or MetadataOnly is set.
 func (c *Context) Inbox(ctx context.Context, opts InboxOptions) (*router.ReceiveResult, []map[string]any, error) {
 	if c.Router == nil {
 		return nil, nil, buserr.New("bad_config", "router not initialized")
@@ -155,6 +194,67 @@ func (c *Context) Inbox(ctx context.Context, opts InboxOptions) (*router.Receive
 	if opts.MetadataOnly {
 		return rcv, router.WaitMetadata(rcv.Messages), nil
 	}
+
+	replyIDs := map[string]bool{}
+	closedIDs := map[string]bool{}
+	if len(rcv.Messages) > 0 {
+		sentIDs := c.sentMessageIDs(ctx)
+		var closingItems []router.InboxItem
+		var closingEnvs []*envelope.Envelope
+		byID := map[string]router.InboxItem{}
+		for _, m := range rcv.Messages {
+			e := m.Envelope
+			if e == nil {
+				continue
+			}
+			isOwnReply := m.Kind != "person" &&
+				e.Needs == "none" &&
+				e.ReplyTo != nil &&
+				*e.ReplyTo != "" &&
+				(e.Marker == "ANSWER" || e.Marker == "ACK")
+			if isOwnReply {
+				if _, own := sentIDs[*e.ReplyTo]; own {
+					replyIDs[e.ID] = true
+					if !opts.Peek && !opts.IncludeHandled && !m.Handled {
+						closingItems = append(closingItems, m)
+						closingEnvs = append(closingEnvs, e)
+						byID[e.ID] = m
+					}
+				}
+			}
+		}
+		if len(closingItems) > 0 {
+			closeWork := func(held []*envelope.Envelope) error {
+				heldItems := make([]router.InboxItem, 0, len(held))
+				for _, he := range held {
+					if it, ok := byID[he.ID]; ok {
+						heldItems = append(heldItems, it)
+					}
+				}
+				if len(heldItems) == 0 {
+					return nil
+				}
+				if err := c.Router.MarkHandled(ctx, heldItems, "ack"); err != nil {
+					return err
+				}
+				for _, it := range heldItems {
+					closedIDs[it.Envelope.ID] = true
+				}
+				return nil
+			}
+			if c.Identity != nil {
+				_ = c.Identity.WithAckClaims(ctx, closingEnvs, closeWork)
+			} else {
+				_ = closeWork(closingEnvs)
+			}
+			for i := range rcv.Messages {
+				if rcv.Messages[i].Envelope != nil && closedIDs[rcv.Messages[i].Envelope.ID] {
+					rcv.Messages[i].Handled = true
+				}
+			}
+		}
+	}
+
 	rows := make([]map[string]any, 0, len(rcv.Messages))
 	for _, m := range rcv.Messages {
 		if m.Envelope == nil {
@@ -172,6 +272,10 @@ func (c *Context) Inbox(ctx context.Context, opts InboxOptions) (*router.Receive
 		row["held"] = m.Held
 		row["handled"] = m.Handled
 		row["kind"] = kind
+		if replyIDs[m.Envelope.ID] {
+			row["class"] = "reply"
+			row["closed"] = closedIDs[m.Envelope.ID]
+		}
 		rows = append(rows, row)
 	}
 	return rcv, rows, nil

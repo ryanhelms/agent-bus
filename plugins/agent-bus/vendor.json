@@ -3,6 +3,7 @@
   "enabled": true,
   "test": "node --check scripts/locate-binary.mjs && node --check scripts/detect-state.mjs && node --check scripts/bootstrap.mjs && node --check scripts/mcp-launch.mjs && node --check hooks/session-start.mjs && node --check hooks/pre-compact.mjs",
   "output": [
+    "plugin.json",
     ".claude-plugin",
     ".codex-plugin",
     ".antigravity-plugin",

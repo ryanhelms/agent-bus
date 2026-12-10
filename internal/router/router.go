@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -372,7 +373,7 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		return nil, errors.New("identity", fmt.Sprintf("router is bound to %s, not %s", r.Self, sender))
 	}
 	to := r.resolveTarget(req.To)
-	if !req.Enroll && !r.maySend(sender, req.Marker) {
+	if !req.Enroll && !(req.System && markers.Contains(markers.ControlMarkers, req.Marker)) && !r.maySend(sender, req.Marker) {
 		return nil, errors.New("not_allowed", fmt.Sprintf("%s may not send %s", sender, req.Marker))
 	}
 	if req.Enroll && !req.EnrollAuto && req.Marker == "ENROLL-GRANT" && !r.IsApproverFor(sender) {
@@ -519,10 +520,8 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 			}
 			// On idempotent retry after restart, reuse original committed envelope if present
 			sendEnv := env
-			if prevEnvRaw, ok := stored["envelope"].(map[string]any); ok {
-				if pe, ok := prevEnvRaw["envelope"].(*envelope.Envelope); ok && pe != nil {
-					sendEnv = pe
-				}
+			if pe := decodeStoredOutboxEnvelope(stored); pe != nil {
+				sendEnv = pe
 			}
 			rcp, sErr := ad.Send(ctx, sendEnv, adapters.SendOptions{Recipients: recipients, System: req.System})
 			if sErr != nil {
@@ -534,7 +533,13 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 				return nil, sErr
 			}
 			receipts = append(receipts, rcp)
-			return map[string]any{"ok": true, "id": rcp.ID, "ref": rcp.Ref}, nil
+			return map[string]any{
+				"ok":         true,
+				"id":         rcp.ID,
+				"ref":        rcp.Ref,
+				"recipients": slices.Clone(recipients),
+				"delivered":  slices.Clone(rcp.Delivered),
+			}, nil
 		})
 		_ = rec
 		if obErr != nil && len(receipts) == 0 && len(failures) == 1 && errors.HasCode(obErr, "network") {
@@ -574,6 +579,39 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 	}, nil
 }
 
+func decodeStoredOutboxEnvelope(stored map[string]any) *envelope.Envelope {
+	if stored == nil {
+		return nil
+	}
+	raw := stored["envelope"]
+	if raw == nil {
+		return nil
+	}
+	if pe, ok := raw.(*envelope.Envelope); ok {
+		return pe
+	}
+	if envObj, ok := raw.(map[string]any); ok {
+		if inner, has := envObj["envelope"]; has && inner != nil {
+			if pe, ok := inner.(*envelope.Envelope); ok {
+				return pe
+			}
+			if b, err := json.Marshal(inner); err == nil {
+				var e envelope.Envelope
+				if json.Unmarshal(b, &e) == nil && e.ID != "" {
+					return &e
+				}
+			}
+		}
+		if b, err := json.Marshal(envObj); err == nil {
+			var e envelope.Envelope
+			if json.Unmarshal(b, &e) == nil && e.ID != "" {
+				return &e
+			}
+		}
+	}
+	return nil
+}
+
 // RetrySubmission retries only failed/outstanding routes on a prior WAL outbox entry.
 func (r *Router) RetrySubmission(ctx context.Context, subKey string) (*SendResult, error) {
 	ob := r.State.Outbox(r.Self)
@@ -585,7 +623,7 @@ func (r *Router) RetrySubmission(ctx context.Context, subKey string) (*SendResul
 		return nil, errors.New("not_found", fmt.Sprintf("submission %s not found", subKey))
 	}
 	envObj, _ := stored["envelope"].(map[string]any)
-	env, _ := envObj["envelope"].(*envelope.Envelope)
+	env := decodeStoredOutboxEnvelope(stored)
 	if env == nil {
 		return nil, errors.New("not_found", "stored envelope unavailable for retry")
 	}
