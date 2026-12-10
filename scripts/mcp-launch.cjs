@@ -29,6 +29,9 @@ const HARNESS_LOCATIONS = [
   { homeEnv: 'CODEX_HOME', defaultParts: ['.codex'], layouts: ['cache', 'direct'] },
   { homeEnv: 'CLAUDE_CONFIG_DIR', defaultParts: ['.claude'], layouts: ['cache', 'direct'] },
   { homeEnv: 'GEMINI_CONFIG_DIR', defaultParts: ['.gemini', 'config'], layouts: ['direct', 'config-direct', 'cache'] },
+  { homeEnv: 'CURSOR_CONFIG_DIR', defaultParts: ['.cursor'], layouts: ['direct', 'cache'] },
+  { homeEnv: 'OPENCODE_CONFIG_DIR', defaultParts: ['.opencode'], layouts: ['direct', 'cache'] },
+  { homeEnv: 'XDG_DATA_HOME', defaultParts: ['.local', 'share'], layouts: ['opencode-direct', 'direct'] },
 ];
 
 function checkCache(cache) {
@@ -58,6 +61,8 @@ function installedRoot() {
     process.env.CODEX_PLUGIN_ROOT,
     process.env.ANTIGRAVITY_PLUGIN_ROOT,
     process.env.GEMINI_PLUGIN_ROOT,
+    process.env.CURSOR_PLUGIN_ROOT,
+    process.env.OPENCODE_PLUGIN_ROOT,
     process.env.PLUGIN_ROOT,
   ].find(verified);
   if (provided) return provided;
@@ -70,6 +75,9 @@ function installedRoot() {
         if (verified(candidate)) return candidate;
       } else if (layout === 'config-direct') {
         const candidate = path.join(home, 'config', 'plugins', 'agent-bus');
+        if (verified(candidate)) return candidate;
+      } else if (layout === 'opencode-direct') {
+        const candidate = path.join(home, 'opencode', 'plugins', 'agent-bus');
         if (verified(candidate)) return candidate;
       } else if (layout === 'cache') {
         const hit = checkCache(path.join(home, 'plugins', 'cache'));

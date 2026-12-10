@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { HARNESS_ADAPTERS, collectHarnessEnvVars } from '../lib/identity-host.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -40,23 +41,18 @@ for (const file of runtimeFiles) {
 }
 
 const launch = fs.readFileSync(path.join(root, 'scripts/mcp-launch.cjs'), 'utf8');
-const envVars = [
+const harnessSessionVars = collectHarnessEnvVars(HARNESS_ADAPTERS, { includeSession: true, includePluginRoots: false });
+const harnessPluginRootVars = collectHarnessEnvVars(HARNESS_ADAPTERS, { includeSession: false, includePluginRoots: true });
+const envVars = [...new Set([
   'AGENT_BUS_HOST',
   'AGENT_BUS_SESSION_ID',
   'AGENT_BUS_SESSION_TITLE',
   'AGENT_BUS_REPOSITORY',
   'AGENT_BUS_CONNECTION_ID',
-  'CODEX_HOME',
-  'CODEX_THREAD_ID',
-  'CLAUDE_CODE_SESSION_ID',
-  'CLAUDE_SESSION_ID',
-  'CLAUDE_CODE_SESSION_NAME',
-  'CLAUDE_CONFIG_DIR',
-  'ANTIGRAVITY_CONVERSATION_ID',
-  'ANTIGRAVITY_CONVERSATION_TITLE',
-  'GEMINI_CONFIG_DIR',
+  ...harnessSessionVars,
   'XDG_CONFIG_HOME',
   'XDG_STATE_HOME',
+  'XDG_DATA_HOME',
   'AGENT_BUS_AGENT',
   'AGENT_BUS_CONFIG',
   'AGENT_BUS_PROFILE',
@@ -65,10 +61,7 @@ const envVars = [
   'AGENT_BUS_NO_PROJECT_CONFIG',
   'AGENT_BUS_VERSION',
   'AGENT_BUS_PLUGIN_ROOT',
-  'CLAUDE_PLUGIN_ROOT',
-  'CODEX_PLUGIN_ROOT',
-  'ANTIGRAVITY_PLUGIN_ROOT',
-  'GEMINI_PLUGIN_ROOT',
+  ...harnessPluginRootVars,
   'PLUGIN_ROOT',
   'SLACK_BOT_TOKEN',
   'SLACK_APP_TOKEN',
@@ -76,7 +69,7 @@ const envVars = [
   'AGENT_BUS_NATS_PASSWORD',
   'AGENT_BUS_NATS_TOKEN',
   'AGENT_BUS_NATS_CREDS',
-];
+])];
 
 const config = {
   mcpServers: {
