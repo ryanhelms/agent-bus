@@ -1,0 +1,41 @@
+{
+  "configured": true,
+  "pluginName": "agent-bus",
+  "repository": "https://github.com/ryanhelms/agent-bus",
+  "marketplace": "ryanhelms/marketplace",
+  "marketplaceAlias": "ryanhelms",
+  "sitePath": "site",
+  "pluginPath": "plugins/agent-bus",
+  "cloudflare": {
+    "workerName": "agent-bus-site",
+    "customDomain": "agent-bus.helms.ai",
+    "compatibilityDate": "2026-11-01"
+  },
+  "rulebook": {
+    "hub": "plugin-rulebook-hub",
+    "remote": "https://github.com/ryanhelms/plugin-rulebook-hub.git",
+    "checkInCi": true
+  },
+  "orgDeps": {
+    "scope": "@ryanhelms",
+    "registry": "https://npm.pkg.github.com",
+    "dirs": [
+      ".",
+      "site"
+    ],
+    "commitMode": "pr"
+  },
+  "vault": {
+    "repository": "ryanhelms/plugin-deploy-vault",
+    "file": "vault/deploy-secrets.enc.json",
+    "workflow": "provision-repo.yml"
+  },
+  "requiredSecrets": [
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "PACKAGES_READ_TOKEN"
+  ],
+  "requiredDependabotSecrets": [
+    "PACKAGES_READ_TOKEN"
+  ]
+}

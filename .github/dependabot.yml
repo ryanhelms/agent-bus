@@ -1,0 +1,32 @@
+version: 2
+registries:
+  github-packages:
+    type: npm-registry
+    url: https://npm.pkg.github.com
+    replaces-base: false
+    token: ${{secrets.PACKAGES_READ_TOKEN}}
+updates:
+  - package-ecosystem: npm
+    directory: /
+    registries:
+      - github-packages
+    schedule:
+      interval: daily
+    groups:
+      ryanhelms-packages:
+        patterns:
+          - "@ryanhelms/*"
+    commit-message:
+      prefix: "chore(deps)"
+  - package-ecosystem: npm
+    directory: /site
+    registries:
+      - github-packages
+    schedule:
+      interval: daily
+    groups:
+      ryanhelms-packages:
+        patterns:
+          - "@ryanhelms/*"
+    commit-message:
+      prefix: "chore(deps)"

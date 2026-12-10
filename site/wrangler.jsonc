@@ -1,0 +1,15 @@
+{
+  // Cloudflare Workers Static Assets configuration for agent-bus.
+  // Keep account_id out of public repos: CI injects CLOUDFLARE_ACCOUNT_ID via secrets.
+  "name": "agent-bus-site",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  "routes": [{ "pattern": "agent-bus.helms.ai", "custom_domain": true }],
+  "observability": {
+    "enabled": true
+  }
+}

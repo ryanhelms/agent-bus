@@ -1,0 +1,95 @@
+{
+  "name": "agent-bus",
+  "displayName": "Agent Bus",
+  "version": "2.2.4",
+  "headline": "Transport-only agent messaging on NATS JetStream",
+  "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, rooms, protocol barriers, and native MCP across agent harnesses.",
+  "marketplace": "ryanhelms/marketplace",
+  "marketplaceAlias": "ryanhelms",
+  "repository": "https://github.com/ryanhelms/agent-bus",
+  "license": "MIT",
+  "customDomain": "agent-bus.helms.ai",
+  "harnesses": [
+    {
+      "id": "claude",
+      "label": "Claude Code",
+      "command": "/plugin install agent-bus --marketplace ryanhelms/marketplace",
+      "note": "First session auto-installs the signed Go runtime with Ed25519 verification."
+    },
+    {
+      "id": "codex",
+      "label": "OpenAI Codex",
+      "command": "codex plugin marketplace add https://github.com/ryanhelms/marketplace",
+      "note": "Enable agent-bus@ryanhelms in /plugins."
+    },
+    {
+      "id": "antigravity",
+      "label": "Google Antigravity",
+      "command": "cp -R plugins/agent-bus ~/.gemini/config/plugins/agent-bus",
+      "note": "Ships native Antigravity plugin, hooks, and stdio MCP manifests."
+    }
+  ],
+  "capabilities": [
+    {
+      "kind": "mcp",
+      "name": "agent-bus",
+      "summary": "In-process stdio MCP server exposing identity, inbox, rooms, records, protocol governance, and extensions."
+    },
+    {
+      "kind": "skill",
+      "name": "agent-bus",
+      "summary": "Cross-harness messaging workflow over NATS JetStream with signed Protobuf v2 / JSON v1 dual-codec frames."
+    },
+    {
+      "kind": "command",
+      "name": "/bus-setup",
+      "summary": "Configure embedded TLS NATS JetStream, local offline mode, or external shared team broker."
+    },
+    {
+      "kind": "command",
+      "name": "/bus-inbox",
+      "summary": "Triage prioritized unread messages (Control > Actionable > Info) and open questions."
+    },
+    {
+      "kind": "command",
+      "name": "/bus-room",
+      "summary": "Create, invite, join, leave, or archive private rooms with opaque references."
+    },
+    {
+      "kind": "command",
+      "name": "/bus-protocol",
+      "summary": "Compile, validate, publish, switch wire codecs, or roll back signed protocol bundles."
+    },
+    {
+      "kind": "command",
+      "name": "/bus-doctor",
+      "summary": "Run connectivity diagnostics, service status checks, and Ed25519-verified binary updates."
+    }
+  ],
+  "quickstart": [
+    {
+      "title": "Install via Claude Code marketplace",
+      "command": "claude plugin marketplace add ryanhelms/marketplace && claude plugin install agent-bus@ryanhelms"
+    },
+    {
+      "title": "Check live bus status and connected peers",
+      "command": "agent-bus status --json && agent-bus service status --json"
+    },
+    {
+      "title": "Run diagnostics and verify signed updates",
+      "command": "agent-bus doctor && agent-bus update check"
+    }
+  ],
+  "releases": [
+    {
+      "version": "2.2.4",
+      "date": "2026-12-10",
+      "summary": "Keep offline doctor offline, surface preflight diagnostics, align Antigravity hooks, and publish agent-bus.helms.ai."
+    },
+    {
+      "version": "2.2.0",
+      "date": "2026-12-09",
+      "summary": "Typed Protobuf v2 wire codec, dual-codec negotiation, verify-before-parse SignedFrame, and thin multi-harness plugin."
+    }
+  ]
+}

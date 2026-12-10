@@ -1,0 +1,608 @@
+#!/usr/bin/env node
+// Local deployment configurator built into the plugin website template.
+// Replaces all templated placeholder values in deploy.config.json, wrangler.jsonc,
+// plugin.site.json, package.json, index.html, and local .github/workflows/*.yml
+// with repo-specific values, then immediately runs validate-deploy-config.mjs.
+
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { validateDeployConfig } from './validate-deploy-config.mjs';
+
+function sanitizeSlug(v) {
+  return String(v ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function toDisplayName(slug) {
+  return slug
+    .split('-')
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function tryGitRemote(cwd) {
+  try {
+    const raw = execFileSync('git', ['remote', 'get-url', 'origin'], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const ssh = raw.match(/^git@github\.com:([^/]+\/[^/]+?)(?:\.git)?$/);
+    if (ssh) return `https://github.com/${ssh[1]}`;
+    const https = raw.match(/^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?$/);
+    if (https) return `https://github.com/${https[1]}`;
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function readJson(p) {
+  if (!fs.existsSync(p)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function renderLocalDeployWorkflow({ sitePath = '.', pluginPath = '.' } = {}) {
+  const siteRel = sitePath === '.' ? '.' : sitePath.replace(/^\/+|\/+$/g, '');
+  const validateCmd =
+    siteRel === '.'
+      ? 'node scripts/validate-deploy-config.mjs'
+      : `node ${siteRel}/scripts/validate-deploy-config.mjs --site-dir ${siteRel}`;
+
+  return `# Self-contained local Cloudflare Workers Static Assets deployment workflow.
+# Runs dry-run validation & build on pull requests, and deploys version-tagged static assets on push to main.
+name: deploy-site
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: deploy-site-\${{ github.event.pull_request.number || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SITE_PATH: "${siteRel}"
+      PLUGIN_PATH: "${pluginPath}"
+      NODE_AUTH_TOKEN: \${{ secrets.PACKAGES_READ_TOKEN || github.token }}
+      CF_TOKEN: \${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: \${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Validate local deployment configuration
+        run: |
+          if [ "$GITHUB_REPOSITORY" = "ryanhelms/plugin-site-template" ]; then
+            ${validateCmd} --allow-template
+          else
+            ${validateCmd}
+          fi
+
+      - name: Verify canonical rulebook projections
+        run: |
+          if [ -f ".rules/sync.mjs" ]; then
+            node .rules/sync.mjs --check
+          fi
+
+      - name: Resolve plugin name and version
+        id: meta
+        run: |
+          node - <<'EOF' >> "$GITHUB_OUTPUT"
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execSync } = require('node:child_process');
+
+          const sitePath = process.env.SITE_PATH || '.';
+          const pluginPath = process.env.PLUGIN_PATH || '.';
+          const read = (p) => (fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null);
+
+          const pluginJson = read(path.join(pluginPath, '.claude-plugin', 'plugin.json'));
+          const siteCfg = read(path.join(sitePath, 'plugin.site.json'));
+          const sitePkg = read(path.join(sitePath, 'package.json'));
+
+          const name = pluginJson?.name || siteCfg?.name || sitePkg?.name || 'plugin-site';
+          const version = pluginJson?.version || siteCfg?.version || sitePkg?.version || '0.0.0';
+          const sha = process.env.GITHUB_SHA || execSync('git rev-parse HEAD', { encoding: 'utf8' }).trim();
+          const shortSha = sha.slice(0, 7);
+          const builtAt = execSync('git log -1 --format=%cI', { encoding: 'utf8' }).trim() || new Date().toISOString();
+
+          console.log(\`name=\${name}\`);
+          console.log(\`version=\${version}\`);
+          console.log(\`tag=v\${version}\`);
+          console.log(\`short_sha=\${shortSha}\`);
+          console.log(\`built_at=\${builtAt}\`);
+          EOF
+
+      - name: Install website dependencies
+        working-directory: \${{ env.SITE_PATH }}
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund || {
+              echo "::error::npm ci failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
+              exit 1
+            }
+          else
+            npm install --no-audit --no-fund || {
+              echo "::error::npm install failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
+              exit 1
+            }
+          fi
+
+      - name: Typecheck, test, and build static website
+        working-directory: \${{ env.SITE_PATH }}
+        env:
+          VITE_PLUGIN_NAME: \${{ steps.meta.outputs.name }}
+          VITE_PLUGIN_VERSION: \${{ steps.meta.outputs.version }}
+          VITE_RELEASE_TAG: \${{ steps.meta.outputs.tag }}
+          VITE_GIT_SHA: \${{ steps.meta.outputs.short_sha }}
+          VITE_BUILD_DATE: \${{ steps.meta.outputs.built_at }}
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Verify built dist/version.json
+        working-directory: \${{ env.SITE_PATH }}
+        env:
+          EXPECTED_VERSION: \${{ steps.meta.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const v = JSON.parse(fs.readFileSync("dist/version.json", "utf8"));
+            if (v.version !== process.env.EXPECTED_VERSION) {
+              console.error(\`version.json mismatch: got \${v.version}, expected \${process.env.EXPECTED_VERSION}\`);
+              process.exit(1);
+            }
+            console.log("Verified dist/version.json:", v);
+          '
+
+      - name: Verify Cloudflare deployment secrets on main
+        if: github.event_name != 'pull_request' && github.repository != 'ryanhelms/plugin-site-template'
+        run: |
+          MISSING=()
+          [ -z "$CF_TOKEN" ] && MISSING+=("CLOUDFLARE_API_TOKEN")
+          [ -z "$CF_ACCOUNT" ] && MISSING+=("CLOUDFLARE_ACCOUNT_ID")
+          if [ "\${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing Cloudflare secret(s): \${MISSING[*]}. Run 'npm run setup:github' locally or dispatch 'provision-repo.yml' in ryanhelms/plugin-deploy-vault for $GITHUB_REPOSITORY."
+            exit 1
+          fi
+
+      - name: Deploy to Cloudflare Workers Static Assets
+        if: github.event_name != 'pull_request' && github.repository != 'ryanhelms/plugin-site-template'
+        working-directory: \${{ env.SITE_PATH }}
+        env:
+          CLOUDFLARE_API_TOKEN: \${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: \${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PLUGIN_NAME: \${{ steps.meta.outputs.name }}
+          PLUGIN_VERSION: \${{ steps.meta.outputs.version }}
+          SHORT_SHA: \${{ steps.meta.outputs.short_sha }}
+        run: |
+          npx wrangler deploy \\
+            --tag "v\${PLUGIN_VERSION}-\${SHORT_SHA}" \\
+            --message "Deploy \${PLUGIN_NAME} v\${PLUGIN_VERSION} (\${SHORT_SHA})"
+`;
+}
+
+export function renderLocalSyncDepsWorkflow({
+  sitePath = '.',
+  dirs = ['.'],
+  commitMode = 'pr',
+} = {}) {
+  const siteRel = sitePath === '.' ? '.' : sitePath.replace(/^\/+|\/+$/g, '');
+  const scriptPath = siteRel === '.' ? 'scripts/sync-ryanhelms-deps.mjs' : `${siteRel}/scripts/sync-ryanhelms-deps.mjs`;
+  const dirsCsv = dirs.join(',');
+
+  return `# Self-contained local workflow that automatically updates @ryanhelms/* org packages
+# (@ryanhelms/tokens, @ryanhelms/ui, etc.) when ryanhelms/marketplace-source publishes
+# a new version (repository_dispatch) or on daily schedule.
+name: sync-ryanhelms-deps
+
+on:
+  repository_dispatch:
+    types: [ryanhelms-package-published]
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  packages: read
+
+concurrency:
+  group: sync-ryanhelms-deps
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      NODE_AUTH_TOKEN: \${{ secrets.PACKAGES_READ_TOKEN || github.token }}
+      GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+      SYNC_DIRS: "${dirsCsv}"
+      COMMIT_MODE: "${commitMode}"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Check for newer @ryanhelms/* packages
+        id: check
+        run: |
+          node "${scriptPath}" --dirs "$SYNC_DIRS" --scope "@ryanhelms" --github-output "$GITHUB_OUTPUT" || {
+            echo "::error::Failed querying @ryanhelms/* GitHub Packages. Provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github)."
+            exit 1
+          }
+
+      - name: Refresh lockfiles and verify builds
+        if: steps.check.outputs.updated == 'true'
+        env:
+          TOUCHED_DIRS: \${{ steps.check.outputs.dirs }}
+        run: |
+          IFS=',' read -ra DIRS <<< "$TOUCHED_DIRS"
+          for dir in "\${DIRS[@]}"; do
+            [ -f "$dir/package.json" ] || continue
+            echo "::group::install & verify $dir"
+            (
+              cd "$dir"
+              npm install --no-audit --no-fund
+              npm run typecheck --if-present
+              npm test --if-present
+              npm run build --if-present
+            )
+            echo "::endgroup::"
+          done
+
+      - name: Commit directly to main
+        if: steps.check.outputs.updated == 'true' && env.COMMIT_MODE == 'direct'
+        env:
+          SUMMARY: \${{ steps.check.outputs.summary }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "chore(deps): sync @ryanhelms packages" -m "$SUMMARY"
+          git push origin HEAD:main
+
+      - name: Open or update pull request
+        if: steps.check.outputs.updated == 'true' && env.COMMIT_MODE != 'direct'
+        env:
+          SUMMARY: \${{ steps.check.outputs.summary }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BRANCH="chore/sync-ryanhelms-deps"
+          git checkout -B "$BRANCH"
+          git add -A
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "chore(deps): sync @ryanhelms packages" -m "$SUMMARY"
+          git push --force-with-lease origin "$BRANCH"
+          if ! gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -qx '0'; then
+            echo "Existing open PR updated on $BRANCH."
+          else
+            gh pr create \\
+              --base main \\
+              --head "$BRANCH" \\
+              --title "chore(deps): sync @ryanhelms packages" \\
+              --body "Automatically updates @ryanhelms/* packages to their latest GitHub Packages versions: \${SUMMARY}"
+          fi
+`;
+}
+
+export function renderDependabotConfig({ sitePath = '.', hasRootPackageJson = true } = {}) {
+  const siteRel = sitePath === '.' ? '.' : sitePath.replace(/^\/+|\/+$/g, '');
+  const dirs = [];
+  if (siteRel === '.') {
+    dirs.push('/');
+  } else {
+    if (hasRootPackageJson) dirs.push('/');
+    dirs.push(`/${siteRel}`);
+  }
+  const blocks = dirs
+    .map(
+      (dir) => `  - package-ecosystem: npm
+    directory: ${dir}
+    registries:
+      - github-packages
+    schedule:
+      interval: daily
+    groups:
+      ryanhelms-packages:
+        patterns:
+          - "@ryanhelms/*"
+    commit-message:
+      prefix: "chore(deps)"`,
+    )
+    .join('\n');
+  return `version: 2
+registries:
+  github-packages:
+    type: npm-registry
+    url: https://npm.pkg.github.com
+    replaces-base: false
+    token: \${{secrets.PACKAGES_READ_TOKEN}}
+updates:
+${blocks}
+`;
+}
+
+export function configureDeploy({
+  siteDir,
+  repoRoot: explicitRepoRoot,
+  pluginPath: explicitPluginPath,
+  pluginName,
+  displayName,
+  repository,
+  marketplace = 'ryanhelms/marketplace',
+  marketplaceAlias = 'ryanhelms',
+  workerName,
+  customDomain,
+  orgDepDirs,
+  commitMode,
+  dryRun = false,
+} = {}) {
+  const absSite = path.resolve(siteDir || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
+  const existingDeploy = readJson(path.join(absSite, 'deploy.config.json')) || {};
+  const existingSitePath =
+    existingDeploy.sitePath && existingDeploy.sitePath !== '.'
+      ? String(existingDeploy.sitePath).replace(/^\/+|\/+$/g, '')
+      : '';
+  const matchesExistingSitePath =
+    Boolean(existingSitePath) &&
+    absSite.replace(/\\/g, '/').endsWith(`/${existingSitePath}`);
+  const fallbackParentManifest = path.resolve(absSite, '..', '.claude-plugin', 'plugin.json');
+  const repoRoot = explicitRepoRoot
+    ? path.resolve(explicitRepoRoot)
+    : matchesExistingSitePath
+      ? path.resolve(absSite, ...existingSitePath.split('/').map(() => '..'))
+      : fs.existsSync(fallbackParentManifest)
+        ? path.resolve(absSite, '..')
+        : absSite;
+  const sitePathRel =
+    path.resolve(repoRoot) === absSite ? '.' : path.relative(repoRoot, absSite).replace(/\\/g, '/');
+  const isSubdirSite = sitePathRel !== '.';
+  const pluginPathRel = (explicitPluginPath || existingDeploy.pluginPath || '.').replace(/^\/+|\/+$/g, '') || '.';
+  const parentManifestPath = path.resolve(repoRoot, pluginPathRel, '.claude-plugin', 'plugin.json');
+
+  const parentManifest = fs.existsSync(parentManifestPath) ? readJson(parentManifestPath) : null;
+  const existingSiteCfg = readJson(path.join(absSite, 'plugin.site.json')) || {};
+  const existingPkg = readJson(path.join(absSite, 'package.json')) || {};
+
+  const inferredName = sanitizeSlug(
+    pluginName ||
+      parentManifest?.name ||
+      (existingSiteCfg.name && existingSiteCfg.name !== 'plugin-site-template' ? existingSiteCfg.name : '') ||
+      path.basename(repoRoot),
+  );
+  if (!inferredName || inferredName === 'plugin-site-template') {
+    throw new Error('Could not infer a repo-specific pluginName; pass --name <plugin-slug>');
+  }
+
+  const title = displayName || parentManifest?.displayName || toDisplayName(inferredName);
+  const version = parentManifest?.version || existingSiteCfg.version || existingPkg.version || '0.1.0';
+  const inferredRepo =
+    repository ||
+    (typeof parentManifest?.repository === 'string' ? parentManifest.repository : parentManifest?.repository?.url) ||
+    tryGitRemote(repoRoot) ||
+    `https://github.com/ryanhelms/${inferredName}`;
+  const resolvedWorker = sanitizeSlug(workerName || `${inferredName}-site`);
+  const resolvedDomain =
+    customDomain !== undefined
+      ? String(customDomain).trim()
+      : existingDeploy.cloudflare?.customDomain || existingSiteCfg.customDomain || '';
+  const hasRootPkg = fs.existsSync(path.join(repoRoot, 'package.json'));
+  const resolvedDirs =
+    Array.isArray(orgDepDirs) && orgDepDirs.length > 0
+      ? orgDepDirs
+      : isSubdirSite
+        ? hasRootPkg
+          ? ['.', sitePathRel]
+          : [sitePathRel]
+        : ['.'];
+  const resolvedCommitMode = commitMode || (isSubdirSite ? 'pr' : 'direct');
+
+  const nextDeployCfg = {
+    configured: true,
+    pluginName: inferredName,
+    repository: inferredRepo,
+    marketplace,
+    marketplaceAlias,
+    sitePath: sitePathRel,
+    pluginPath: pluginPathRel,
+    cloudflare: {
+      workerName: resolvedWorker,
+      customDomain: resolvedDomain,
+      compatibilityDate: existingDeploy.cloudflare?.compatibilityDate || '2026-11-01',
+    },
+    rulebook: {
+      hub: existingDeploy.rulebook?.hub || 'plugin-rulebook-hub',
+      remote: existingDeploy.rulebook?.remote || 'https://github.com/ryanhelms/plugin-rulebook-hub.git',
+      checkInCi: existingDeploy.rulebook?.checkInCi ?? true,
+    },
+    orgDeps: {
+      scope: '@ryanhelms',
+      registry: 'https://npm.pkg.github.com',
+      dirs: resolvedDirs,
+      commitMode: resolvedCommitMode,
+    },
+    vault: {
+      repository: existingDeploy.vault?.repository || 'ryanhelms/plugin-deploy-vault',
+      file: existingDeploy.vault?.file || 'vault/deploy-secrets.enc.json',
+      workflow: existingDeploy.vault?.workflow || 'provision-repo.yml',
+    },
+    requiredSecrets: ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'PACKAGES_READ_TOKEN'],
+    requiredDependabotSecrets: ['PACKAGES_READ_TOKEN'],
+  };
+
+  const routesLine = resolvedDomain
+    ? `,\n  "routes": [{ "pattern": "${resolvedDomain}", "custom_domain": true }]`
+    : '';
+  const nextWrangler = `{
+  // Cloudflare Workers Static Assets configuration for ${inferredName}.
+  // Keep account_id out of public repos: CI injects CLOUDFLARE_ACCOUNT_ID via secrets.
+  "name": "${resolvedWorker}",
+  "compatibility_date": "${nextDeployCfg.cloudflare.compatibilityDate}",
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  }${routesLine},
+  "observability": {
+    "enabled": true
+  }
+}
+`;
+
+  const replaceTokens = (str) =>
+    String(str ?? '')
+      .replaceAll('<plugin-name>', inferredName)
+      .replaceAll('__PLUGIN_NAME__', inferredName)
+      .replaceAll('__WORKER_NAME__', resolvedWorker)
+      .replaceAll('<worker>', resolvedWorker);
+
+  const nextSiteCfg = {
+    ...existingSiteCfg,
+    name: inferredName,
+    displayName: existingSiteCfg.displayName && existingSiteCfg.displayName !== 'Plugin Site Template' ? existingSiteCfg.displayName : title,
+    version,
+    marketplace,
+    marketplaceAlias,
+    repository: inferredRepo,
+    license: parentManifest?.license || existingSiteCfg.license || 'MIT',
+    customDomain: resolvedDomain,
+    harnesses: Array.isArray(existingSiteCfg.harnesses)
+      ? existingSiteCfg.harnesses.map((h) => ({
+          ...h,
+          command: replaceTokens(h.command),
+          note: h.note ? replaceTokens(h.note) : h.note,
+        }))
+      : [],
+  };
+
+  const nextPkg = {
+    ...existingPkg,
+    name: `${inferredName}-site`,
+    version,
+    scripts: {
+      ...(existingPkg.scripts ?? {}),
+      'validate:deploy': existingPkg.scripts?.['validate:deploy'] || 'node scripts/validate-deploy-config.mjs',
+      'validate:deploy:secrets':
+        existingPkg.scripts?.['validate:deploy:secrets'] || 'node scripts/validate-deploy-config.mjs --check-secrets',
+      'configure:deploy': existingPkg.scripts?.['configure:deploy'] || 'node scripts/configure-deploy.mjs',
+      'setup:github': existingPkg.scripts?.['setup:github'] || 'node scripts/setup-github-deploy.mjs',
+    },
+  };
+
+  const touched = [];
+  if (!dryRun) {
+    fs.writeFileSync(path.join(absSite, 'deploy.config.json'), `${JSON.stringify(nextDeployCfg, null, 2)}\n`, 'utf8');
+    touched.push(path.relative(repoRoot, path.join(absSite, 'deploy.config.json')));
+
+    fs.writeFileSync(path.join(absSite, 'wrangler.jsonc'), nextWrangler, 'utf8');
+    touched.push(path.relative(repoRoot, path.join(absSite, 'wrangler.jsonc')));
+
+    fs.writeFileSync(path.join(absSite, 'plugin.site.json'), `${JSON.stringify(nextSiteCfg, null, 2)}\n`, 'utf8');
+    touched.push(path.relative(repoRoot, path.join(absSite, 'plugin.site.json')));
+
+    fs.writeFileSync(path.join(absSite, 'package.json'), `${JSON.stringify(nextPkg, null, 2)}\n`, 'utf8');
+    touched.push(path.relative(repoRoot, path.join(absSite, 'package.json')));
+
+    const htmlPath = path.join(absSite, 'index.html');
+    if (fs.existsSync(htmlPath)) {
+      const html = fs.readFileSync(htmlPath, 'utf8').replace(/<title>[^<]*<\/title>/, `<title>${nextSiteCfg.displayName}</title>`);
+      fs.writeFileSync(htmlPath, html, 'utf8');
+      touched.push(path.relative(repoRoot, htmlPath));
+    }
+
+    const wfDir = path.join(repoRoot, '.github', 'workflows');
+    fs.mkdirSync(wfDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(wfDir, 'deploy-site.yml'),
+      renderLocalDeployWorkflow({ sitePath: sitePathRel, pluginPath: pluginPathRel }),
+      'utf8',
+    );
+    touched.push('.github/workflows/deploy-site.yml');
+
+    fs.writeFileSync(
+      path.join(wfDir, 'sync-ryanhelms-deps.yml'),
+      renderLocalSyncDepsWorkflow({
+        sitePath: sitePathRel,
+        dirs: resolvedDirs,
+        commitMode: resolvedCommitMode,
+      }),
+      'utf8',
+    );
+    touched.push('.github/workflows/sync-ryanhelms-deps.yml');
+
+    const dependabotPath = path.join(repoRoot, '.github', 'dependabot.yml');
+    fs.writeFileSync(dependabotPath, renderDependabotConfig({ sitePath: sitePathRel, hasRootPackageJson: hasRootPkg }), 'utf8');
+    touched.push('.github/dependabot.yml');
+  }
+
+  const validation = dryRun
+    ? { ok: true, dryRun: true }
+    : validateDeployConfig({ siteDir: absSite, allowTemplate: false, checkSecrets: false });
+
+  return {
+    ok: validation.ok,
+    dryRun,
+    repoRoot,
+    siteDir: absSite,
+    config: nextDeployCfg,
+    filesUpdated: touched,
+    validation,
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  const argv = process.argv.slice(2);
+  const opts = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--site-dir' && argv[i + 1]) opts.siteDir = argv[++i];
+    else if (a === '--repo-root' && argv[i + 1]) opts.repoRoot = argv[++i];
+    else if (a === '--plugin-path' && argv[i + 1]) opts.pluginPath = argv[++i];
+    else if (a === '--name' && argv[i + 1]) opts.pluginName = argv[++i];
+    else if (a === '--display-name' && argv[i + 1]) opts.displayName = argv[++i];
+    else if (a === '--repo' && argv[i + 1]) opts.repository = argv[++i];
+    else if (a === '--worker' && argv[i + 1]) opts.workerName = argv[++i];
+    else if (a === '--domain' && argv[i + 1]) opts.customDomain = argv[++i];
+    else if (a === '--dirs' && argv[i + 1]) opts.orgDepDirs = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--commit-mode' && argv[i + 1]) opts.commitMode = argv[++i];
+  }
+  const result = configureDeploy(opts);
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  if (!result.ok) process.exit(1);
+}

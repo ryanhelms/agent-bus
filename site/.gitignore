@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+.wrangler/
+.wrangler-ci.json
+.env
+.env.*
+*.log
+.DS_Store

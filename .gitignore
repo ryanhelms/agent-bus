@@ -12,3 +12,7 @@ node_modules/
 /agent-bus
 *.exe
 coverage.out
+site/node_modules/
+site/dist/
+site/.wrangler/
+site/.hallmark/

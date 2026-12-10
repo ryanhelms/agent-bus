@@ -26,6 +26,13 @@
     "test": "node --test test/*.test.mjs",
     "test:nats": "AGENT_BUS_NATS_SERVER=$(which nats-server) node --test test/*.test.mjs",
     "check:manifest": "node scripts/build-mcp-manifest.mjs --check",
-    "check:hygiene": "node --test test/hygiene.test.mjs test/errors.test.mjs"
+    "check:hygiene": "node --test test/hygiene.test.mjs test/errors.test.mjs",
+    "check:rules": "node .rules/sync.mjs --check",
+    "validate:deploy": "node site/scripts/validate-deploy-config.mjs --site-dir site",
+    "validate:deploy:secrets": "node site/scripts/validate-deploy-config.mjs --site-dir site --check-secrets",
+    "setup:github": "node site/scripts/setup-github-deploy.mjs --site-dir site",
+    "site:dev": "npm --prefix site run dev",
+    "site:build": "npm --prefix site run build",
+    "site:test": "npm --prefix site run typecheck && npm --prefix site test && npm --prefix site run build"
   }
 }

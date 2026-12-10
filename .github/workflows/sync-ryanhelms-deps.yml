@@ -1,0 +1,99 @@
+# Self-contained local workflow that automatically updates @ryanhelms/* org packages
+# (@ryanhelms/tokens, @ryanhelms/ui, etc.) when ryanhelms/marketplace-source publishes
+# a new version (repository_dispatch) or on daily schedule.
+name: sync-ryanhelms-deps
+
+on:
+  repository_dispatch:
+    types: [ryanhelms-package-published]
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  packages: read
+
+concurrency:
+  group: sync-ryanhelms-deps
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN || github.token }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SYNC_DIRS: ".,site"
+      COMMIT_MODE: "pr"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Check for newer @ryanhelms/* packages
+        id: check
+        run: |
+          node "site/scripts/sync-ryanhelms-deps.mjs" --dirs "$SYNC_DIRS" --scope "@ryanhelms" --github-output "$GITHUB_OUTPUT" || {
+            echo "::error::Failed querying @ryanhelms/* GitHub Packages. Provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github)."
+            exit 1
+          }
+
+      - name: Refresh lockfiles and verify builds
+        if: steps.check.outputs.updated == 'true'
+        env:
+          TOUCHED_DIRS: ${{ steps.check.outputs.dirs }}
+        run: |
+          IFS=',' read -ra DIRS <<< "$TOUCHED_DIRS"
+          for dir in "${DIRS[@]}"; do
+            [ -f "$dir/package.json" ] || continue
+            echo "::group::install & verify $dir"
+            (
+              cd "$dir"
+              npm install --no-audit --no-fund
+              npm run typecheck --if-present
+              npm test --if-present
+              npm run build --if-present
+            )
+            echo "::endgroup::"
+          done
+
+      - name: Commit directly to main
+        if: steps.check.outputs.updated == 'true' && env.COMMIT_MODE == 'direct'
+        env:
+          SUMMARY: ${{ steps.check.outputs.summary }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "chore(deps): sync @ryanhelms packages" -m "$SUMMARY"
+          git push origin HEAD:main
+
+      - name: Open or update pull request
+        if: steps.check.outputs.updated == 'true' && env.COMMIT_MODE != 'direct'
+        env:
+          SUMMARY: ${{ steps.check.outputs.summary }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BRANCH="chore/sync-ryanhelms-deps"
+          git checkout -B "$BRANCH"
+          git add -A
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "chore(deps): sync @ryanhelms packages" -m "$SUMMARY"
+          git push --force-with-lease origin "$BRANCH"
+          if ! gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -qx '0'; then
+            echo "Existing open PR updated on $BRANCH."
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(deps): sync @ryanhelms packages" \
+              --body "Automatically updates @ryanhelms/* packages to their latest GitHub Packages versions: ${SUMMARY}"
+          fi

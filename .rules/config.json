@@ -1,0 +1,33 @@
+{
+  "version": 2,
+  "initialized": true,
+  "scope": "project",
+  "harnesses": [
+    "claude",
+    "codex",
+    "antigravity"
+  ],
+  "agentsMdMode": "managed-section",
+  "claudeOnDemand": "skill",
+  "claudeManual": "skill",
+  "codexIndex": true,
+  "budgets": {
+    "agentsMdMaxBytes": 24000,
+    "codexCombinedMaxBytes": 32768,
+    "claudeRecommendedLines": 200,
+    "antigravityRuleMaxBytes": 24000,
+    "antigravityAlwaysMaxTokens": 20000
+  },
+  "initializedAt": "2026-12-10T20:08:48.382Z",
+  "pluginVersion": "0.2.0",
+  "hub": {
+    "enabled": true,
+    "name": "plugin-rulebook-hub",
+    "remote": "https://github.com/ryanhelms/plugin-rulebook-hub.git",
+    "packs": [
+      "plugin-full"
+    ],
+    "include": [],
+    "exclude": []
+  }
+}

@@ -1,0 +1,147 @@
+# Self-contained local Cloudflare Workers Static Assets deployment workflow.
+# Runs dry-run validation & build on pull requests, and deploys version-tagged static assets on push to main.
+name: deploy-site
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: deploy-site-${{ github.event.pull_request.number || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SITE_PATH: "site"
+      PLUGIN_PATH: "plugins/agent-bus"
+      NODE_AUTH_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN || github.token }}
+      CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Validate local deployment configuration
+        run: |
+          if [ "$GITHUB_REPOSITORY" = "ryanhelms/plugin-site-template" ]; then
+            node site/scripts/validate-deploy-config.mjs --site-dir site --allow-template
+          else
+            node site/scripts/validate-deploy-config.mjs --site-dir site
+          fi
+
+      - name: Verify canonical rulebook projections
+        run: |
+          if [ -f ".rules/sync.mjs" ]; then
+            node .rules/sync.mjs --check
+          fi
+
+      - name: Resolve plugin name and version
+        id: meta
+        run: |
+          node - <<'EOF' >> "$GITHUB_OUTPUT"
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execSync } = require('node:child_process');
+
+          const sitePath = process.env.SITE_PATH || '.';
+          const pluginPath = process.env.PLUGIN_PATH || '.';
+          const read = (p) => (fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null);
+
+          const pluginJson = read(path.join(pluginPath, '.claude-plugin', 'plugin.json'));
+          const siteCfg = read(path.join(sitePath, 'plugin.site.json'));
+          const sitePkg = read(path.join(sitePath, 'package.json'));
+
+          const name = pluginJson?.name || siteCfg?.name || sitePkg?.name || 'plugin-site';
+          const version = pluginJson?.version || siteCfg?.version || sitePkg?.version || '0.0.0';
+          const sha = process.env.GITHUB_SHA || execSync('git rev-parse HEAD', { encoding: 'utf8' }).trim();
+          const shortSha = sha.slice(0, 7);
+          const builtAt = execSync('git log -1 --format=%cI', { encoding: 'utf8' }).trim() || new Date().toISOString();
+
+          console.log(`name=${name}`);
+          console.log(`version=${version}`);
+          console.log(`tag=v${version}`);
+          console.log(`short_sha=${shortSha}`);
+          console.log(`built_at=${builtAt}`);
+          EOF
+
+      - name: Install website dependencies
+        working-directory: ${{ env.SITE_PATH }}
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund || {
+              echo "::error::npm ci failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
+              exit 1
+            }
+          else
+            npm install --no-audit --no-fund || {
+              echo "::error::npm install failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
+              exit 1
+            }
+          fi
+
+      - name: Typecheck, test, and build static website
+        working-directory: ${{ env.SITE_PATH }}
+        env:
+          VITE_PLUGIN_NAME: ${{ steps.meta.outputs.name }}
+          VITE_PLUGIN_VERSION: ${{ steps.meta.outputs.version }}
+          VITE_RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          VITE_GIT_SHA: ${{ steps.meta.outputs.short_sha }}
+          VITE_BUILD_DATE: ${{ steps.meta.outputs.built_at }}
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Verify built dist/version.json
+        working-directory: ${{ env.SITE_PATH }}
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const v = JSON.parse(fs.readFileSync("dist/version.json", "utf8"));
+            if (v.version !== process.env.EXPECTED_VERSION) {
+              console.error(`version.json mismatch: got ${v.version}, expected ${process.env.EXPECTED_VERSION}`);
+              process.exit(1);
+            }
+            console.log("Verified dist/version.json:", v);
+          '
+
+      - name: Verify Cloudflare deployment secrets on main
+        if: github.event_name != 'pull_request' && github.repository != 'ryanhelms/plugin-site-template'
+        run: |
+          MISSING=()
+          [ -z "$CF_TOKEN" ] && MISSING+=("CLOUDFLARE_API_TOKEN")
+          [ -z "$CF_ACCOUNT" ] && MISSING+=("CLOUDFLARE_ACCOUNT_ID")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing Cloudflare secret(s): ${MISSING[*]}. Run 'npm run setup:github' locally or dispatch 'provision-repo.yml' in ryanhelms/plugin-deploy-vault for $GITHUB_REPOSITORY."
+            exit 1
+          fi
+
+      - name: Deploy to Cloudflare Workers Static Assets
+        if: github.event_name != 'pull_request' && github.repository != 'ryanhelms/plugin-site-template'
+        working-directory: ${{ env.SITE_PATH }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PLUGIN_NAME: ${{ steps.meta.outputs.name }}
+          PLUGIN_VERSION: ${{ steps.meta.outputs.version }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          npx wrangler deploy \
+            --tag "v${PLUGIN_VERSION}-${SHORT_SHA}" \
+            --message "Deploy ${PLUGIN_NAME} v${PLUGIN_VERSION} (${SHORT_SHA})"
