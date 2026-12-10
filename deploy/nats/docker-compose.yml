@@ -36,6 +36,27 @@ services:
       - ./certs/ca.pem:/certs/ca.pem:ro
       - authority-state:/state
     restart: unless-stopped
+  extensions:
+    image: node:22.14.0-alpine
+    profiles: ["extensions"]
+    working_dir: /plugin
+    command: ["node", "scripts/agent-bus", "extension", "run"]
+    depends_on:
+      broker:
+        condition: service_healthy
+      authority:
+        condition: service_started
+    env_file: extensions.env        # EXTENSION_NATS_PASSWORD=... and extension env vars
+    environment:
+      AGENT_BUS_CONFIG: /config/agent-bus.json
+      AGENT_BUS_ROOT: /state
+    volumes:
+      - ../..:/plugin:ro
+      - ./extensions-config:/config:ro
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - extensions-state:/state
+    restart: unless-stopped
 volumes:
   jetstream:
   authority-state:
+  extensions-state:

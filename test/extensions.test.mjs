@@ -230,7 +230,7 @@ describe('extensions: base contract & fixed factory table', () => {
   });
 
   it('uses fixed EXTENSION_TYPES registry table without dynamic code loading', () => {
-    assert.deepEqual(Object.keys(EXTENSION_TYPES).sort(), ['fake', 'slack', 'wiretap']);
+    assert.deepEqual(Object.keys(EXTENSION_TYPES).sort(), ['fake', 'slack', 'subprocess', 'webhook', 'wiretap']);
     const fake = createExtension('fake-one', { type: 'fake', mode: 'replicate' });
     assert.equal(fake.name, 'fake-one');
     assert.equal(fake.type, 'fake');
