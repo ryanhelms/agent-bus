@@ -10,7 +10,7 @@ import (
 
 // Build-time variables optionally overridden via -ldflags "-X github.com/ryanhelms/agent-bus/internal/version.Version=...".
 var (
-	Version          = "2.0.0"
+	Version          = "2.1.0"
 	WireVersion      = "1.4.0"
 	MinPluginVersion = "2.0.0"
 	Commit           = ""

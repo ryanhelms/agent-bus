@@ -6,6 +6,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -34,6 +35,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
 	"github.com/ryanhelms/agent-bus/internal/tlsutil"
 	"github.com/ryanhelms/agent-bus/internal/version"
 )
@@ -50,6 +52,10 @@ type Options struct {
 	Namespace    string
 	TLSDir       string
 	CAFile       string
+	TokenEnv     string
+	UserEnv      string
+	PasswordEnv  string
+	CredsFile    string
 	NoTLS        bool
 	Agent        string
 	WriteProfile bool
@@ -208,10 +214,13 @@ func collectSANHosts(opts Options) []string {
 	return hosts
 }
 
-// WriteTrustedProfile atomically writes a trusted user config/profile pointing at the local service.
-// It never writes inside project directories.
+// WriteTrustedProfile atomically writes a trusted user config/profile pointing at the local or external NATS service.
+// It never writes inside project directories and never persists literal credential values.
 func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
 	env := opts.Env
+	if env == nil {
+		env = map[string]string{}
+	}
 	userCfg := config.DefaultConfigPath(env, env["HOME"])
 	target := userCfg
 	if opts.Profile != "" {
@@ -220,19 +229,77 @@ func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
 		}
 		target = filepath.Join(filepath.Dir(userCfg), "profiles", opts.Profile+".json")
 	}
-	natsCfg := map[string]any{
-		"type":      "nats",
-		"servers":   []string{natsURL},
-		"namespace": opts.Namespace,
-		"provision": false,
-	}
-	if caFile != "" {
-		natsCfg["tls"] = map[string]any{"ca_file": caFile}
-	}
+
 	doc := map[string]any{}
 	if raw, err := os.ReadFile(target); err == nil {
 		_ = json.Unmarshal(raw, &doc)
 	}
+
+	var existingNats map[string]any
+	if existingAds, ok := doc["adapters"].(map[string]any); ok && existingAds != nil {
+		if nm, ok := existingAds["nats"].(map[string]any); ok && nm != nil {
+			existingNats = nm
+		}
+	}
+	existingCC := natsutil.ClientConfigFromMap(existingNats)
+
+	namespace := strings.TrimSpace(opts.Namespace)
+	if namespace == "" {
+		namespace = strings.TrimSpace(existingCC.Namespace)
+	}
+	if namespace == "" {
+		namespace = natsutil.DefaultNamespace
+	}
+
+	effectiveTokenEnv := strings.TrimSpace(opts.TokenEnv)
+	if effectiveTokenEnv == "" {
+		effectiveTokenEnv = strings.TrimSpace(existingCC.TokenEnv)
+	}
+	effectiveUserEnv := strings.TrimSpace(opts.UserEnv)
+	if effectiveUserEnv == "" {
+		effectiveUserEnv = strings.TrimSpace(existingCC.UserEnv)
+	}
+	effectivePasswordEnv := strings.TrimSpace(opts.PasswordEnv)
+	if effectivePasswordEnv == "" {
+		effectivePasswordEnv = strings.TrimSpace(existingCC.PasswordEnv)
+	}
+	effectiveCredsFile := strings.TrimSpace(opts.CredsFile)
+	if effectiveCredsFile == "" {
+		effectiveCredsFile = strings.TrimSpace(existingCC.CredsFile)
+	}
+	effectiveCAFile := strings.TrimSpace(caFile)
+	if effectiveCAFile == "" {
+		effectiveCAFile = strings.TrimSpace(opts.CAFile)
+	}
+	if effectiveCAFile == "" && !opts.NoTLS && existingCC.TLS != nil {
+		effectiveCAFile = strings.TrimSpace(existingCC.TLS.CAFile)
+	}
+
+	buildNatsBlock := func(provision bool) map[string]any {
+		m := map[string]any{
+			"type":      "nats",
+			"servers":   []string{natsURL},
+			"namespace": namespace,
+			"provision": provision,
+		}
+		if effectiveCAFile != "" {
+			m["tls"] = map[string]any{"ca_file": effectiveCAFile}
+		}
+		if effectiveTokenEnv != "" {
+			m["token_env"] = effectiveTokenEnv
+		}
+		if effectiveUserEnv != "" {
+			m["user_env"] = effectiveUserEnv
+		}
+		if effectivePasswordEnv != "" {
+			m["password_env"] = effectivePasswordEnv
+		}
+		if effectiveCredsFile != "" {
+			m["creds_file"] = effectiveCredsFile
+		}
+		return m
+	}
+
 	if _, ok := doc["agent"]; !ok && opts.Agent != "" && opts.Agent != "agent-bus-authority" {
 		doc["agent"] = opts.Agent
 	}
@@ -242,32 +309,18 @@ func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
 	if ads == nil {
 		ads = map[string]any{}
 	}
-	ads["nats"] = natsCfg
+	ads["nats"] = buildNatsBlock(false)
 	doc["adapters"] = ads
 
-	storeRef := map[string]any{
-		"type":      "nats",
-		"servers":   []string{natsURL},
-		"namespace": opts.Namespace,
-		"provision": false,
-	}
-	mailboxRef := map[string]any{
-		"type":      "nats",
-		"servers":   []string{natsURL},
-		"namespace": opts.Namespace,
-		"provision": true,
-	}
-	if caFile != "" {
-		storeRef["tls"] = map[string]any{"ca_file": caFile}
-		mailboxRef["tls"] = map[string]any{"ca_file": caFile}
-	}
-	doc["directory"] = storeRef
-	doc["mailbox"] = mailboxRef
+	doc["directory"] = buildNatsBlock(false)
+	doc["mailbox"] = buildNatsBlock(true)
+
 	protoDoc, _ := doc["protocol"].(map[string]any)
 	if protoDoc == nil {
 		protoDoc = map[string]any{}
 	}
-	protoDoc["store"] = storeRef
+	delete(protoDoc, "store")
+	protoDoc["registry"] = buildNatsBlock(false)
 	doc["protocol"] = protoDoc
 
 	if err := writeJSONAtomic(target, doc, 0o600); err != nil {
@@ -325,7 +378,10 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		if len(clientURLs) == 0 {
 			return buserr.New("usage", "--external-nats requires a non-empty URL")
 		}
-		if nm := natsAdapterMap(cfg); nm != nil {
+		if opts.CAFile != "" {
+			caFile = opts.CAFile
+			tlsEnabled = true
+		} else if nm := natsAdapterMap(cfg); nm != nil {
 			ccExisting := natsutil.ClientConfigFromMap(nm)
 			if ccExisting.TLS != nil && ccExisting.TLS.CAFile != "" {
 				caFile = ccExisting.TLS.CAFile
@@ -426,6 +482,18 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 	if caFile != "" {
 		cc.TLS = &natsutil.TLSClientConfig{CAFile: caFile}
 	}
+	if opts.TokenEnv != "" {
+		cc.TokenEnv = opts.TokenEnv
+	}
+	if opts.UserEnv != "" {
+		cc.UserEnv = opts.UserEnv
+	}
+	if opts.PasswordEnv != "" {
+		cc.PasswordEnv = opts.PasswordEnv
+	}
+	if opts.CredsFile != "" {
+		cc.CredsFile = opts.CredsFile
+	}
 
 	js, err := natsutil.OpenJetStream(ctx, cc, opts.Env)
 	if err != nil {
@@ -518,6 +586,18 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 	}
 	if caFile != "" {
 		natsMap["tls"] = map[string]any{"ca_file": caFile}
+	}
+	if opts.TokenEnv != "" {
+		natsMap["token_env"] = opts.TokenEnv
+	}
+	if opts.UserEnv != "" {
+		natsMap["user_env"] = opts.UserEnv
+	}
+	if opts.PasswordEnv != "" {
+		natsMap["password_env"] = opts.PasswordEnv
+	}
+	if opts.CredsFile != "" {
+		natsMap["creds_file"] = opts.CredsFile
 	}
 	cfgCopy := map[string]any{}
 	if b, mErr := json.Marshal(cfg.Raw); mErr == nil {
@@ -776,6 +856,21 @@ func serviceConfig(opts Options) *kservice.Config {
 	if opts.Port != 0 {
 		args = append(args, "--port", strconv.Itoa(opts.Port))
 	}
+	if opts.CAFile != "" {
+		args = append(args, "--ca-file", opts.CAFile)
+	}
+	if opts.TokenEnv != "" {
+		args = append(args, "--token-env", opts.TokenEnv)
+	}
+	if opts.UserEnv != "" {
+		args = append(args, "--user-env", opts.UserEnv)
+	}
+	if opts.PasswordEnv != "" {
+		args = append(args, "--password-env", opts.PasswordEnv)
+	}
+	if opts.CredsFile != "" {
+		args = append(args, "--creds-file", opts.CredsFile)
+	}
 	if opts.NoTLS {
 		args = append(args, "--no-tls")
 	}
@@ -847,6 +942,10 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 		Namespace:    flags.Str("namespace"),
 		TLSDir:       flags.Str("tls-dir"),
 		CAFile:       flags.Str("ca-file"),
+		TokenEnv:     flags.Str("token-env"),
+		UserEnv:      flags.Str("user-env"),
+		PasswordEnv:  flags.Str("password-env"),
+		CredsFile:    flags.Str("creds-file"),
 		NoTLS:        flags.Bool("no-tls"),
 		Agent:        flags.Str("agent"),
 		WriteProfile: flags.Bool("write-profile"),
@@ -931,116 +1030,481 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 			}
 			nLines = n
 		}
-		raw, err := os.ReadFile(logPath)
+		lines, total, exists, err := readTailLogLines(logPath, nLines)
 		if err != nil {
-			if os.IsNotExist(err) {
-				if flags.Bool("json") {
-					_, _ = fmt.Fprintln(rt.Stdout, `{"lines":[],"log_file":"`+logPath+`"}`)
-				} else {
-					_, _ = fmt.Fprintln(rt.Stdout, "no service logs yet")
-				}
-				return cli.ExitOK, nil
-			}
 			return cli.ExitError, err
 		}
-		var all []string
-		sc := bufio.NewScanner(strings.NewReader(string(raw)))
-		for sc.Scan() {
-			all = append(all, sc.Text())
-		}
-		if len(all) > nLines {
-			all = all[len(all)-nLines:]
+		if !exists {
+			if flags.Bool("json") {
+				b, _ := json.MarshalIndent(map[string]any{"log_file": logPath, "lines": []string{}, "total_lines": 0}, "", "  ")
+				_, _ = fmt.Fprintln(rt.Stdout, string(b))
+			} else {
+				_, _ = fmt.Fprintln(rt.Stdout, "no service logs yet")
+			}
+			return cli.ExitOK, nil
 		}
 		if flags.Bool("json") {
-			b, _ := json.MarshalIndent(map[string]any{"log_file": logPath, "lines": all}, "", "  ")
+			b, _ := json.MarshalIndent(map[string]any{"log_file": logPath, "lines": lines, "total_lines": total}, "", "  ")
 			_, _ = fmt.Fprintln(rt.Stdout, string(b))
 		} else {
-			_, _ = fmt.Fprintln(rt.Stdout, strings.Join(all, "\n"))
+			_, _ = fmt.Fprintln(rt.Stdout, strings.Join(lines, "\n"))
 		}
 		return cli.ExitOK, nil
 
 	case "install", "uninstall", "start", "stop", "restart":
-		prg := &serviceProgram{opts: opts}
-		svc, err := kservice.New(prg, serviceConfig(opts))
+		out, err := runServiceControl(opts, sub, defaultControlHooks())
 		if err != nil {
 			return cli.ExitError, err
 		}
-		if sub == "install" && (opts.WriteProfile || opts.Profile != "") {
-			// Ensure TLS PKI exists prior to install if embedded mode.
-			if !opts.NoTLS && opts.ExternalNATS == "" {
-				b, certErr := tlsutil.EnsureCAAndServerCert(tlsutil.CertOptions{Dir: opts.TLSDir, Hosts: collectSANHosts(opts)})
-				if certErr != nil {
-					return cli.ExitError, certErr
-				}
-				p := opts.Port
-				if p <= 0 {
-					p = 4222
-				}
-				dh := dialableHost(opts.Host)
-				if strings.Contains(dh, ":") && !strings.HasPrefix(dh, "[") {
-					dh = "[" + dh + "]"
-				}
-				_, _ = WriteTrustedProfile(opts, fmt.Sprintf("tls://%s:%d", dh, p), b.CAFile)
-			} else if opts.ExternalNATS != "" {
-				first := strings.TrimSpace(strings.Split(opts.ExternalNATS, ",")[0])
-				_, _ = WriteTrustedProfile(opts, first, opts.CAFile)
-			}
-		}
-		if err := kservice.Control(svc, sub); err != nil {
-			switch sub {
-			case "start":
-				pid, dErr := startDetachedDaemon(opts)
-				if dErr != nil {
-					return cli.ExitError, err
-				}
-				out := map[string]any{"ok": true, "action": sub, "service": svc.String(), "mode": "detached", "pid": pid}
-				if flags.Bool("json") {
-					b, _ := json.MarshalIndent(out, "", "  ")
-					_, _ = fmt.Fprintln(rt.Stdout, string(b))
-				} else {
-					_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (detached pid=%d)\n", sub, pid)
-				}
-				return cli.ExitOK, nil
-			case "stop":
-				if sErr := stopDetachedService(opts.Root); sErr != nil {
-					return cli.ExitError, sErr
-				}
-				out := map[string]any{"ok": true, "action": sub, "service": svc.String(), "mode": "detached"}
-				if flags.Bool("json") {
-					b, _ := json.MarshalIndent(out, "", "  ")
-					_, _ = fmt.Fprintln(rt.Stdout, string(b))
-				} else {
-					_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (detached)\n", sub)
-				}
-				return cli.ExitOK, nil
-			case "restart":
-				_ = stopDetachedService(opts.Root)
-				pid, dErr := startDetachedDaemon(opts)
-				if dErr != nil {
-					return cli.ExitError, err
-				}
-				out := map[string]any{"ok": true, "action": sub, "service": svc.String(), "mode": "detached", "pid": pid}
-				if flags.Bool("json") {
-					b, _ := json.MarshalIndent(out, "", "  ")
-					_, _ = fmt.Fprintln(rt.Stdout, string(b))
-				} else {
-					_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (detached pid=%d)\n", sub, pid)
-				}
-				return cli.ExitOK, nil
-			default:
-				return cli.ExitError, err
-			}
-		}
-		out := map[string]any{"ok": true, "action": sub, "service": svc.String()}
 		if flags.Bool("json") {
 			b, _ := json.MarshalIndent(out, "", "  ")
 			_, _ = fmt.Fprintln(rt.Stdout, string(b))
+		} else if out["mode"] == "detached" {
+			if pid, _ := out["pid"].(int); pid > 0 {
+				_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (detached pid=%d)\n", sub, pid)
+			} else {
+				_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (detached)\n", sub)
+			}
 		} else {
-			_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (%s)\n", sub, svc.String())
+			_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (%v)\n", sub, out["service"])
 		}
 		return cli.ExitOK, nil
 
 	default:
 		return cli.ExitUsage, buserr.New("usage", "unknown service subcommand: "+slices.Clone(args)[0])
 	}
+}
+
+type controlHooks struct {
+	statusFn         func(opts Options) (string, error)
+	controlFn        func(opts Options, action string) (string, error)
+	startDetachedFn  func(opts Options) (int, error)
+	stopDetachedFn   func(root string) error
+	readDescriptorFn func(root string) map[string]any
+}
+
+var mcpControlHooksOverride *controlHooks
+
+func defaultControlHooks() controlHooks {
+	return controlHooks{
+		statusFn: defaultServiceStatus,
+		controlFn: func(opts Options, action string) (string, error) {
+			svc, err := kservice.New(&serviceProgram{opts: opts}, serviceConfig(opts))
+			if err != nil {
+				return "", err
+			}
+			return svc.String(), kservice.Control(svc, action)
+		},
+		startDetachedFn:  startDetachedDaemon,
+		stopDetachedFn:   stopDetachedService,
+		readDescriptorFn: bus.ReadServiceDescriptor,
+	}
+}
+
+func resolveControlHooks(override *controlHooks) controlHooks {
+	h := defaultControlHooks()
+	if override == nil {
+		return h
+	}
+	if override.statusFn != nil {
+		h.statusFn = override.statusFn
+	}
+	if override.controlFn != nil {
+		h.controlFn = override.controlFn
+	}
+	if override.startDetachedFn != nil {
+		h.startDetachedFn = override.startDetachedFn
+	}
+	if override.stopDetachedFn != nil {
+		h.stopDetachedFn = override.stopDetachedFn
+	}
+	if override.readDescriptorFn != nil {
+		h.readDescriptorFn = override.readDescriptorFn
+	}
+	return h
+}
+
+func cloneDescriptorMap(desc map[string]any) map[string]any {
+	if desc == nil {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(desc))
+	for k, v := range desc {
+		out[k] = v
+	}
+	return out
+}
+
+func runServiceControl(opts Options, action string, hooks controlHooks) (map[string]any, error) {
+	switch action {
+	case "install", "uninstall", "start", "stop", "restart":
+	default:
+		return nil, buserr.New("usage", "action must be one of install, start, stop, restart, uninstall")
+	}
+
+	if action == "install" && (opts.WriteProfile || opts.Profile != "") {
+		// Ensure TLS PKI exists prior to install if embedded mode.
+		if !opts.NoTLS && opts.ExternalNATS == "" {
+			b, certErr := tlsutil.EnsureCAAndServerCert(tlsutil.CertOptions{Dir: opts.TLSDir, Hosts: collectSANHosts(opts)})
+			if certErr != nil {
+				return nil, certErr
+			}
+			p := opts.Port
+			if p <= 0 {
+				p = 4222
+			}
+			dh := dialableHost(opts.Host)
+			if strings.Contains(dh, ":") && !strings.HasPrefix(dh, "[") {
+				dh = "[" + dh + "]"
+			}
+			if _, wpErr := WriteTrustedProfile(opts, fmt.Sprintf("tls://%s:%d", dh, p), b.CAFile); wpErr != nil {
+				return nil, wpErr
+			}
+		} else if opts.ExternalNATS != "" {
+			first := strings.TrimSpace(strings.Split(opts.ExternalNATS, ",")[0])
+			if _, wpErr := WriteTrustedProfile(opts, first, opts.CAFile); wpErr != nil {
+				return nil, wpErr
+			}
+		} else {
+			p := opts.Port
+			if p <= 0 {
+				p = 4222
+			}
+			dh := dialableHost(opts.Host)
+			if strings.Contains(dh, ":") && !strings.HasPrefix(dh, "[") {
+				dh = "[" + dh + "]"
+			}
+			if _, wpErr := WriteTrustedProfile(opts, fmt.Sprintf("nats://%s:%d", dh, p), ""); wpErr != nil {
+				return nil, wpErr
+			}
+		}
+	}
+
+	svcName, err := hooks.controlFn(opts, action)
+	if err != nil {
+		switch action {
+		case "start":
+			pid, dErr := hooks.startDetachedFn(opts)
+			if dErr != nil {
+				return nil, err
+			}
+			desc := cloneDescriptorMap(hooks.readDescriptorFn(opts.Root))
+			return map[string]any{
+				"ok":         true,
+				"action":     action,
+				"status":     "running",
+				"mode":       "detached",
+				"service":    svcName,
+				"pid":        pid,
+				"descriptor": desc,
+			}, nil
+		case "stop":
+			if sErr := hooks.stopDetachedFn(opts.Root); sErr != nil {
+				return nil, sErr
+			}
+			desc := cloneDescriptorMap(hooks.readDescriptorFn(opts.Root))
+			return map[string]any{
+				"ok":         true,
+				"action":     action,
+				"status":     "stopped",
+				"mode":       "detached",
+				"service":    svcName,
+				"pid":        0,
+				"descriptor": desc,
+			}, nil
+		case "restart":
+			_ = hooks.stopDetachedFn(opts.Root)
+			pid, dErr := hooks.startDetachedFn(opts)
+			if dErr != nil {
+				return nil, err
+			}
+			desc := cloneDescriptorMap(hooks.readDescriptorFn(opts.Root))
+			return map[string]any{
+				"ok":         true,
+				"action":     action,
+				"status":     "running",
+				"mode":       "detached",
+				"service":    svcName,
+				"pid":        pid,
+				"descriptor": desc,
+			}, nil
+		default:
+			return nil, err
+		}
+	}
+
+	desc := cloneDescriptorMap(hooks.readDescriptorFn(opts.Root))
+	status := action
+	st, stErr := hooks.statusFn(opts)
+	switch action {
+	case "install":
+		if stErr == nil && st != "" && st != "not_installed" && st != "unsupported" {
+			status = st
+		} else {
+			status = "installed"
+		}
+	case "uninstall":
+		status = "uninstalled"
+	case "stop":
+		status = "stopped"
+	case "start", "restart":
+		if stErr == nil && st != "" && st != "unsupported" {
+			status = st
+		} else {
+			status = "running"
+		}
+	}
+
+	pid := 0
+	if action != "stop" && action != "uninstall" {
+		if running, _ := desc["running"].(bool); running {
+			pid = descriptorPID(desc)
+		}
+	}
+	return map[string]any{
+		"ok":         true,
+		"action":     action,
+		"status":     status,
+		"mode":       "os_service",
+		"service":    svcName,
+		"pid":        pid,
+		"descriptor": desc,
+	}, nil
+}
+
+func readTailLogLines(logPath string, nLines int) ([]string, int, bool, error) {
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []string{}, 0, false, nil
+		}
+		return nil, 0, false, err
+	}
+	all := []string{}
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		all = append(all, sc.Text())
+	}
+	if err := sc.Err(); err != nil {
+		return nil, 0, true, err
+	}
+	total := len(all)
+	tail := all
+	if nLines > 0 && len(tail) > nLines {
+		tail = tail[len(tail)-nLines:]
+	}
+	scrubbed := make([]string, len(tail))
+	for i, line := range tail {
+		scrubbed[i] = secrets.ScrubText(line)
+	}
+	return scrubbed, total, true, nil
+}
+
+func copyEnv(env map[string]string) map[string]string {
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		out[k] = v
+	}
+	return out
+}
+
+func mcpArgString(args map[string]any, key string) (string, error) {
+	if args == nil {
+		return "", nil
+	}
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", buserr.New("usage", fmt.Sprintf("%s must be a string", key))
+	}
+	return strings.TrimSpace(s), nil
+}
+
+func mcpArgBool(args map[string]any, key string) (bool, error) {
+	if args == nil {
+		return false, nil
+	}
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return false, nil
+	}
+	b, ok := raw.(bool)
+	if !ok {
+		return false, buserr.New("usage", fmt.Sprintf("%s must be a boolean", key))
+	}
+	return b, nil
+}
+
+func mcpArgInt(args map[string]any, key string) (int, bool, error) {
+	if args == nil {
+		return 0, false, nil
+	}
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return 0, false, nil
+	}
+	switch v := raw.(type) {
+	case int:
+		return v, true, nil
+	case int64:
+		return int(v), true, nil
+	case float64:
+		if v != float64(int(v)) {
+			return 0, false, buserr.New("usage", fmt.Sprintf("%s must be an integer", key))
+		}
+		return int(v), true, nil
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return 0, false, buserr.New("usage", fmt.Sprintf("%s must be an integer", key))
+		}
+		return int(n), true, nil
+	default:
+		return 0, false, buserr.New("usage", fmt.Sprintf("%s must be an integer", key))
+	}
+}
+
+// MCPServiceControl executes OS service + detached fallback lifecycle actions for MCP tool handlers.
+func MCPServiceControl(ctx context.Context, cwd string, env map[string]string, args map[string]any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	actionRaw, err := mcpArgString(args, "action")
+	if err != nil {
+		return nil, err
+	}
+	action := strings.ToLower(actionRaw)
+	switch action {
+	case "install", "start", "stop", "restart", "uninstall":
+	default:
+		return nil, buserr.New("usage", "action must be one of install, start, stop, restart, uninstall")
+	}
+
+	profile, err := mcpArgString(args, "profile")
+	if err != nil {
+		return nil, err
+	}
+	root, err := mcpArgString(args, "root")
+	if err != nil {
+		return nil, err
+	}
+	extNATS, err := mcpArgString(args, "external_nats")
+	if err != nil {
+		return nil, err
+	}
+	host, err := mcpArgString(args, "host")
+	if err != nil {
+		return nil, err
+	}
+	port, hasPort, err := mcpArgInt(args, "port")
+	if err != nil {
+		return nil, err
+	}
+	if hasPort && (port < 0 || port > 65535) {
+		return nil, buserr.New("usage", "port must be between 0 and 65535")
+	}
+	namespace, err := mcpArgString(args, "namespace")
+	if err != nil {
+		return nil, err
+	}
+	caFile, err := mcpArgString(args, "ca_file")
+	if err != nil {
+		return nil, err
+	}
+	tokenEnv, err := mcpArgString(args, "token_env")
+	if err != nil {
+		return nil, err
+	}
+	userEnv, err := mcpArgString(args, "user_env")
+	if err != nil {
+		return nil, err
+	}
+	passwordEnv, err := mcpArgString(args, "password_env")
+	if err != nil {
+		return nil, err
+	}
+	credsFile, err := mcpArgString(args, "creds_file")
+	if err != nil {
+		return nil, err
+	}
+	noTLS, err := mcpArgBool(args, "no_tls")
+	if err != nil {
+		return nil, err
+	}
+	writeProfile, err := mcpArgBool(args, "write_profile")
+	if err != nil {
+		return nil, err
+	}
+
+	opts := Options{
+		CWD:          cwd,
+		Env:          copyEnv(env),
+		Profile:      profile,
+		Root:         root,
+		ExternalNATS: extNATS,
+		Host:         host,
+		Port:         port,
+		Namespace:    namespace,
+		CAFile:       caFile,
+		TokenEnv:     tokenEnv,
+		UserEnv:      userEnv,
+		PasswordEnv:  passwordEnv,
+		CredsFile:    credsFile,
+		NoTLS:        noTLS,
+		WriteProfile: writeProfile,
+	}
+	if _, err := resolveServicePaths(&opts); err != nil {
+		return nil, err
+	}
+	return runServiceControl(opts, action, resolveControlHooks(mcpControlHooksOverride))
+}
+
+// MCPServiceLogs returns the secret-scrubbed tail of `<root>/logs/service.log` for MCP tool handlers.
+func MCPServiceLogs(ctx context.Context, cwd string, env map[string]string, args map[string]any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	profile, err := mcpArgString(args, "profile")
+	if err != nil {
+		return nil, err
+	}
+	root, err := mcpArgString(args, "root")
+	if err != nil {
+		return nil, err
+	}
+	nLines := 100
+	if rawLines, hasLines, err := mcpArgInt(args, "lines"); err != nil {
+		return nil, err
+	} else if hasLines {
+		nLines = rawLines
+	}
+	if nLines < 1 {
+		nLines = 1
+	} else if nLines > 500 {
+		nLines = 500
+	}
+
+	opts := Options{
+		CWD:     cwd,
+		Env:     copyEnv(env),
+		Profile: profile,
+		Root:    root,
+	}
+	if _, err := resolveServicePaths(&opts); err != nil {
+		return nil, err
+	}
+	logPath := filepath.Join(opts.Root, "logs", "service.log")
+	lines, total, _, err := readTailLogLines(logPath, nLines)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"log_file":    logPath,
+		"lines":       lines,
+		"total_lines": total,
+	}, nil
 }

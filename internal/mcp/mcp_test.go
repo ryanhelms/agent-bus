@@ -4,15 +4,23 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
+
 	"github.com/ryanhelms/agent-bus/internal/bus"
+	"github.com/ryanhelms/agent-bus/internal/enroll"
+	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/extensions"
+	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 )
 
@@ -322,5 +330,946 @@ func TestMCPServeSubscriptionsAndNonConsumingInbox(t *testing.T) {
 	_ = pwIn.Close()
 	if err := <-serveDone; err != nil {
 		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+func callToolJSON(t *testing.T, srv *Server, env map[string]string, name string, args map[string]any) (rawText string, isErr bool, rpcErr map[string]any) {
+	t.Helper()
+	resp := srv.HandleRequest(context.Background(), RPCRequest{
+		JSONRPC: "2.0",
+		ID:      1,
+		Method:  "tools/call",
+		Params:  map[string]any{"name": name, "arguments": args},
+	}, env, nil)
+	if em, ok := resp["error"].(map[string]any); ok && em != nil {
+		return "", true, em
+	}
+	res := resp["result"].(map[string]any)
+	isErr, _ = res["isError"].(bool)
+	content := res["content"].([]map[string]any)
+	text, _ := content[0]["text"].(string)
+	return text, isErr, nil
+}
+
+func TestOperationalToolsListAndSchemas(t *testing.T) {
+	cwd, _, env := setupMCPEnv(t)
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+	resp := srv.HandleRequest(context.Background(), RPCRequest{JSONRPC: "2.0", ID: 1, Method: "tools/list"}, env, nil)
+	tools := resp["result"].(map[string]any)["tools"].([]ToolDef)
+
+	byName := make(map[string]ToolDef, len(tools))
+	validTypes := []string{"string", "integer", "boolean", "array", "object"}
+	for _, td := range tools {
+		if td.Name == "" || td.Description == "" {
+			t.Fatalf("tool missing name or description: %+v", td)
+		}
+		if _, dup := byName[td.Name]; dup {
+			t.Fatalf("duplicate tool %q", td.Name)
+		}
+		byName[td.Name] = td
+
+		if td.InputSchema["type"] != "object" {
+			t.Fatalf("tool %s inputSchema type=%v, want object", td.Name, td.InputSchema["type"])
+		}
+		if td.InputSchema["additionalProperties"] != false {
+			t.Fatalf("tool %s additionalProperties=%v, want false", td.Name, td.InputSchema["additionalProperties"])
+		}
+		props, _ := td.InputSchema["properties"].(map[string]any)
+		for pk, pv := range props {
+			pm, ok := pv.(map[string]any)
+			if !ok {
+				t.Fatalf("tool %s property %s schema is not a map", td.Name, pk)
+			}
+			pt, _ := pm["type"].(string)
+			if !slices.Contains(validTypes, pt) {
+				t.Fatalf("tool %s property %s has unsupported schema type %q", td.Name, pk, pt)
+			}
+		}
+		if reqs, ok := td.InputSchema["required"].([]string); ok {
+			for _, rk := range reqs {
+				if _, exists := props[rk]; !exists {
+					t.Fatalf("tool %s required field %q not in properties", td.Name, rk)
+				}
+			}
+		}
+		if _, err := json.Marshal(td); err != nil {
+			t.Fatalf("tool %s JSON marshal failed: %v", td.Name, err)
+		}
+	}
+
+	wantOps := []string{
+		"records",
+		"setup_status", "setup_configure", "config_explain",
+		"service_control", "service_logs", "update_check", "update_apply",
+		"wait", "retry", "retry_acks", "compact", "adapter_pause", "adapter_resume",
+		"extension_health", "extension_run", "extension_dlq",
+		"enroll_key", "enroll_request", "enroll_pending", "enroll_accept", "enroll_auto_status",
+		"nats_provision", "nats_provision_mailbox", "nats_grants",
+	}
+	for _, n := range wantOps {
+		if _, ok := byName[n]; !ok {
+			t.Fatalf("missing operational MCP tool %q", n)
+		}
+	}
+
+	// Human/CLI-gated enrollment tools must never be registered on MCP.
+	for _, forbidden := range []string{"enroll_approve", "enroll_revoke", "enroll_auto_release"} {
+		if _, ok := byName[forbidden]; ok {
+			t.Fatalf("forbidden human-gated tool %q must not be exposed via MCP", forbidden)
+		}
+	}
+
+	// Verify readOnlyHint annotations on read-only operational tools.
+	for _, ro := range []string{
+		"setup_status", "config_explain", "service_logs", "update_check",
+		"wait", "extension_health", "enroll_pending", "enroll_auto_status", "nats_grants",
+	} {
+		if byName[ro].Annotations["readOnlyHint"] != true {
+			t.Fatalf("tool %q expected readOnlyHint=true, got %+v", ro, byName[ro].Annotations)
+		}
+	}
+	if byName["enroll_key"].Annotations["readOnlyHint"] != false {
+		t.Fatalf("enroll_key expected readOnlyHint=false, got %+v", byName["enroll_key"].Annotations)
+	}
+}
+
+func TestReadyInstructionsExternalNATS(t *testing.T) {
+	cwd, _, env := setupMCPEnv(t)
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"agent":  "agent-alpha",
+		"root":   env["AGENT_BUS_ROOT"],
+		"routes": []string{"nats"},
+		"adapters": map[string]any{
+			"nats": map[string]any{
+				"type":    "nats",
+				"servers": []string{"tls://nats.example.internal:4222"},
+			},
+		},
+	})
+	if err := os.WriteFile(env["AGENT_BUS_CONFIG"], cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+	initResp := srv.HandleRequest(context.Background(), RPCRequest{
+		JSONRPC: "2.0", ID: 1, Method: "initialize",
+		Params: map[string]any{"protocolVersion": "2025-11-25"},
+	}, env, nil)
+	instr, _ := initResp["result"].(map[string]any)["instructions"].(string)
+	if !strings.Contains(instr, "mode=external") || !strings.Contains(instr, "nats=tls://nats.example.internal:4222") {
+		t.Fatalf("expected mode=external and nats URL in instructions, got: %q", instr)
+	}
+}
+
+func TestDoctorWarningsNotIsErrorAndIdentityClearMeta(t *testing.T) {
+	cwd, root, env := setupMCPEnv(t)
+	// Open multi-harness config without a static default agent produces exit=4 (warnings only).
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"root":   root,
+		"routes": []string{"local"},
+		"adapters": map[string]any{
+			"local": map[string]any{"type": "local"},
+		},
+	})
+	if err := os.WriteFile(env["AGENT_BUS_CONFIG"], cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	openEnv := map[string]string{}
+	for k, v := range env {
+		if k != "AGENT_BUS_AGENT" {
+			openEnv[k] = v
+		}
+	}
+
+	srv := NewServer(ServerOptions{CWD: cwd, Env: openEnv})
+	txt, isErr, rpcErr := callToolJSON(t, srv, openEnv, "doctor", map[string]any{"offline": true})
+	if rpcErr != nil {
+		t.Fatalf("doctor rpcErr: %+v", rpcErr)
+	}
+	if isErr {
+		t.Fatalf("doctor warnings-only must return isError=false, got isError=true body=%s", txt)
+	}
+	var rep bus.DoctorReport
+	if err := json.Unmarshal([]byte(txt), &rep); err != nil {
+		t.Fatalf("decode doctor report: %v", err)
+	}
+	if rep.Exit != 4 || rep.Warn == 0 || rep.Fail != 0 {
+		t.Fatalf("expected warnings-only exit=4 warn>0 fail=0, got %+v", rep)
+	}
+
+	// Verify identity_ensure attaches metadata and clear_meta clears it cleanly.
+	txt1, isErr, rpcErr := callToolJSON(t, srv, openEnv, "identity_ensure", map[string]any{
+		"metadata": map[string]any{"role": "reviewer"},
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("identity_ensure attach failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt1)
+	}
+	var id1 map[string]any
+	_ = json.Unmarshal([]byte(txt1), &id1)
+	if m, _ := id1["metadata"].(map[string]any); m["role"] != "reviewer" {
+		t.Fatalf("expected metadata role=reviewer, got %+v", id1)
+	}
+
+	txt2, isErr, rpcErr := callToolJSON(t, srv, openEnv, "identity_ensure", map[string]any{
+		"clear_meta": true,
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("identity_ensure clear_meta failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt2)
+	}
+	var id2 map[string]any
+	_ = json.Unmarshal([]byte(txt2), &id2)
+	if m, _ := id2["metadata"].(map[string]any); len(m) != 0 {
+		t.Fatalf("expected cleared metadata, got %+v", id2["metadata"])
+	}
+}
+
+func TestRoomInviteMultipleAgentsAndSendMachineLine(t *testing.T) {
+	cwd, _, env := setupMCPEnv(t)
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+
+	// Create room
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "room_create", map[string]any{
+		"room":    "design-sync",
+		"purpose": "multi-agent invite test",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("room_create failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// Invite multiple agents via agents[]
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "room_invite", map[string]any{
+		"room":   "design-sync",
+		"agents": []any{"agent-beta", "agent-gamma"},
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("room_invite agents[] failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var invRes []map[string]any
+	if err := json.Unmarshal([]byte(txt), &invRes); err != nil || len(invRes) != 2 {
+		t.Fatalf("expected 2 invite results, got %s (err=%v)", txt, err)
+	}
+
+	// Backwards-compatible single agent still works
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "room_invite", map[string]any{
+		"room":  "design-sync",
+		"agent": "agent-delta",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("room_invite single agent failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// Missing both agent and agents errors cleanly
+	_, isErr, _ = callToolJSON(t, srv, env, "room_invite", map[string]any{"room": "design-sync"})
+	if !isErr {
+		t.Fatalf("expected error when neither agent nor agents supplied")
+	}
+
+	// Send with machine-line helper arguments
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      "agent-beta",
+		"marker":  "PROGRESS",
+		"subject": "PROJ-42 build green",
+		"body":    "All unit tests pass.",
+		"key":     "PROJ-42",
+		"state":   "pass",
+		"pr":      17,
+		"head":    "abcdef0123456789",
+		"asof":    "100",
+		"re":      "101",
+		"jira":    "102",
+		"turn":    "agent-beta",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("send with machine-line failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var sendOut map[string]any
+	_ = json.Unmarshal([]byte(txt), &sendOut)
+	envMap := sendOut["envelope"].(map[string]any)
+	body, _ := envMap["body"].(string)
+	parsed := envelope.ParseLine(body)
+	if parsed == nil || parsed.Key != "PROJ-42" || parsed.State != "pass" || parsed.PR == nil || *parsed.PR != 17 || parsed.Head == nil || *parsed.Head != "abcdef012345" {
+		t.Fatalf("unexpected parsed machine line from body %q: %+v", body, parsed)
+	}
+	if !strings.HasSuffix(body, "All unit tests pass.") {
+		t.Fatalf("expected original body appended after machine line, got %q", body)
+	}
+}
+
+func TestRecordsEndToEnd(t *testing.T) {
+	cwd, _, env := setupMCPEnv(t)
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+
+	// Send a recorded message with ticket key
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      "agent-beta",
+		"marker":  "HANDOFF",
+		"subject": "PROJ-77 release handoff",
+		"body":    "Ready for review.",
+		"record":  true,
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("send --record failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// List pending records filtered by issue
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "records", map[string]any{
+		"action": "list",
+		"status": "pending",
+		"issue":  "PROJ-77",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("records list failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var list []map[string]any
+	if err := json.Unmarshal([]byte(txt), &list); err != nil || len(list) != 1 {
+		t.Fatalf("expected 1 pending record, got %s", txt)
+	}
+	recID := list[0]["id"].(string)
+
+	// Show record
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "records", map[string]any{
+		"action": "show",
+		"id":     recID,
+	})
+	if rpcErr != nil || isErr || !strings.Contains(txt, recID) {
+		t.Fatalf("records show failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// Claim record
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "records", map[string]any{
+		"action": "claim",
+		"limit":  1,
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("records claim failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var claimed []map[string]any
+	if err := json.Unmarshal([]byte(txt), &claimed); err != nil || len(claimed) != 1 {
+		t.Fatalf("expected 1 claimed record, got %s", txt)
+	}
+	lease := claimed[0]["lease"].(string)
+	if lease == "" {
+		t.Fatalf("expected non-empty lease in claimed record: %+v", claimed[0])
+	}
+
+	// Stale lease rejected
+	_, isErr, _ = callToolJSON(t, srv, env, "records", map[string]any{
+		"action": "done",
+		"id":     recID,
+		"lease":  "wrong-lease",
+	})
+	if !isErr {
+		t.Fatalf("expected stale_lease error for mismatched lease")
+	}
+
+	// Mark done with matching lease + external ref
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "records", map[string]any{
+		"action": "done",
+		"id":     recID,
+		"lease":  lease,
+		"ref":    "https://tracker.example/issues/PROJ-77#comment-9",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("records done failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var doneDoc map[string]any
+	_ = json.Unmarshal([]byte(txt), &doneDoc)
+	if doneDoc["state"] != "done" || doneDoc["ref"] != "https://tracker.example/issues/PROJ-77#comment-9" {
+		t.Fatalf("unexpected done record: %+v", doneDoc)
+	}
+
+	// Send second record and test next -> fail -> next -> skip
+	_, isErr, _ = callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      "agent-beta",
+		"marker":  "EVIDENCE",
+		"subject": "No ticket record",
+		"body":    "Diagnostic snapshot.",
+		"record":  true,
+	})
+	if isErr {
+		t.Fatalf("second recorded send failed")
+	}
+	txt, isErr, _ = callToolJSON(t, srv, env, "records", map[string]any{"action": "next"})
+	if isErr {
+		t.Fatalf("records next failed: %s", txt)
+	}
+	var nxt map[string]any
+	_ = json.Unmarshal([]byte(txt), &nxt)
+	id2 := nxt["id"].(string)
+	lease2 := nxt["lease"].(string)
+
+	_, isErr, _ = callToolJSON(t, srv, env, "records", map[string]any{
+		"action": "fail", "id": id2, "lease": lease2, "reason": "temporary outage",
+	})
+	if isErr {
+		t.Fatalf("records fail errored unexpectedly")
+	}
+	txt, isErr, _ = callToolJSON(t, srv, env, "records", map[string]any{"action": "next"})
+	if isErr {
+		t.Fatalf("records next after fail errored: %s", txt)
+	}
+	_ = json.Unmarshal([]byte(txt), &nxt)
+	txt, isErr, _ = callToolJSON(t, srv, env, "records", map[string]any{
+		"action": "skip", "id": nxt["id"], "lease": nxt["lease"], "reason": "no ticket key",
+	})
+	if isErr || !strings.Contains(txt, `"skipped":true`) {
+		t.Fatalf("records skip failed: isErr=%v txt=%s", isErr, txt)
+	}
+}
+
+func TestSetupServiceUpdateCallbacksAndStatus(t *testing.T) {
+	cwd, root, env := setupMCPEnv(t)
+
+	// Write onboarding.json and verify setup_status reads it cleanly.
+	obBytes, _ := json.Marshal(map[string]any{
+		"version":      "2.1.0",
+		"wire_version": "2",
+		"mode":         "local",
+		"completed_at": "2026-01-01T00:00:00Z",
+	})
+	if err := os.WriteFile(filepath.Join(root, "onboarding.json"), obBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls []string
+	srv := NewServer(ServerOptions{
+		CWD: cwd,
+		Env: env,
+		SetupFn: func(_ context.Context, gotCWD string, _ map[string]string, args map[string]any) (any, error) {
+			calls = append(calls, "setup:"+strVal(args["mode"]))
+			return map[string]any{"ok": true, "mode": args["mode"], "cwd": gotCWD}, nil
+		},
+		ServiceControlFn: func(_ context.Context, _ string, _ map[string]string, args map[string]any) (any, error) {
+			calls = append(calls, "service:"+strVal(args["action"]))
+			return map[string]any{"ok": true, "action": args["action"]}, nil
+		},
+		ServiceLogsFn: func(_ context.Context, _ string, _ map[string]string, args map[string]any) (any, error) {
+			calls = append(calls, "logs")
+			return map[string]any{"lines": []string{"service ready"}, "limit": args["lines"]}, nil
+		},
+		UpdateCheckFn: func(_ context.Context, _ string, _ map[string]string, _ map[string]any) (any, error) {
+			calls = append(calls, "update_check")
+			return map[string]any{"update_available": false}, nil
+		},
+		UpdateApplyFn: func(_ context.Context, _ string, _ map[string]string, args map[string]any) (any, error) {
+			calls = append(calls, "update_apply")
+			return map[string]any{"applied": !boolArg(args["dry_run"]), "dry_run": boolArg(args["dry_run"])}, nil
+		},
+	})
+
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "setup_status", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("setup_status failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var st map[string]any
+	_ = json.Unmarshal([]byte(txt), &st)
+	if st["onboarded"] != true || st["mode"] != "local" || st["ready"] != true {
+		t.Fatalf("unexpected setup_status: %+v", st)
+	}
+
+	// Invoke all callback-backed tools
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "setup_configure", map[string]any{
+		"mode":          "external",
+		"external_nats": "tls://nats.example.internal:4222",
+		"token_env":     "NATS_AUTH_ENV",
+	})
+	if rpcErr != nil || isErr || !strings.Contains(txt, `"mode":"external"`) {
+		t.Fatalf("setup_configure failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// Reject embedded credentials in external_nats
+	badCredURL := "nats://" + "alice" + ":" + "notreal" + "@nats.example.internal:4222"
+	_, isErr, _ = callToolJSON(t, srv, env, "setup_configure", map[string]any{
+		"mode":          "external",
+		"external_nats": badCredURL,
+	})
+	if !isErr {
+		t.Fatalf("expected setup_configure to reject embedded URL credentials")
+	}
+
+	// Reject literal non-schema credential keys via additionalProperties=false
+	_, _, rpcErr = callToolJSON(t, srv, env, "setup_configure", map[string]any{
+		"mode":          "external",
+		"pass" + "word": "literal-not-allowed",
+	})
+	if rpcErr == nil || rpcErr["code"] != buserr.MCPInvalidParams {
+		t.Fatalf("expected -32602 for literal secret field, got %+v", rpcErr)
+	}
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"service_control", map[string]any{"action": "restart", "port": 4222}},
+		{"service_logs", map[string]any{"lines": 25}},
+		{"update_check", map[string]any{}},
+		{"update_apply", map[string]any{"dry_run": true, "force": false}},
+	} {
+		txt, isErr, rpcErr := callToolJSON(t, srv, env, tc.tool, tc.args)
+		if rpcErr != nil || isErr {
+			t.Fatalf("%s failed: isErr=%v rpcErr=%+v txt=%s", tc.tool, isErr, rpcErr, txt)
+		}
+	}
+	wantCalls := []string{"setup:external", "service:restart", "logs", "update_check", "update_apply"}
+	if !slices.Equal(calls, wantCalls) {
+		t.Fatalf("callback sequence mismatch: got %v want %v", calls, wantCalls)
+	}
+
+	// Nil callbacks return clear unavailable errors
+	nilSrv := NewServer(ServerOptions{CWD: cwd, Env: env})
+	for _, tool := range []string{"setup_configure", "service_logs", "update_check", "update_apply"} {
+		txt, isErr, _ := callToolJSON(t, nilSrv, env, tool, map[string]any{})
+		if !isErr || !strings.Contains(txt, "not enabled") {
+			t.Fatalf("expected unavailable error for %s with nil callback, got isErr=%v txt=%s", tool, isErr, txt)
+		}
+	}
+	txt, isErr, _ = callToolJSON(t, nilSrv, env, "service_control", map[string]any{"action": "start"})
+	if !isErr || !strings.Contains(txt, "not enabled") {
+		t.Fatalf("expected unavailable error for service_control with nil callback, got isErr=%v txt=%s", isErr, txt)
+	}
+}
+
+func TestConfigExplainWaitRecoveryPauseCompact(t *testing.T) {
+	cwd, root, env := setupMCPEnv(t)
+	// Write an untrusted .agent-bus.json in cwd to verify project_ignored reporting
+	_ = os.WriteFile(filepath.Join(cwd, ".agent-bus.json"), []byte(`{"routes":["nats"],"poll_ms":2000}`), 0o600)
+
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+
+	// 1. config_explain
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "config_explain", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("config_explain failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var explained map[string]any
+	_ = json.Unmarshal([]byte(txt), &explained)
+	if explained["root"] != root {
+		t.Fatalf("config_explain root mismatch: %+v", explained)
+	}
+	if pi, _ := explained["project_ignored"].([]any); len(pi) == 0 {
+		t.Fatalf("expected project_ignored entries for untrusted .agent-bus.json, got %+v", explained)
+	}
+
+	// 2. wait timeout (clean timed_out=true, message=null, isError=false)
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "wait", map[string]any{"timeout_seconds": 0})
+	if rpcErr != nil || isErr {
+		t.Fatalf("wait timeout must not be an error: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var waitTO map[string]any
+	_ = json.Unmarshal([]byte(txt), &waitTO)
+	if waitTO["timed_out"] != true || waitTO["message"] != nil {
+		t.Fatalf("expected timed_out=true and message=null, got %+v", waitTO)
+	}
+
+	// 3. wait match (delivers metadata without body)
+	bcAlpha, err := bus.Open(context.Background(), bus.OpenOptions{CWD: cwd, Env: env, NeedProtocol: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alphaAddr := bcAlpha.Endpoint
+	_ = bcAlpha.Close()
+
+	peerEnv := map[string]string{
+		"HOME":                 env["HOME"],
+		"XDG_CONFIG_HOME":      env["XDG_CONFIG_HOME"],
+		"XDG_STATE_HOME":       env["XDG_STATE_HOME"],
+		"AGENT_BUS_CONFIG":     env["AGENT_BUS_CONFIG"],
+		"AGENT_BUS_ROOT":       env["AGENT_BUS_ROOT"],
+		"AGENT_BUS_AGENT":      "agent-beta",
+		"AGENT_BUS_HOST":       "codex",
+		"AGENT_BUS_SESSION_ID": "beta-wait-sess",
+	}
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		bcBeta, oErr := bus.Open(context.Background(), bus.OpenOptions{CWD: cwd, Env: peerEnv, Agent: "agent-beta", NeedProtocol: true})
+		if oErr != nil {
+			return
+		}
+		_, _ = bcBeta.Send(context.Background(), bus.SendOptions{
+			To: alphaAddr, Marker: "QUESTION", Subject: "PROJ-88 Wait Ping", Body: "secret-free body text", Needs: "answer",
+		})
+		_ = bcBeta.Close()
+	}()
+
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "wait", map[string]any{
+		"timeout_seconds": 3,
+		"markers":         []any{"QUESTION"},
+		"needs":           "answer",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("wait match failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var waitHit map[string]any
+	_ = json.Unmarshal([]byte(txt), &waitHit)
+	if waitHit["timed_out"] != false {
+		t.Fatalf("expected timed_out=false, got %+v", waitHit)
+	}
+	msgMeta, _ := waitHit["message"].(map[string]any)
+	if msgMeta == nil || msgMeta["subject"] != "PROJ-88 Wait Ping" || msgMeta["marker"] != "QUESTION" {
+		t.Fatalf("unexpected wait metadata: %+v", msgMeta)
+	}
+	if _, hasBody := msgMeta["body"]; hasBody {
+		t.Fatalf("wait metadata must omit body, got %+v", msgMeta)
+	}
+
+	// 4. adapter_pause / adapter_resume
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "adapter_pause", map[string]any{"adapter": "local", "reason": "maintenance"})
+	if rpcErr != nil || isErr || !strings.Contains(txt, `"paused":true`) {
+		t.Fatalf("adapter_pause failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	_, isErr, _ = callToolJSON(t, srv, env, "send", map[string]any{
+		"to": "agent-beta", "marker": "PROGRESS", "subject": "paused check",
+	})
+	if !isErr {
+		t.Fatalf("expected send to fail while local adapter is paused")
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "adapter_resume", map[string]any{"adapter": "local"})
+	if rpcErr != nil || isErr || !strings.Contains(txt, `"paused":false`) {
+		t.Fatalf("adapter_resume failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// 5. retry / retry_acks
+	_, isErr, _ = callToolJSON(t, srv, env, "retry", map[string]any{"submission_id": "missing-sub"})
+	if !isErr {
+		t.Fatalf("expected error retrying non-existent submission_id")
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "retry_acks", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("retry_acks failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// 6. compact preview (default apply=false)
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "compact", map[string]any{"days": 7, "replay_days": 14})
+	if rpcErr != nil || isErr {
+		t.Fatalf("compact preview failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var cmp map[string]any
+	_ = json.Unmarshal([]byte(txt), &cmp)
+	if cmp["dry_run"] != true || cmp["applied"] != false || cmp["days"].(float64) != 7 || cmp["replay_days"].(float64) != 14 {
+		t.Fatalf("unexpected compact preview result: %+v", cmp)
+	}
+}
+
+func TestExtensionHealthRunAndDLQ(t *testing.T) {
+	cwd, root, env := setupMCPEnv(t)
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"agent":  "agent-alpha",
+		"root":   root,
+		"routes": []string{"local"},
+		"adapters": map[string]any{
+			"local": map[string]any{"type": "local"},
+		},
+		"extensions": map[string]any{
+			"demo": map[string]any{
+				"type": "fake",
+				"mode": "replicate",
+			},
+		},
+		"protocol": map[string]any{
+			"publishers": []string{"agent-alpha"},
+		},
+	})
+	if err := os.WriteFile(env["AGENT_BUS_CONFIG"], cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "extension_health", map[string]any{"name": "demo"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("extension_health failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var h map[string]any
+	_ = json.Unmarshal([]byte(txt), &h)
+	if h["ok"] != true {
+		t.Fatalf("expected extension_health ok=true, got %+v", h)
+	}
+
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "extension_run", map[string]any{"name": "demo"})
+	if rpcErr != nil || isErr || !strings.Contains(txt, `"demo"`) {
+		t.Fatalf("extension_run failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// Seed a dead-letter entry and test list -> replay -> purge
+	store := extensions.NewFileExtensionStore(filepath.Join(root, "state"), false)
+	seq := uint64(1)
+	dlRec, err := extensions.NormalizeDeadLetter("demo", &extensions.BackboneEvent{
+		Seq:  &seq,
+		Kind: "post",
+		TS:   "2026-01-01T00:00:00.000Z",
+	}, buserr.New("network", "transient"), 1, "seq-1", "2026-01-01T00:00:01.000Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddDeadLetter(context.Background(), "demo", dlRec); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "extension_dlq", map[string]any{"action": "list", "name": "demo"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("extension_dlq list failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var dlItems []map[string]any
+	if err := json.Unmarshal([]byte(txt), &dlItems); err != nil || len(dlItems) != 1 {
+		t.Fatalf("expected 1 DLQ item, got %s", txt)
+	}
+
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "extension_dlq", map[string]any{"action": "replay", "name": "demo", "id": "seq-1"})
+	if rpcErr != nil || isErr || !strings.Contains(txt, `"replayed":1`) {
+		t.Fatalf("extension_dlq replay failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// Re-seed and purge
+	store = extensions.NewFileExtensionStore(filepath.Join(root, "state"), false)
+	_, _ = store.AddDeadLetter(context.Background(), "demo", dlRec)
+	_ = store.Close()
+
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "extension_dlq", map[string]any{"action": "purge", "name": "demo"})
+	if rpcErr != nil || isErr || !strings.Contains(txt, `"purged":1`) {
+		t.Fatalf("extension_dlq purge failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+}
+
+func TestEnrollSafeToolsFlow(t *testing.T) {
+	cwd, root, env := setupMCPEnv(t)
+	env["AGENT_BUS_CREDENTIAL_STORE"] = "file"
+	env["AGENT_BUS_CREDENTIAL_DIR"] = filepath.Join(root, "creds")
+
+	// Configure agent-alpha as an approver so we can drive the full out-of-band approve + accept cycle.
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"agent":  "agent-alpha",
+		"root":   root,
+		"routes": []string{"local"},
+		"adapters": map[string]any{
+			"local": map[string]any{"type": "local"},
+		},
+		"registry": map[string]any{
+			"approvers": []string{"agent-alpha"},
+			"agents": map[string]any{
+				"agent-alpha": map[string]any{"may_send": "*"},
+			},
+		},
+	})
+	if err := os.WriteFile(env["AGENT_BUS_CONFIG"], cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+
+	// 1. enroll_key returns ONLY public key and fingerprint (never private key)
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "enroll_key", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("enroll_key failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	if strings.Contains(txt, "PRIVATE KEY") || strings.Contains(txt, "private_key") {
+		t.Fatalf("enroll_key must never expose private keys: %s", txt)
+	}
+	var keyOut map[string]any
+	_ = json.Unmarshal([]byte(txt), &keyOut)
+	approverFP, _ := keyOut["fingerprint"].(string)
+	if len(strVal(keyOut["public_key"])) != 64 || approverFP == "" {
+		t.Fatalf("unexpected enroll_key output: %+v", keyOut)
+	}
+
+	// 2. enroll_request for new agent-new produces valid agent-bus-enroll-request/2 line
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "enroll_request", map[string]any{
+		"agent": "agent-new",
+		"to":    "agent-alpha",
+		"role":  "worker",
+		"ttl":   "30m",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("enroll_request failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var reqOut map[string]any
+	_ = json.Unmarshal([]byte(txt), &reqOut)
+	reqLine := strVal(reqOut["request"])
+	if !strings.HasPrefix(reqLine, "agent-bus-enroll-request/2 ") {
+		t.Fatalf("expected agent-bus-enroll-request/2 prefix, got %q", reqLine)
+	}
+	parsedReq, err := enroll.DecodeRequest(reqLine)
+	if err != nil || parsedReq.Agent != "agent-new" || parsedReq.To != "agent-alpha" {
+		t.Fatalf("DecodeRequest failed: parsed=%+v err=%v", parsedReq, err)
+	}
+	reqWords := strVal(reqOut["words"])
+
+	// 3. enroll_pending lists the local pending request
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "enroll_pending", map[string]any{"agent": "agent-new"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("enroll_pending failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var pendOut map[string]any
+	_ = json.Unmarshal([]byte(txt), &pendOut)
+	if locals, _ := pendOut["local"].([]any); len(locals) != 1 {
+		t.Fatalf("expected 1 local pending request, got %+v", pendOut)
+	}
+
+	// 4. Human/CLI approver issues a signed grant blob
+	approverEnr, _, approverBC, err := openMCPEnroller(context.Background(), ServerOptions{CWD: cwd, Env: env}, env, "agent-alpha", false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postFalse := false
+	grantRes, err := approverEnr.Approve(context.Background(), reqWords, enroll.ApproveOptions{
+		Adapters:    []string{"local"},
+		Role:        "worker",
+		RequestBlob: &reqLine,
+		Blob:        true,
+		Post:        &postFalse,
+	})
+	_ = approverBC.Close()
+	if err != nil {
+		t.Fatalf("approver Approve failed: %v", err)
+	}
+	grantLine := strVal(grantRes["blob"])
+	if !strings.HasPrefix(grantLine, "agent-bus-enroll-grant/2 ") {
+		t.Fatalf("expected agent-bus-enroll-grant/2 line, got %q", grantLine)
+	}
+
+	// 5. enroll_accept rejects mismatched expected_approver_fingerprint
+	_, isErr, _ = callToolJSON(t, srv, env, "enroll_accept", map[string]any{
+		"agent":                         "agent-new",
+		"grant":                         grantLine,
+		"expected_approver_fingerprint": "wrong fingerprint words here",
+	})
+	if !isErr {
+		t.Fatalf("expected enroll_accept to reject mismatched approver fingerprint")
+	}
+
+	// 6. enroll_accept verifies Ed25519 signature and unseals grant with matching fingerprint
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "enroll_accept", map[string]any{
+		"agent":                         "agent-new",
+		"grant":                         grantLine,
+		"expected_approver_fingerprint": approverFP,
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("enroll_accept failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var accOut map[string]any
+	_ = json.Unmarshal([]byte(txt), &accOut)
+	if accOut["ok"] != true || accOut["agent"] != "agent-new" || accOut["approver"] != "agent-alpha" {
+		t.Fatalf("unexpected enroll_accept output: %+v", accOut)
+	}
+
+	// 7. enroll_auto_status returns standing-approval status
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "enroll_auto_status", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("enroll_auto_status failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var autoSt map[string]any
+	_ = json.Unmarshal([]byte(txt), &autoSt)
+	if _, hasPaused := autoSt["paused"]; !hasPaused {
+		t.Fatalf("expected paused key in enroll_auto_status: %+v", autoSt)
+	}
+}
+
+func TestNatsGrantsAndProvisioning(t *testing.T) {
+	cwd, root, env := setupMCPEnv(t)
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+
+	// 1. Verify nats_grants across all 5 roles
+	for _, tc := range []struct {
+		args    map[string]any
+		wantPub string
+		wantSub string
+	}{
+		{
+			args:    map[string]any{"role": "agent", "namespace": "team", "agent": "agent-alpha"},
+			wantPub: "team.rpc." + natsutil.AgentToken("agent-alpha"),
+			wantSub: "team.wake." + natsutil.AgentToken("agent-alpha"),
+		},
+		{
+			args:    map[string]any{"role": "authority", "namespace": "team", "inbox_prefix": "_INBOX.auth"},
+			wantPub: "$JS.API.STREAM.INFO.ABUS_team",
+			wantSub: "team.rpc.*",
+		},
+		{
+			args:    map[string]any{"role": "extension", "namespace": "team", "bridge": true, "agent": "agent-alpha"},
+			wantPub: "$JS.API.STREAM.INFO.ABUS_team",
+			wantSub: "team.events",
+		},
+		{
+			args:    map[string]any{"role": "mailbox", "agent": "agent-alpha", "bucket": "CUSTOM_MB"},
+			wantPub: "$KV." + natsutil.MailboxBuckets("CUSTOM_MB", "agent-alpha").Mailbox + ".>",
+			wantSub: "_INBOX.agent-alpha.>",
+		},
+		{
+			args:    map[string]any{"role": "directory", "bucket": "TEAM_IDS", "write": false, "inbox_prefix": "_INBOX.dir"},
+			wantPub: "$JS.API.DIRECT.GET.KV_TEAM_IDS.>",
+			wantSub: "_INBOX.dir.>",
+		},
+	} {
+		txt, isErr, rpcErr := callToolJSON(t, srv, env, "nats_grants", tc.args)
+		if rpcErr != nil || isErr {
+			t.Fatalf("nats_grants(%+v) failed: isErr=%v rpcErr=%+v txt=%s", tc.args, isErr, rpcErr, txt)
+		}
+		var out struct {
+			Permissions natsutil.PermissionSet `json:"permissions"`
+		}
+		if err := json.Unmarshal([]byte(txt), &out); err != nil {
+			t.Fatalf("decode nats_grants output: %v (%s)", err, txt)
+		}
+		if !slices.Contains(out.Permissions.Publish.Allow, tc.wantPub) || !slices.Contains(out.Permissions.Subscribe.Allow, tc.wantSub) {
+			t.Fatalf("nats_grants(%+v) missing expected grants pub=%q sub=%q in %+v", tc.args, tc.wantPub, tc.wantSub, out.Permissions)
+		}
+	}
+
+	// 2. Live nats_provision and nats_provision_mailbox against an ephemeral embedded JetStream server
+	ns, err := natsserver.NewServer(&natsserver.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  filepath.Join(t.TempDir(), "js"),
+		NoLog:     true,
+		NoSigs:    true,
+	})
+	if err != nil {
+		t.Fatalf("new embedded nats server: %v", err)
+	}
+	go ns.Start()
+	defer ns.Shutdown()
+	if !ns.ReadyForConnections(5 * time.Second) {
+		t.Fatalf("embedded nats server not ready")
+	}
+
+	natsURL := fmt.Sprintf("nats://%s", ns.Addr().String())
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"agent":  "agent-alpha",
+		"root":   root,
+		"routes": []string{"nats"},
+		"adapters": map[string]any{
+			"nats": map[string]any{
+				"type":      "nats",
+				"servers":   []string{natsURL},
+				"namespace": "team",
+			},
+		},
+	})
+	if err := os.WriteFile(env["AGENT_BUS_CONFIG"], cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "nats_provision", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("nats_provision failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var provOut map[string]any
+	_ = json.Unmarshal([]byte(txt), &provOut)
+	if provOut["event_stream"] != "ABUS_team" || provOut["nonce_stream"] != "ABNONCE_team" {
+		t.Fatalf("unexpected nats_provision result: %+v", provOut)
+	}
+	// Idempotent second call succeeds cleanly
+	_, isErr, rpcErr = callToolJSON(t, srv, env, "nats_provision", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("idempotent nats_provision failed: isErr=%v rpcErr=%+v", isErr, rpcErr)
+	}
+
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "nats_provision_mailbox", map[string]any{"agent": "agent-alpha"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("nats_provision_mailbox failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	wantBuckets := natsutil.MailboxBuckets(natsutil.DefaultMailboxBucket, "agent-alpha")
+	if !strings.Contains(txt, wantBuckets.Mailbox) || !strings.Contains(txt, wantBuckets.Records) {
+		t.Fatalf("unexpected nats_provision_mailbox output: %s", txt)
 	}
 }

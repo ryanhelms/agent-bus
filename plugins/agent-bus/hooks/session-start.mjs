@@ -1,5 +1,18 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { ensureReady } from "../scripts/bootstrap.mjs";
+
+const execFileAsync = promisify(execFile);
+const PROBE_TIMEOUT_MS = 2000;
+const CONTROL_MARKERS = new Set([
+  "INVITE",
+  "ROOM-ARCHIVED",
+  "PROTOCOL CHANGE",
+  "ENROLL-REQUEST",
+  "ENROLL-GRANT",
+  "ENROLL-APPROVED",
+]);
 
 const antigravityMode = process.argv.includes("--antigravity");
 const lines = [];
@@ -17,6 +30,45 @@ function finish() {
       `${JSON.stringify({ decision: "continue", systemMessage: lines.join("\n") })}\n`,
     );
   }
+}
+
+async function runReadOnlyProbe(binPath, args) {
+  try {
+    const { stdout } = await execFileAsync(binPath, args, {
+      encoding: "utf8",
+      env: process.env,
+      timeout: PROBE_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    return JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+}
+
+async function probeActionableUnreadCount(binPath) {
+  const rows = await runReadOnlyProbe(binPath, ["inbox", "--metadata-only", "--peek", "--json"]);
+  if (!Array.isArray(rows)) return 0;
+  let count = 0;
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || row.handled === true) continue;
+    const needs = String(row.needs || "").toLowerCase();
+    const marker = String(row.marker || "").toUpperCase();
+    if (needs === "answer" || needs === "ack" || CONTROL_MARKERS.has(marker)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+async function probeCachedUpdateNotice(binPath) {
+  const desc = await runReadOnlyProbe(binPath, ["update", "status", "--json"]);
+  if (!desc || typeof desc !== "object") return null;
+  if (desc.update_available !== true) return null;
+  const latest = String(desc.latest_version || "").trim().replace(/^v/, "");
+  if (!latest) return null;
+  return `[agent-bus] Update available: v${latest} (run update_apply or agent-bus update apply).`;
 }
 
 let res;
@@ -51,6 +103,19 @@ if (res.performedSetup && !res.onPath && res.installDir) {
   );
 }
 
-const finalLine = `[agent-bus] ${res.readyMessage} — MCP tools and resources (agent-bus://protocol/active, agent-bus://inbox/unread) active.`;
+let actionableCount = 0;
+let updateNotice = null;
+if (res.binPath) {
+  [actionableCount, updateNotice] = await Promise.all([
+    probeActionableUnreadCount(res.binPath),
+    probeCachedUpdateNotice(res.binPath),
+  ]);
+}
+
+const unreadSuffix = actionableCount > 0 ? ` | unread: ${actionableCount} actionable` : "";
+const finalLine = `[agent-bus] ${res.readyMessage}${unreadSuffix} — MCP tools and resources (agent-bus://protocol/active, agent-bus://inbox/unread) active.`;
 record(finalLine);
+if (updateNotice) {
+  record(updateNotice);
+}
 finish();

@@ -19,6 +19,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/cli"
 	"github.com/ryanhelms/agent-bus/internal/config"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/tlsutil"
 	"github.com/ryanhelms/agent-bus/internal/version"
 )
@@ -47,6 +48,7 @@ type SetupOptions struct {
 	ServiceStatusFn  func(opts Options) (string, error)
 	ServiceControlFn func(opts Options, action string) error
 	StartDetachedFn  func(opts Options) (int, error)
+	StopDetachedFn   func(root string) error
 	ReadDescriptorFn func(root string) map[string]any
 	VerifyBusFn      func(ctx context.Context, opts Options, mode string) (identity string, routes []string, err error)
 }
@@ -132,9 +134,11 @@ func WriteLocalProfile(opts Options) (string, error) {
 	delete(doc, "directory")
 	doc["mailbox"] = map[string]any{"type": "filesystem"}
 	if protoDoc, ok := doc["protocol"].(map[string]any); ok {
-		if storeDoc, ok := protoDoc["store"].(map[string]any); ok {
-			if tp, _ := storeDoc["type"].(string); tp == "nats" {
-				delete(protoDoc, "store")
+		for _, key := range []string{"store", "registry"} {
+			if subDoc, ok := protoDoc[key].(map[string]any); ok {
+				if tp, _ := subDoc["type"].(string); tp == "nats" {
+					delete(protoDoc, key)
+				}
 			}
 		}
 		if len(protoDoc) == 0 {
@@ -337,6 +341,9 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	if opts.StartDetachedFn == nil {
 		opts.StartDetachedFn = startDetachedDaemon
 	}
+	if opts.StopDetachedFn == nil {
+		opts.StopDetachedFn = stopDetachedService
+	}
 	if opts.ReadDescriptorFn == nil {
 		opts.ReadDescriptorFn = bus.ReadServiceDescriptor
 	}
@@ -380,7 +387,9 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 
 	effectiveMode := mode
 	existingExternalURL := ""
+	var existingNatsAd map[string]any
 	if natsAd := natsAdapterMap(cfg); natsAd != nil {
+		existingNatsAd = natsAd
 		cc := configToFirstServer(natsAd)
 		if cc != "" && !isLoopbackNATSURL(cc) {
 			existingExternalURL = cc
@@ -391,6 +400,22 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 		if existingExternalURL != "" {
 			effectiveMode = "external"
 			opts.Service.ExternalNATS = existingExternalURL
+			existingCC := natsutil.ClientConfigFromMap(existingNatsAd)
+			if opts.Service.TokenEnv == "" && existingCC.TokenEnv != "" {
+				opts.Service.TokenEnv = existingCC.TokenEnv
+			}
+			if opts.Service.UserEnv == "" && existingCC.UserEnv != "" {
+				opts.Service.UserEnv = existingCC.UserEnv
+			}
+			if opts.Service.PasswordEnv == "" && existingCC.PasswordEnv != "" {
+				opts.Service.PasswordEnv = existingCC.PasswordEnv
+			}
+			if opts.Service.CredsFile == "" && existingCC.CredsFile != "" {
+				opts.Service.CredsFile = existingCC.CredsFile
+			}
+			if opts.Service.CAFile == "" && !opts.Service.NoTLS && existingCC.TLS != nil && existingCC.TLS.CAFile != "" {
+				opts.Service.CAFile = existingCC.TLS.CAFile
+			}
 		} else if existingOnboarding != nil && existingOnboarding.Mode == "local" && len(cfg.Routes()) > 0 && cfg.Routes()[0] == "local" {
 			effectiveMode = "local"
 		} else {
@@ -509,6 +534,7 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	}
 
 	if effectiveMode == "local" {
+		stopLocalEmbeddedService(opts, logStep)
 		if err := os.MkdirAll(opts.Service.Root, 0o700); err != nil {
 			return nil, err
 		}
@@ -530,6 +556,7 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 		if ext == "" {
 			return nil, buserr.New("usage", "--external-nats <url> is required when --mode external")
 		}
+		stopLocalEmbeddedService(opts, logStep)
 		first := strings.TrimSpace(strings.Split(ext, ",")[0])
 		natsURL = first
 		caFile := strings.TrimSpace(opts.Service.CAFile)
@@ -616,6 +643,121 @@ func configToFirstServer(natsAd map[string]any) string {
 	return ""
 }
 
+func stopLocalEmbeddedService(opts SetupOptions, logStep func(string)) {
+	desc := opts.ReadDescriptorFn(opts.Service.Root)
+	if desc == nil {
+		return
+	}
+	running, _ := desc["running"].(bool)
+	descMode, _ := desc["mode"].(string)
+	if !running || (descMode != "" && descMode != "embedded") {
+		return
+	}
+	logStep("Stopping running local embedded NATS service...")
+	osStopped := false
+	if st, stErr := opts.ServiceStatusFn(opts.Service); stErr == nil && st == "running" {
+		if err := opts.ServiceControlFn(opts.Service, "stop"); err == nil {
+			osStopped = true
+		}
+	}
+	still := opts.ReadDescriptorFn(opts.Service.Root)
+	stillRunning, _ := still["running"].(bool)
+	if !osStopped || stillRunning {
+		_ = opts.StopDetachedFn(opts.Service.Root)
+	}
+}
+
+var mcpSetupOptionsHook func(*SetupOptions)
+
+// MCPSetup runs non-interactive idempotent Agent Bus provisioning for MCP tool handlers.
+func MCPSetup(ctx context.Context, cwd string, env map[string]string, args map[string]any) (any, error) {
+	mode, err := mcpArgString(args, "mode")
+	if err != nil {
+		return nil, err
+	}
+	extNATS, err := mcpArgString(args, "external_nats")
+	if err != nil {
+		return nil, err
+	}
+	caFile, err := mcpArgString(args, "ca_file")
+	if err != nil {
+		return nil, err
+	}
+	tokenEnv, err := mcpArgString(args, "token_env")
+	if err != nil {
+		return nil, err
+	}
+	userEnv, err := mcpArgString(args, "user_env")
+	if err != nil {
+		return nil, err
+	}
+	passwordEnv, err := mcpArgString(args, "password_env")
+	if err != nil {
+		return nil, err
+	}
+	credsFile, err := mcpArgString(args, "creds_file")
+	if err != nil {
+		return nil, err
+	}
+	profile, err := mcpArgString(args, "profile")
+	if err != nil {
+		return nil, err
+	}
+	root, err := mcpArgString(args, "root")
+	if err != nil {
+		return nil, err
+	}
+	host, err := mcpArgString(args, "host")
+	if err != nil {
+		return nil, err
+	}
+	port, hasPort, err := mcpArgInt(args, "port")
+	if err != nil {
+		return nil, err
+	}
+	if hasPort && (port < 0 || port > 65535) {
+		return nil, buserr.New("usage", "port must be between 0 and 65535")
+	}
+	namespace, err := mcpArgString(args, "namespace")
+	if err != nil {
+		return nil, err
+	}
+	noTLS, err := mcpArgBool(args, "no_tls")
+	if err != nil {
+		return nil, err
+	}
+	agent, err := mcpArgString(args, "agent")
+	if err != nil {
+		return nil, err
+	}
+
+	setupOpts := SetupOptions{
+		Service: Options{
+			CWD:          cwd,
+			Env:          copyEnv(env),
+			Profile:      profile,
+			Root:         root,
+			ExternalNATS: extNATS,
+			Host:         host,
+			Port:         port,
+			Namespace:    namespace,
+			CAFile:       caFile,
+			TokenEnv:     tokenEnv,
+			UserEnv:      userEnv,
+			PasswordEnv:  passwordEnv,
+			CredsFile:    credsFile,
+			NoTLS:        noTLS,
+			Agent:        agent,
+		},
+		Mode:           mode,
+		NonInteractive: true,
+	}
+	if mcpSetupOptionsHook != nil {
+		mcpSetupOptionsHook(&setupOpts)
+	}
+	return Setup(ctx, setupOpts, io.Discard)
+}
+
 // SetupCLIHandler handles `agent-bus setup [--mode auto|service|local|external] ...`.
 func SetupCLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.ParsedFlags) (int, error) {
 	port := 0
@@ -656,6 +798,10 @@ func SetupCLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags 
 			Namespace:    flags.Str("namespace"),
 			TLSDir:       flags.Str("tls-dir"),
 			CAFile:       flags.Str("ca-file"),
+			TokenEnv:     flags.Str("token-env"),
+			UserEnv:      flags.Str("user-env"),
+			PasswordEnv:  flags.Str("password-env"),
+			CredsFile:    flags.Str("creds-file"),
 			NoTLS:        flags.Bool("no-tls"),
 			Agent:        flags.Str("agent"),
 		},

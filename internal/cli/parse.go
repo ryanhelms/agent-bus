@@ -11,6 +11,7 @@ import (
 
 	"github.com/ryanhelms/agent-bus/internal/bus"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/mcp"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
 )
 
@@ -28,14 +29,19 @@ type ExtraHandler func(ctx context.Context, rt *Runtime, args []string, flags Pa
 
 // Runtime encapsulates CLI I/O streams, workspace context, and optional Phase 2/3 command plugins.
 type Runtime struct {
-	CWD            string
-	Env            map[string]string
-	Stdout         io.Writer
-	Stderr         io.Writer
-	Stdin          io.Reader
-	ServiceHandler ExtraHandler
-	UpdateHandler  ExtraHandler
-	SetupHandler   ExtraHandler
+	CWD                 string
+	Env                 map[string]string
+	Stdout              io.Writer
+	Stderr              io.Writer
+	Stdin               io.Reader
+	ServiceHandler      ExtraHandler
+	UpdateHandler       ExtraHandler
+	SetupHandler        ExtraHandler
+	MCPSetupFn          mcp.MCPToolFunc
+	MCPServiceControlFn mcp.MCPToolFunc
+	MCPServiceLogsFn    mcp.MCPToolFunc
+	MCPUpdateCheckFn    mcp.MCPToolFunc
+	MCPUpdateApplyFn    mcp.MCPToolFunc
 }
 
 // ParsedFlags holds normalized GNU-style long options parsed from CLI arguments.

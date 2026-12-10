@@ -9,9 +9,14 @@ import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { gzipSync } from "node:zlib";
 
-import { isWorkspaceOrUnsafePath, resolveTrustedBinary } from "../plugins/agent-bus/scripts/locate-binary.mjs";
+import {
+  EXPECTED_WIRE_VERSION,
+  MIN_BINARY_VERSION,
+  isWorkspaceOrUnsafePath,
+  resolveTrustedBinary,
+} from "../plugins/agent-bus/scripts/locate-binary.mjs";
 import { detectState, mapPlatformArch } from "../plugins/agent-bus/scripts/detect-state.mjs";
-import { ensureReady, installSignedBinary } from "../plugins/agent-bus/scripts/bootstrap.mjs";
+import { buildSetupArgs, ensureReady, installSignedBinary } from "../plugins/agent-bus/scripts/bootstrap.mjs";
 
 const execFileAsync = promisify(execFile);
 const tempDirs = [];
@@ -58,7 +63,7 @@ function mcpCall(child, req) {
   });
 }
 
-test("plugins/agent-bus contains only text files and zero binaries", () => {
+test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.1.0 manifests", () => {
   const pluginDir = resolve("plugins/agent-bus");
   const badExts = new Set([".exe", ".dll", ".so", ".dylib", ".bin", ".node", ".wasm", ".png", ".zip", ".gz"]);
   function walk(dir) {
@@ -73,6 +78,28 @@ test("plugins/agent-bus contains only text files and zero binaries", () => {
     }
   }
   walk(pluginDir);
+
+  assert.equal(MIN_BINARY_VERSION, "2.1.0");
+  assert.equal(EXPECTED_WIRE_VERSION, "1.4.0");
+  for (const rel of [
+    ".claude-plugin/plugin.json",
+    ".codex-plugin/plugin.json",
+    ".antigravity-plugin/plugin.json",
+  ]) {
+    const manifest = JSON.parse(readFileSync(join(pluginDir, rel), "utf8"));
+    assert.equal(manifest.version, "2.1.0", `${rel} must be version 2.1.0`);
+  }
+  for (const rel of [
+    "hooks/pre-compact.mjs",
+    "commands/bus-peers.md",
+    "commands/bus-protocol.md",
+    "commands/bus-extensions.md",
+    "commands/bus-doctor.md",
+  ]) {
+    assert.equal(existsSync(join(pluginDir, rel)), true, `missing expected plugin file ${rel}`);
+  }
+  const claudeHooks = JSON.parse(readFileSync(join(pluginDir, "hooks/claude.json"), "utf8"));
+  assert.ok(Array.isArray(claudeHooks?.hooks?.PreCompact), "hooks/claude.json must wire PreCompact");
 });
 
 test("locate-binary rejects workspace binaries, wire mismatches, and old semver, and accepts trusted install dir", () => {
@@ -80,17 +107,19 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   const ws = join(sandbox, "workspace");
   const gitRepo = join(sandbox, "git-project");
   const badTrustedOld = join(sandbox, "home-old", ".local", "bin");
+  const badTrustedV20 = join(sandbox, "home-v20", ".local", "bin");
   const badTrustedWire = join(sandbox, "home-wire", ".local", "bin");
   const fakeHome = join(sandbox, "fake-home");
   const goodDir = join(fakeHome, ".local", "bin");
   mkdirSync(ws, { recursive: true });
   mkdirSync(join(gitRepo, ".git"), { recursive: true });
   mkdirSync(badTrustedOld, { recursive: true });
+  mkdirSync(badTrustedV20, { recursive: true });
   mkdirSync(badTrustedWire, { recursive: true });
   mkdirSync(goodDir, { recursive: true });
 
-  const wsBin = writeFakeBin(ws, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
-  const gitBin = writeFakeBin(gitRepo, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
+  const wsBin = writeFakeBin(ws, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
+  const gitBin = writeFakeBin(gitRepo, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
   assert.equal(isWorkspaceOrUnsafePath(wsBin, ws), true);
   assert.equal(isWorkspaceOrUnsafePath(gitBin, ws), true);
 
@@ -107,7 +136,7 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   });
   assert.equal(rejGit.ok, false);
 
-  // Old semver rejected even in ~/.local/bin
+  // Old semver (< 2.1.0) rejected even in ~/.local/bin
   const oldBin = writeFakeBin(badTrustedOld, "agent-bus", { version: "1.4.0", wire_version: "1.4.0" });
   const rejOld = resolveTrustedBinary({
     cwd: ws,
@@ -115,8 +144,15 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   });
   assert.equal(rejOld.ok, false);
 
+  const v20Bin = writeFakeBin(badTrustedV20, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
+  const rejV20 = resolveTrustedBinary({
+    cwd: ws,
+    env: { AGENT_BUS_BIN: v20Bin, HOME: join(sandbox, "empty-home"), PATH: "" },
+  });
+  assert.equal(rejV20.ok, false);
+
   // Wire mismatch rejected
-  const wireBin = writeFakeBin(badTrustedWire, "agent-bus", { version: "2.0.0", wire_version: "9.9.9" });
+  const wireBin = writeFakeBin(badTrustedWire, "agent-bus", { version: "2.1.0", wire_version: "9.9.9" });
   const rejWire = resolveTrustedBinary({
     cwd: ws,
     env: { AGENT_BUS_BIN: wireBin, HOME: join(sandbox, "empty-home"), PATH: "" },
@@ -124,8 +160,8 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   assert.equal(rejWire.ok, false);
 
   // Valid external dir passes cleanly (including when user launches from $HOME, while direct $HOME/agent-bus is still rejected)
-  writeFakeBin(goodDir, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
-  const homeRootBin = writeFakeBin(fakeHome, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
+  writeFakeBin(goodDir, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
+  const homeRootBin = writeFakeBin(fakeHome, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
   assert.equal(isWorkspaceOrUnsafePath(homeRootBin, fakeHome, { HOME: fakeHome }), true);
   assert.equal(isWorkspaceOrUnsafePath(join(goodDir, "agent-bus"), fakeHome, { HOME: fakeHome }), false);
   const okFromHome = resolveTrustedBinary({
@@ -138,7 +174,7 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
     env: { HOME: fakeHome, PATH: "" },
   });
   assert.equal(ok.ok, true);
-  assert.equal(ok.version, "2.0.0");
+  assert.equal(ok.version, "2.1.0");
   assert.equal(ok.wireVersion, "1.4.0");
 });
 
@@ -243,7 +279,7 @@ function buildTarGz(entries) {
   return gzipSync(Buffer.concat(blocks));
 }
 
-async function startMockReleaseServer(binBytes, { version = "2.0.0", tamperSig = false, tamperArchive = false } = {}) {
+async function startMockReleaseServer(binBytes, { version = "2.1.0", tamperSig = false, tamperArchive = false } = {}) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const publicKeyPEM = publicKey.export({ type: "spki", format: "pem" }).toString();
   const { goos, goarch } = mapPlatformArch();
@@ -251,7 +287,7 @@ async function startMockReleaseServer(binBytes, { version = "2.0.0", tamperSig =
   const archiveName = `agent-bus_${version}_${goos}_${goarch}.tar.gz`;
   const archiveBuf = buildTarGz([{ name: exeName, content: binBytes }]);
   const manifestBuf = Buffer.from(
-    JSON.stringify({ version, channel: "stable", wire_version: "1.4.0", min_plugin_version: "2.0.0" }, null, 2) + "\n",
+    JSON.stringify({ version, channel: "stable", wire_version: "1.4.0", min_plugin_version: "2.1.0" }, null, 2) + "\n",
     "utf8",
   );
   const sha = (b) => createHash("sha256").update(b).digest("hex");
@@ -336,12 +372,12 @@ test("detectState accurately classifies all five first-run onboarding states", (
   // 1. missing_binary
   assert.equal(detectState({ env: baseEnv, cwd: ws }).state, "missing_binary");
 
-  // 2. incompatible_binary
-  writeFakeBin(binDir, "agent-bus", { version: "1.4.0", wire_version: "1.4.0" });
+  // 2. incompatible_binary (v2.0.0 < min 2.1.0)
+  writeFakeBin(binDir, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
   assert.equal(detectState({ env: baseEnv, cwd: ws }).state, "incompatible_binary");
 
   // 3. unconfigured
-  writeFakeBin(binDir, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
+  writeFakeBin(binDir, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
   assert.equal(detectState({ env: baseEnv, cwd: ws }).state, "unconfigured");
 
   // 4. service_stopped (local NATS configured, no healthy service.json)
@@ -535,6 +571,10 @@ test("first-run bootstrap rejects tampered signatures/checksums and auto-bootstr
         (bootTools.result?.tools || []).map((t) => t.name),
         ["setup_status", "setup_install"],
       );
+      const installSchemaProps = bootTools.result?.tools?.find((t) => t.name === "setup_install")?.inputSchema?.properties || {};
+      for (const k of ["ca_file", "token_env", "user_env", "password_env", "creds_file"]) {
+        assert.ok(k in installSchemaProps, `setup_install schema missing ${k}`);
+      }
 
       const installCall = await mcpCall(handoffMcp, {
         jsonrpc: "2.0",
@@ -582,4 +622,299 @@ test("first-run bootstrap rejects tampered signatures/checksums and auto-bootstr
   } finally {
     await goodSrv.close();
   }
+});
+
+test("bootstrap.mjs forwards external auth flags and refuses literal secrets", async () => {
+  const builtArgs = buildSetupArgs({
+    mode: "external",
+    externalNats: "tls://broker.example.test:4222",
+    profile: "shared-team",
+    caFile: "/tmp/ca.pem",
+    tokenEnv: "AGENT_BUS_NATS_TOKEN",
+    userEnv: "AGENT_BUS_NATS_USER",
+    passwordEnv: "AGENT_BUS_NATS_PASS",
+    credsFile: "/tmp/agent.creds",
+  });
+  assert.deepEqual(builtArgs, [
+    "setup",
+    "--mode",
+    "external",
+    "--non-interactive",
+    "--json",
+    "--profile",
+    "shared-team",
+    "--external-nats",
+    "tls://broker.example.test:4222",
+    "--ca-file",
+    "/tmp/ca.pem",
+    "--token-env",
+    "AGENT_BUS_NATS_TOKEN",
+    "--user-env",
+    "AGENT_BUS_NATS_USER",
+    "--password-env",
+    "AGENT_BUS_NATS_PASS",
+    "--creds-file",
+    "/tmp/agent.creds",
+  ]);
+
+  assert.throws(
+    () => buildSetupArgs({ mode: "external", tokenEnv: "not-a-valid-env-name!" }),
+    /environment variable name/i,
+  );
+  const badUrl = ["tls://", "alice", ":", "secretval", "@broker.example.test:4222"].join("");
+  assert.throws(
+    () => buildSetupArgs({ mode: "external", externalNats: badUrl }),
+    /must not embed credentials/i,
+  );
+
+  // Verify end-to-end forwarding through ensureReady to the agent-bus binary.
+  const sandbox = mkTemp("ab-boot-ext-");
+  const home = join(sandbox, "home");
+  const binDir = join(home, ".local", "bin");
+  const ws = join(sandbox, "ws");
+  const capturedPath = join(sandbox, "argv.txt");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(ws, { recursive: true });
+
+  const fakeBin = join(binDir, "agent-bus");
+  writeFileSync(
+    fakeBin,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo '{"version":"2.1.0","wire_version":"1.4.0"}'
+  exit 0
+fi
+if [ "$1" = "setup" ]; then
+  printf '%s\\n' "$@" > "${capturedPath}"
+  echo '{"ok":true,"ready":true,"connected":true,"mode":"external","version":"2.1.0","wire_version":"1.4.0","nats_url":"tls://broker.example.test:4222","routes":["nats"],"identity":"agent-ext","steps":["Configured external NATS broker."]}'
+  exit 0
+fi
+exit 0
+`,
+    "utf8",
+  );
+  chmodSync(fakeBin, 0o755);
+
+  const res = await ensureReady({
+    mode: "external",
+    externalNats: "tls://broker.example.test:4222",
+    caFile: "/tmp/team-ca.pem",
+    tokenEnv: "AGENT_BUS_NATS_TOKEN",
+    userEnv: "AGENT_BUS_NATS_USER",
+    passwordEnv: "AGENT_BUS_NATS_PASS",
+    credsFile: "/tmp/team.creds",
+    env: {
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, ".config"),
+      XDG_STATE_HOME: join(home, ".local", "state"),
+      PATH: "/usr/bin:/bin",
+    },
+    cwd: ws,
+    force: true,
+    log: () => {},
+  });
+  assert.equal(res.ok, true);
+  const forwarded = readFileSync(capturedPath, "utf8").trim().split("\n");
+  assert.ok(forwarded.includes("--ca-file") && forwarded.includes("/tmp/team-ca.pem"));
+  assert.ok(forwarded.includes("--token-env") && forwarded.includes("AGENT_BUS_NATS_TOKEN"));
+  assert.ok(forwarded.includes("--user-env") && forwarded.includes("AGENT_BUS_NATS_USER"));
+  assert.ok(forwarded.includes("--password-env") && forwarded.includes("AGENT_BUS_NATS_PASS"));
+  assert.ok(forwarded.includes("--creds-file") && forwarded.includes("/tmp/team.creds"));
+
+  // Direct CLI must reject literal secret flags.
+  await assert.rejects(
+    () =>
+      execFileAsync(process.execPath, [resolve("plugins/agent-bus/scripts/bootstrap.mjs"), "--token", "dummy"], {
+        cwd: ws,
+        env: { HOME: home, PATH: "/usr/bin:/bin" },
+        encoding: "utf8",
+      }),
+    /refusing literal secret flag/i,
+  );
+});
+
+test("hooks/pre-compact.mjs handles missing binary, empty inbox, active questions/leases, and --antigravity mode", async () => {
+  const sandbox = mkTemp("ab-precompact-");
+  const ws = join(sandbox, "ws");
+  const emptyHome = join(sandbox, "empty-home");
+  mkdirSync(ws, { recursive: true });
+  mkdirSync(emptyHome, { recursive: true });
+
+  const hookPath = resolve("plugins/agent-bus/hooks/pre-compact.mjs");
+  const baseEnv = {
+    ...process.env,
+    HOME: emptyHome,
+    XDG_CONFIG_HOME: join(emptyHome, ".config"),
+    XDG_STATE_HOME: join(emptyHome, ".local", "state"),
+    PATH: "/usr/bin:/bin",
+  };
+
+  // 1. Missing binary -> fail-open exit 0, silent plain output, clean JSON in --antigravity mode.
+  const missPlain = await execFileAsync(process.execPath, [hookPath], { cwd: ws, env: baseEnv, encoding: "utf8" });
+  assert.equal(missPlain.stdout.trim(), "");
+
+  const missAG = await execFileAsync(process.execPath, [hookPath, "--antigravity"], { cwd: ws, env: baseEnv, encoding: "utf8" });
+  assert.deepEqual(JSON.parse(missAG.stdout), { decision: "continue" });
+
+  // 2. Installed binary with empty inbox and no claimed records -> silent / continue without message.
+  const homeEmpty = join(sandbox, "home-empty");
+  const binEmpty = join(homeEmpty, ".local", "bin");
+  mkdirSync(binEmpty, { recursive: true });
+  const fakeEmpty = join(binEmpty, "agent-bus");
+  writeFileSync(
+    fakeEmpty,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then echo '{"version":"2.1.0","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "inbox" ]; then echo '[]'; exit 0; fi
+if [ "$1" = "records" ]; then echo '[]'; exit 0; fi
+exit 0
+`,
+    "utf8",
+  );
+  chmodSync(fakeEmpty, 0o755);
+  const envEmpty = {
+    ...process.env,
+    HOME: homeEmpty,
+    XDG_CONFIG_HOME: join(homeEmpty, ".config"),
+    XDG_STATE_HOME: join(homeEmpty, ".local", "state"),
+    PATH: "/usr/bin:/bin",
+  };
+  const okEmpty = await execFileAsync(process.execPath, [hookPath], { cwd: ws, env: envEmpty, encoding: "utf8" });
+  assert.equal(okEmpty.stdout.trim(), "");
+  const okEmptyAG = await execFileAsync(process.execPath, [hookPath, "--antigravity"], { cwd: ws, env: envEmpty, encoding: "utf8" });
+  assert.deepEqual(JSON.parse(okEmptyAG.stdout), { decision: "continue" });
+
+  // 3. Active needs=answer questions + claimed record leases -> concise one-line reminder.
+  const homeBusy = join(sandbox, "home-busy");
+  const binBusy = join(homeBusy, ".local", "bin");
+  mkdirSync(binBusy, { recursive: true });
+  const fakeBusy = join(binBusy, "agent-bus");
+  writeFileSync(
+    fakeBusy,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then echo '{"version":"2.1.0","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "inbox" ]; then echo '[{"id":"m1","needs":"answer","marker":"QUESTION"},{"id":"m2","needs":"answer","marker":"QUESTION"}]'; exit 0; fi
+if [ "$1" = "records" ]; then echo '[{"id":"r1","state":"claimed"},{"id":"r2","state":"pending"}]'; exit 0; fi
+exit 0
+`,
+    "utf8",
+  );
+  chmodSync(fakeBusy, 0o755);
+  const envBusy = {
+    ...process.env,
+    HOME: homeBusy,
+    XDG_CONFIG_HOME: join(homeBusy, ".config"),
+    XDG_STATE_HOME: join(homeBusy, ".local", "state"),
+    PATH: "/usr/bin:/bin",
+  };
+  const busyPlain = await execFileAsync(process.execPath, [hookPath], { cwd: ws, env: envBusy, encoding: "utf8" });
+  assert.match(busyPlain.stdout, /2 open question\(s\)/);
+  assert.match(busyPlain.stdout, /1 claimed record lease\(s\)/);
+  assert.equal(busyPlain.stdout.trim().split("\n").length, 1);
+
+  const busyAG = await execFileAsync(process.execPath, [hookPath, "--antigravity"], { cwd: ws, env: envBusy, encoding: "utf8" });
+  const parsedAG = JSON.parse(busyAG.stdout);
+  assert.equal(parsedAG.decision, "continue");
+  assert.match(parsedAG.systemMessage, /2 open question\(s\)/);
+  assert.match(parsedAG.systemMessage, /1 claimed record lease\(s\)/);
+});
+
+test("hooks/session-start.mjs surfaces unread actionable count and cached update nudge cleanly", async () => {
+  const sandbox = mkTemp("ab-session-probes-");
+  const ws = join(sandbox, "ws");
+  const home = join(sandbox, "home");
+  const binDir = join(home, ".local", "bin");
+  const cfgDir = join(home, ".config", "agent-bus");
+  const stateRoot = join(home, ".local", "state", "agent-bus");
+  mkdirSync(ws, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(cfgDir, { recursive: true });
+  mkdirSync(stateRoot, { recursive: true });
+
+  writeFileSync(
+    join(cfgDir, "config.json"),
+    JSON.stringify({ agent: "agent-probe", root: stateRoot, routes: ["local"] }),
+    "utf8",
+  );
+  const fakeBin = join(binDir, "agent-bus");
+  writeFileSync(
+    fakeBin,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then echo '{"version":"2.1.0","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "status" ]; then echo '{"routes":["local"],"mailbox":"agent-probe"}'; exit 0; fi
+if [ "$1" = "inbox" ]; then echo '[{"id":"a","needs":"answer","marker":"QUESTION"},{"id":"b","needs":"ack","marker":"HANDOFF"},{"id":"c","needs":"none","marker":"INVITE"},{"id":"d","needs":"none","marker":"PROGRESS"}]'; exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "status" ]; then echo '{"update_available":true,"latest_version":"2.2.0"}'; exit 0; fi
+exit 0
+`,
+    "utf8",
+  );
+  chmodSync(fakeBin, 0o755);
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_STATE_HOME: join(home, ".local", "state"),
+    PATH: "/usr/bin:/bin",
+  };
+  const hookPath = resolve("plugins/agent-bus/hooks/session-start.mjs");
+
+  const plain = await execFileAsync(process.execPath, [hookPath], { cwd: ws, env, encoding: "utf8" });
+  assert.match(plain.stdout, /agent-bus is ready and connected/);
+  assert.match(plain.stdout, /\| unread: 3 actionable/);
+  assert.match(plain.stdout, /Update available: v2\.2\.0/);
+  assert.doesNotMatch(plain.stdout, /\bwire=/);
+
+  const ag = await execFileAsync(process.execPath, [hookPath, "--antigravity"], { cwd: ws, env, encoding: "utf8" });
+  const parsed = JSON.parse(ag.stdout);
+  assert.equal(parsed.decision, "continue");
+  assert.match(parsed.systemMessage, /agent-bus is ready and connected/);
+  assert.match(parsed.systemMessage, /\| unread: 3 actionable/);
+  assert.match(parsed.systemMessage, /Update available: v2\.2\.0/);
+  assert.doesNotMatch(parsed.systemMessage, /\bwire=/);
+});
+
+test("mcp_config.json uses resilient cross-harness plugin-root locator", async () => {
+  const cfg = JSON.parse(readFileSync(resolve("plugins/agent-bus/mcp_config.json"), "utf8"));
+  const srv = cfg?.mcpServers?.["agent-bus"];
+  assert.equal(srv?.command, "node");
+  assert.equal(srv?.args?.[0], "-e");
+  const script = String(srv?.args?.[1] || "");
+  assert.doesNotMatch(script, /\$\{PLUGIN_ROOT\}/);
+  for (const needle of [
+    "PLUGIN_ROOT",
+    "ANTIGRAVITY_PLUGIN_ROOT",
+    "GEMINI_PLUGIN_ROOT",
+    ".gemini",
+    "mcp-launch.mjs",
+  ]) {
+    assert.ok(script.includes(needle), `mcp_config.json locator missing ${needle}`);
+  }
+  assert.doesNotThrow(() => new Function(script), "mcp_config.json inline locator must parse cleanly");
+
+  // Verify live resolution via PLUGIN_ROOT and ~/.gemini/config/plugins/agent-bus fallback.
+  const sandbox = mkTemp("ab-mcpcfg-");
+  const fakeHome = join(sandbox, "home");
+  const fallbackPlugin = join(fakeHome, ".gemini", "config", "plugins", "agent-bus");
+  const explicitPlugin = join(sandbox, "explicit-plugin");
+  for (const dir of [fallbackPlugin, explicitPlugin]) {
+    mkdirSync(join(dir, "scripts"), { recursive: true });
+    writeFileSync(
+      join(dir, "scripts", "mcp-launch.mjs"),
+      `process.stdout.write(${JSON.stringify(dir)} + "\\n");\n`,
+      "utf8",
+    );
+  }
+
+  const viaEnv = await execFileAsync(process.execPath, ["-e", script], {
+    env: { HOME: fakeHome, PLUGIN_ROOT: explicitPlugin, PATH: process.env.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(viaEnv.stdout.trim(), explicitPlugin);
+
+  const viaFallback = await execFileAsync(process.execPath, ["-e", script], {
+    env: { HOME: fakeHome, PATH: process.env.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(viaFallback.stdout.trim(), fallbackPlugin);
 });

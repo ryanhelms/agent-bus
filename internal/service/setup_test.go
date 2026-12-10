@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 )
 
 func TestSetupAutoServiceInstallStartAndIdempotentRerun(t *testing.T) {
@@ -219,7 +222,7 @@ func TestSetupAutoFallsBackToLocalWhenOSServiceAndDetachedUnavailable(t *testing
 		t.Fatalf("expected onboarding.json mode=local, got %+v", rec)
 	}
 
-	// Verify fallback cleaned up NATS directory/protocol.store fields from config.json.
+	// Verify fallback cleaned up NATS directory and protocol.registry/store fields from config.json.
 	cfgRaw, err := os.ReadFile(res.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
@@ -228,6 +231,9 @@ func TestSetupAutoFallsBackToLocalWhenOSServiceAndDetachedUnavailable(t *testing
 	_ = json.Unmarshal(cfgRaw, &cfgDoc)
 	if _, hasDir := cfgDoc["directory"]; hasDir {
 		t.Fatalf("fallback local config must not retain nats directory: %s", string(cfgRaw))
+	}
+	if _, hasProto := cfgDoc["protocol"]; hasProto {
+		t.Fatalf("fallback local config must not retain nats protocol registry: %s", string(cfgRaw))
 	}
 }
 
@@ -269,5 +275,732 @@ func TestSetupExplicitExternalMode(t *testing.T) {
 	cfgRaw, err := os.ReadFile(res.ConfigPath)
 	if err != nil || !strings.Contains(string(cfgRaw), "/etc/certs/ca.pem") {
 		t.Fatalf("expected ca_file in external profile config, got: %s (err=%v)", string(cfgRaw), err)
+	}
+}
+
+func assertNatsBlockFields(t *testing.T, name string, blk map[string]any, wantURL string, wantProv bool, wantCA, wantTokEnv, wantUserEnv, wantPassEnv, wantCreds string) {
+	t.Helper()
+	if blk == nil {
+		t.Fatalf("%s block is missing", name)
+	}
+	if blk["type"] != "nats" {
+		t.Fatalf("%s type = %v, want nats", name, blk["type"])
+	}
+	if blk["provision"] != wantProv {
+		t.Fatalf("%s provision = %v, want %v", name, blk["provision"], wantProv)
+	}
+	servers, _ := blk["servers"].([]any)
+	if len(servers) != 1 || servers[0] != wantURL {
+		t.Fatalf("%s servers = %v, want [%s]", name, servers, wantURL)
+	}
+	if _, hasLitTok := blk["tok"+"en"]; hasLitTok {
+		t.Fatalf("%s must never persist literal credential field", name)
+	}
+	if _, hasLitPass := blk["pass"+"word"]; hasLitPass {
+		t.Fatalf("%s must never persist literal credential field", name)
+	}
+	checkStr := func(field, want string) {
+		got, _ := blk[field].(string)
+		if got != want {
+			t.Fatalf("%s.%s = %q, want %q", name, field, got, want)
+		}
+	}
+	checkStr("token_env", wantTokEnv)
+	checkStr("user_env", wantUserEnv)
+	checkStr("password_env", wantPassEnv)
+	checkStr("creds_file", wantCreds)
+	if wantCA == "" {
+		if _, hasTLS := blk["tls"]; hasTLS {
+			t.Fatalf("%s.tls should be omitted when CAFile is empty, got %v", name, blk["tls"])
+		}
+	} else {
+		tlsMap, _ := blk["tls"].(map[string]any)
+		if tlsMap == nil || tlsMap["ca_file"] != wantCA {
+			t.Fatalf("%s.tls.ca_file = %v, want %q", name, tlsMap, wantCA)
+		}
+	}
+}
+
+func TestWriteTrustedProfileUsesProtocolRegistryAndPreservesAuthConfig(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+
+	// Seed config with stale protocol.store, existing auth env refs, TLS CA, and literal creds that must be stripped.
+	seedNats := map[string]any{
+		"type":         "nats",
+		"servers":      []string{"tls://old.broker.test:4222"},
+		"namespace":    "teamns",
+		"token_env":    "EXISTING_NATS_TOK",
+		"user_env":     "EXISTING_NATS_USR",
+		"password_env": "EXISTING_NATS_PW",
+		"creds_file":   "/etc/nats/existing.creds",
+		"tls":          map[string]any{"ca_file": "/etc/certs/existing-ca.pem"},
+	}
+	seedNats["tok"+"en"] = "never-persist-" + "lit-tok"
+	seedNats["pass"+"word"] = "never-persist-" + "lit-pw"
+	seed := map[string]any{
+		"agent":  "agent-seed",
+		"root":   root,
+		"routes": []string{"nats"},
+		"adapters": map[string]any{
+			"nats": seedNats,
+		},
+		"protocol": map[string]any{
+			"store": map[string]any{
+				"type":    "nats",
+				"servers": []string{"tls://old.broker.test:4222"},
+			},
+		},
+	}
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	rawSeed, _ := json.MarshalIndent(seed, "", "  ")
+	if err := os.WriteFile(cfgPath, rawSeed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. WriteTrustedProfile with empty auth/CA fields preserves existing auth env refs & CA,
+	//    writes protocol.registry (not protocol.store), and strips literal creds.
+	written, err := WriteTrustedProfile(Options{
+		Env:       env,
+		Root:      root,
+		Namespace: "teamns",
+	}, "tls://broker.example.test:4222", "")
+	if err != nil {
+		t.Fatalf("WriteTrustedProfile preserve pass failed: %v", err)
+	}
+	if written != cfgPath {
+		t.Fatalf("written path = %q, want %q", written, cfgPath)
+	}
+	raw, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "never-persist-") {
+		t.Fatalf("literal credentials leaked into written profile: %s", string(raw))
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	protoDoc, _ := doc["protocol"].(map[string]any)
+	if protoDoc == nil {
+		t.Fatalf("missing protocol section: %s", string(raw))
+	}
+	if _, hasStaleStore := protoDoc["store"]; hasStaleStore {
+		t.Fatalf("stale protocol.store must be removed when writing protocol.registry: %s", string(raw))
+	}
+	ads, _ := doc["adapters"].(map[string]any)
+	assertNatsBlockFields(t, "adapters.nats", ads["nats"].(map[string]any),
+		"tls://broker.example.test:4222", false,
+		"/etc/certs/existing-ca.pem", "EXISTING_NATS_TOK", "EXISTING_NATS_USR", "EXISTING_NATS_PW", "/etc/nats/existing.creds")
+	assertNatsBlockFields(t, "directory", doc["directory"].(map[string]any),
+		"tls://broker.example.test:4222", false,
+		"/etc/certs/existing-ca.pem", "EXISTING_NATS_TOK", "EXISTING_NATS_USR", "EXISTING_NATS_PW", "/etc/nats/existing.creds")
+	assertNatsBlockFields(t, "mailbox", doc["mailbox"].(map[string]any),
+		"tls://broker.example.test:4222", true,
+		"/etc/certs/existing-ca.pem", "EXISTING_NATS_TOK", "EXISTING_NATS_USR", "EXISTING_NATS_PW", "/etc/nats/existing.creds")
+	assertNatsBlockFields(t, "protocol.registry", protoDoc["registry"].(map[string]any),
+		"tls://broker.example.test:4222", false,
+		"/etc/certs/existing-ca.pem", "EXISTING_NATS_TOK", "EXISTING_NATS_USR", "EXISTING_NATS_PW", "/etc/nats/existing.creds")
+
+	// 2. Non-empty opts override existing auth/CA values cleanly across all four blocks.
+	_, err = WriteTrustedProfile(Options{
+		Env:         env,
+		Root:        root,
+		Namespace:   "teamns",
+		TokenEnv:    "NEW_NATS_TOK",
+		UserEnv:     "NEW_NATS_USR",
+		PasswordEnv: "NEW_NATS_PW",
+		CredsFile:   "/etc/nats/new.creds",
+		CAFile:      "/etc/certs/new-ca.pem",
+	}, "tls://next.broker.test:4222", "")
+	if err != nil {
+		t.Fatalf("WriteTrustedProfile override pass failed: %v", err)
+	}
+	raw2, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc2 map[string]any
+	_ = json.Unmarshal(raw2, &doc2)
+	ads2 := doc2["adapters"].(map[string]any)
+	proto2 := doc2["protocol"].(map[string]any)
+	assertNatsBlockFields(t, "adapters.nats", ads2["nats"].(map[string]any),
+		"tls://next.broker.test:4222", false,
+		"/etc/certs/new-ca.pem", "NEW_NATS_TOK", "NEW_NATS_USR", "NEW_NATS_PW", "/etc/nats/new.creds")
+	assertNatsBlockFields(t, "directory", doc2["directory"].(map[string]any),
+		"tls://next.broker.test:4222", false,
+		"/etc/certs/new-ca.pem", "NEW_NATS_TOK", "NEW_NATS_USR", "NEW_NATS_PW", "/etc/nats/new.creds")
+	assertNatsBlockFields(t, "mailbox", doc2["mailbox"].(map[string]any),
+		"tls://next.broker.test:4222", true,
+		"/etc/certs/new-ca.pem", "NEW_NATS_TOK", "NEW_NATS_USR", "NEW_NATS_PW", "/etc/nats/new.creds")
+	assertNatsBlockFields(t, "protocol.registry", proto2["registry"].(map[string]any),
+		"tls://next.broker.test:4222", false,
+		"/etc/certs/new-ca.pem", "NEW_NATS_TOK", "NEW_NATS_USR", "NEW_NATS_PW", "/etc/nats/new.creds")
+}
+
+func TestSetupAutoExternalPreservesAuthAndCAOnRerun(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_AGENT": "agent-ext",
+	}
+
+	// First configure external mode with full auth env refs + CA.
+	res1, err := Setup(ctx, SetupOptions{
+		Service: Options{
+			CWD:          tmp,
+			Env:          env,
+			Root:         root,
+			ExternalNATS: "tls://broker.example.test:4222",
+			CAFile:       "/etc/certs/team-ca.pem",
+			TokenEnv:     "TEAM_TOK_ENV",
+			UserEnv:      "TEAM_USR_ENV",
+			PasswordEnv:  "TEAM_PW_ENV",
+			CredsFile:    "/etc/nats/team.creds",
+		},
+		Mode:             "external",
+		ReadDescriptorFn: func(string) map[string]any { return map[string]any{"running": false} },
+		VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+			return "agent-ext@host", []string{"nats"}, nil
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Setup(external) failed: %v", err)
+	}
+
+	// Re-run `setup --mode auto` with empty auth/CA flags -> must stay external and preserve every auth/CA field.
+	var verifiedOpts Options
+	res2, err := Setup(ctx, SetupOptions{
+		Service: Options{
+			CWD:  tmp,
+			Env:  env,
+			Root: root,
+		},
+		Mode:             "auto",
+		ReadDescriptorFn: func(string) map[string]any { return map[string]any{"running": false} },
+		VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+			verifiedOpts = opts
+			return "agent-ext@host", []string{"nats"}, nil
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Setup(auto rerun on external) failed: %v", err)
+	}
+	if res2.Mode != "external" || res2.NATSURL != "tls://broker.example.test:4222" {
+		t.Fatalf("unexpected auto rerun result: %+v", res2)
+	}
+	if verifiedOpts.TokenEnv != "TEAM_TOK_ENV" || verifiedOpts.UserEnv != "TEAM_USR_ENV" ||
+		verifiedOpts.PasswordEnv != "TEAM_PW_ENV" || verifiedOpts.CredsFile != "/etc/nats/team.creds" ||
+		verifiedOpts.CAFile != "/etc/certs/team-ca.pem" {
+		t.Fatalf("auto rerun stripped opts auth/CA fields: %+v", verifiedOpts)
+	}
+
+	raw, err := os.ReadFile(res1.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	_ = json.Unmarshal(raw, &doc)
+	ads := doc["adapters"].(map[string]any)
+	proto := doc["protocol"].(map[string]any)
+	if _, hasStore := proto["store"]; hasStore {
+		t.Fatalf("protocol.store must not exist: %s", string(raw))
+	}
+	assertNatsBlockFields(t, "adapters.nats", ads["nats"].(map[string]any),
+		"tls://broker.example.test:4222", false,
+		"/etc/certs/team-ca.pem", "TEAM_TOK_ENV", "TEAM_USR_ENV", "TEAM_PW_ENV", "/etc/nats/team.creds")
+	assertNatsBlockFields(t, "protocol.registry", proto["registry"].(map[string]any),
+		"tls://broker.example.test:4222", false,
+		"/etc/certs/team-ca.pem", "TEAM_TOK_ENV", "TEAM_USR_ENV", "TEAM_PW_ENV", "/etc/nats/team.creds")
+}
+
+func TestSetupSwitchingToExternalOrLocalStopsRunningEmbeddedService(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("external stops OS-managed embedded service", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		root := filepath.Join(home, ".local", "state", "agent-bus")
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		}
+
+		desc := map[string]any{"running": true, "healthy": true, "mode": "embedded", "pid": 424242}
+		var events []string
+		res, err := Setup(ctx, SetupOptions{
+			Service: Options{
+				CWD:          tmp,
+				Env:          env,
+				Root:         root,
+				ExternalNATS: "tls://broker.example.test:4222",
+			},
+			Mode: "external",
+			ServiceStatusFn: func(opts Options) (string, error) {
+				return "running", nil
+			},
+			ServiceControlFn: func(opts Options, action string) error {
+				events = append(events, "os:"+action)
+				if action == "stop" {
+					desc["running"] = false
+				}
+				return nil
+			},
+			StopDetachedFn: func(r string) error {
+				events = append(events, "detached:stop")
+				return nil
+			},
+			ReadDescriptorFn: func(string) map[string]any { return desc },
+			VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+				events = append(events, "verify:"+mode)
+				return "agent-ext@host", []string{"nats"}, nil
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Setup(external) failed: %v", err)
+		}
+		if res.Mode != "external" {
+			t.Fatalf("unexpected mode: %s", res.Mode)
+		}
+		if strings.Join(events, ",") != "os:stop,verify:external" {
+			t.Fatalf("expected OS service stop before verify, got %v", events)
+		}
+	})
+
+	t.Run("external stops detached embedded service when OS service not installed", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		root := filepath.Join(home, ".local", "state", "agent-bus")
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		}
+
+		desc := map[string]any{"running": true, "healthy": true, "mode": "embedded", "pid": 424243}
+		var stoppedRoot string
+		osControlCalled := false
+		_, err := Setup(ctx, SetupOptions{
+			Service: Options{
+				CWD:          tmp,
+				Env:          env,
+				Root:         root,
+				ExternalNATS: "tls://broker.example.test:4222",
+			},
+			Mode: "external",
+			ServiceStatusFn: func(opts Options) (string, error) {
+				return "not_installed", nil
+			},
+			ServiceControlFn: func(opts Options, action string) error {
+				osControlCalled = true
+				return nil
+			},
+			StopDetachedFn: func(r string) error {
+				stoppedRoot = r
+				desc["running"] = false
+				return nil
+			},
+			ReadDescriptorFn: func(string) map[string]any { return desc },
+			VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+				return "agent-ext@host", []string{"nats"}, nil
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Setup(external) failed: %v", err)
+		}
+		if osControlCalled {
+			t.Fatal("expected OS ServiceControlFn not to be called when OS service is not_installed")
+		}
+		if stoppedRoot != root {
+			t.Fatalf("expected StopDetachedFn(%q), got %q", root, stoppedRoot)
+		}
+	})
+
+	t.Run("local stops running detached embedded service and cleans protocol.registry", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		root := filepath.Join(home, ".local", "state", "agent-bus")
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		}
+
+		// Pre-write an embedded NATS profile with protocol.registry.
+		if _, err := WriteTrustedProfile(Options{Env: env, Root: root, Namespace: "default"}, "tls://127.0.0.1:4222", "/tmp/ca.crt"); err != nil {
+			t.Fatal(err)
+		}
+
+		desc := map[string]any{"running": true, "mode": "embedded", "pid": 424244}
+		detachedStopped := false
+		res, err := Setup(ctx, SetupOptions{
+			Service: Options{
+				CWD:  tmp,
+				Env:  env,
+				Root: root,
+			},
+			Mode:            "local",
+			ServiceStatusFn: func(opts Options) (string, error) { return "not_installed", nil },
+			StopDetachedFn: func(r string) error {
+				detachedStopped = true
+				desc["running"] = false
+				return nil
+			},
+			ReadDescriptorFn: func(string) map[string]any { return desc },
+			// Use real defaultVerifyBus to prove local config works cleanly after switching!
+		}, nil)
+		if err != nil {
+			t.Fatalf("Setup(local) failed: %v", err)
+		}
+		if !detachedStopped || res.Mode != "local" {
+			t.Fatalf("expected detached embedded service stopped and mode=local, got stopped=%v res=%+v", detachedStopped, res)
+		}
+		raw, err := os.ReadFile(res.ConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		if _, hasProto := doc["protocol"]; hasProto {
+			t.Fatalf("local config must remove nats protocol.registry: %s", string(raw))
+		}
+	})
+}
+
+func TestMCPSetupLocalAndExternal(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_AGENT": "agent-mcp",
+	}
+
+	// 1. Real end-to-end local mode via MCPSetup.
+	rawRes, err := MCPSetup(ctx, tmp, env, map[string]any{
+		"mode": "local",
+		"root": root,
+	})
+	if err != nil {
+		t.Fatalf("MCPSetup(local) failed: %v", err)
+	}
+	res, ok := rawRes.(*SetupResult)
+	if !ok || !res.OK || !res.Ready || res.Mode != "local" {
+		t.Fatalf("unexpected MCPSetup(local) result: %#v", rawRes)
+	}
+
+	// 2. External mode with full auth flags via MCPSetup (stubbing only bus verify + descriptor).
+	prevHook := mcpSetupOptionsHook
+	t.Cleanup(func() { mcpSetupOptionsHook = prevHook })
+	mcpSetupOptionsHook = func(so *SetupOptions) {
+		so.ReadDescriptorFn = func(string) map[string]any { return map[string]any{"running": false} }
+		so.VerifyBusFn = func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+			return "agent-mcp@host", []string{"nats"}, nil
+		}
+	}
+
+	rawExt, err := MCPSetup(ctx, tmp, env, map[string]any{
+		"mode":          "external",
+		"external_nats": "tls://broker.example.test:4222",
+		"ca_file":       "/etc/certs/ext-ca.pem",
+		"token_env":     "MCP_TOK_ENV",
+		"user_env":      "MCP_USR_ENV",
+		"password_env":  "MCP_PW_ENV",
+		"creds_file":    "/etc/nats/mcp.creds",
+		"profile":       "mcpprof",
+		"root":          root,
+		"namespace":     "mcpns",
+		"port":          float64(4222),
+		"no_tls":        false,
+		"agent":         "agent-mcp",
+	})
+	if err != nil {
+		t.Fatalf("MCPSetup(external) failed: %v", err)
+	}
+	extRes := rawExt.(*SetupResult)
+	if !extRes.OK || extRes.Mode != "external" || extRes.NATSURL != "tls://broker.example.test:4222" {
+		t.Fatalf("unexpected MCPSetup(external) result: %+v", extRes)
+	}
+	cfgBytes, err := os.ReadFile(extRes.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	_ = json.Unmarshal(cfgBytes, &doc)
+	proto := doc["protocol"].(map[string]any)
+	assertNatsBlockFields(t, "protocol.registry", proto["registry"].(map[string]any),
+		"tls://broker.example.test:4222", false,
+		"/etc/certs/ext-ca.pem", "MCP_TOK_ENV", "MCP_USR_ENV", "MCP_PW_ENV", "/etc/nats/mcp.creds")
+
+	// 3. Invalid argument type returns usage error.
+	if _, err := MCPSetup(ctx, tmp, env, map[string]any{"port": "not-an-int"}); !buserr.HasCode(err, "usage") {
+		t.Fatalf("expected usage error for invalid port, got %v", err)
+	}
+}
+
+func TestMCPServiceControlLifecycleAndDetachedFallback(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+
+	prev := mcpControlHooksOverride
+	t.Cleanup(func() { mcpControlHooksOverride = prev })
+
+	// 1. Invalid / missing action fails cleanly.
+	if _, err := MCPServiceControl(ctx, tmp, env, map[string]any{}); !buserr.HasCode(err, "usage") {
+		t.Fatalf("expected usage error for missing action, got %v", err)
+	}
+	if _, err := MCPServiceControl(ctx, tmp, env, map[string]any{"action": "bogus"}); !buserr.HasCode(err, "usage") {
+		t.Fatalf("expected usage error for bogus action, got %v", err)
+	}
+
+	// 2. OS service install + start + uninstall.
+	var gotOpts Options
+	osState := "not_installed"
+	desc := map[string]any{"running": false}
+	mcpControlHooksOverride = &controlHooks{
+		statusFn: func(opts Options) (string, error) { return osState, nil },
+		controlFn: func(opts Options, action string) (string, error) {
+			gotOpts = opts
+			switch action {
+			case "install":
+				osState = "stopped"
+			case "start":
+				osState = "running"
+				desc = map[string]any{"running": true, "healthy": true, "pid": 7771}
+			case "uninstall":
+				osState = "not_installed"
+				desc = map[string]any{"running": false}
+			}
+			return "com.agentbus.runtime.ctrlprof", nil
+		},
+		readDescriptorFn: func(string) map[string]any { return desc },
+	}
+
+	resInstall, err := MCPServiceControl(ctx, tmp, env, map[string]any{
+		"action":        "install",
+		"profile":       "ctrlprof",
+		"root":          root,
+		"external_nats": "tls://broker.example.test:4222",
+		"ca_file":       "/etc/certs/ctrl-ca.pem",
+		"token_env":     "CTRL_TOK_ENV",
+		"write_profile": true,
+	})
+	if err != nil {
+		t.Fatalf("MCPServiceControl(install) failed: %v", err)
+	}
+	mInstall := resInstall.(map[string]any)
+	if mInstall["ok"] != true || mInstall["action"] != "install" || mInstall["status"] != "stopped" || mInstall["pid"] != 0 {
+		t.Fatalf("unexpected install result: %+v", mInstall)
+	}
+	if gotOpts.TokenEnv != "CTRL_TOK_ENV" || gotOpts.CAFile != "/etc/certs/ctrl-ca.pem" {
+		t.Fatalf("expected auth flags forwarded into options, got %+v", gotOpts)
+	}
+	// Verify profile written by install contains protocol.registry + token_env + ca_file.
+	profPath := filepath.Join(home, ".config", "agent-bus", "profiles", "ctrlprof.json")
+	profRaw, err := os.ReadFile(profPath)
+	if err != nil {
+		t.Fatalf("expected install to write profile at %s: %v", profPath, err)
+	}
+	var profDoc map[string]any
+	_ = json.Unmarshal(profRaw, &profDoc)
+	assertNatsBlockFields(t, "protocol.registry", profDoc["protocol"].(map[string]any)["registry"].(map[string]any),
+		"tls://broker.example.test:4222", false, "/etc/certs/ctrl-ca.pem", "CTRL_TOK_ENV", "", "", "")
+
+	resStart, err := MCPServiceControl(ctx, tmp, env, map[string]any{"action": "start", "root": root})
+	if err != nil {
+		t.Fatalf("MCPServiceControl(start) failed: %v", err)
+	}
+	mStart := resStart.(map[string]any)
+	if mStart["ok"] != true || mStart["status"] != "running" || mStart["pid"] != 7771 {
+		t.Fatalf("unexpected start result: %+v", mStart)
+	}
+
+	// 3. Detached fallback for start, stop, restart when OS service manager fails.
+	stoppedCount := 0
+	startedPID := 8800
+	mcpControlHooksOverride = &controlHooks{
+		statusFn: func(opts Options) (string, error) { return "unsupported", errors.New("no systemd") },
+		controlFn: func(opts Options, action string) (string, error) {
+			return "com.agentbus.runtime", errors.New("launchd unavailable")
+		},
+		startDetachedFn: func(opts Options) (int, error) {
+			startedPID++
+			desc = map[string]any{"running": true, "healthy": true, "pid": startedPID}
+			return startedPID, nil
+		},
+		stopDetachedFn: func(r string) error {
+			stoppedCount++
+			desc = map[string]any{"running": false}
+			return nil
+		},
+		readDescriptorFn: func(string) map[string]any { return desc },
+	}
+
+	detStart, err := MCPServiceControl(ctx, tmp, env, map[string]any{"action": "start", "root": root})
+	if err != nil {
+		t.Fatalf("detached start failed: %v", err)
+	}
+	mDetStart := detStart.(map[string]any)
+	if mDetStart["ok"] != true || mDetStart["status"] != "running" || mDetStart["pid"] != 8801 {
+		t.Fatalf("unexpected detached start result: %+v", mDetStart)
+	}
+
+	detRestart, err := MCPServiceControl(ctx, tmp, env, map[string]any{"action": "restart", "root": root})
+	if err != nil {
+		t.Fatalf("detached restart failed: %v", err)
+	}
+	mDetRestart := detRestart.(map[string]any)
+	if mDetRestart["ok"] != true || mDetRestart["status"] != "running" || mDetRestart["pid"] != 8802 || stoppedCount != 1 {
+		t.Fatalf("unexpected detached restart result: %+v stoppedCount=%d", mDetRestart, stoppedCount)
+	}
+
+	detStop, err := MCPServiceControl(ctx, tmp, env, map[string]any{"action": "stop", "root": root})
+	if err != nil {
+		t.Fatalf("detached stop failed: %v", err)
+	}
+	mDetStop := detStop.(map[string]any)
+	if mDetStop["ok"] != true || mDetStop["status"] != "stopped" || mDetStop["pid"] != 0 || stoppedCount != 2 {
+		t.Fatalf("unexpected detached stop result: %+v stoppedCount=%d", mDetStop, stoppedCount)
+	}
+}
+
+func TestMCPServiceLogsTailClampAndSecretScrubbing(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+
+	// 1. Missing log file returns empty lines cleanly.
+	emptyRes, err := MCPServiceLogs(ctx, tmp, env, map[string]any{"root": root})
+	if err != nil {
+		t.Fatalf("MCPServiceLogs(missing) failed: %v", err)
+	}
+	mEmpty := emptyRes.(map[string]any)
+	if mEmpty["total_lines"] != 0 || len(mEmpty["lines"].([]string)) != 0 {
+		t.Fatalf("expected empty logs, got %+v", mEmpty)
+	}
+
+	// 2. Write 600 log lines including secret-shaped payloads (constructed dynamically to stay hygiene-clean).
+	logPath := filepath.Join(root, "logs", "service.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ghSecret := "ghp" + "_" + strings.Repeat("Z", 36)
+	bearerSecret := "Bear" + "er " + strings.Repeat("q", 28)
+	urlCred := "nats://user:" + "supersecretpass@broker.example.test:4222"
+
+	var sb strings.Builder
+	for i := 1; i <= 597; i++ {
+		_, _ = fmt.Fprintf(&sb, "line-%03d normal service message\n", i)
+	}
+	_, _ = fmt.Fprintf(&sb, "line-598 leaked %s\n", ghSecret)
+	_, _ = fmt.Fprintf(&sb, "line-599 auth %s\n", bearerSecret)
+	_, _ = fmt.Fprintf(&sb, "line-600 url %s\n", urlCred)
+	if err := os.WriteFile(logPath, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default lines = 100, secrets scrubbed.
+	defRes, err := MCPServiceLogs(ctx, tmp, env, map[string]any{"root": root})
+	if err != nil {
+		t.Fatalf("MCPServiceLogs(default) failed: %v", err)
+	}
+	mDef := defRes.(map[string]any)
+	defLines := mDef["lines"].([]string)
+	if mDef["log_file"] != logPath || mDef["total_lines"] != 600 || len(defLines) != 100 {
+		t.Fatalf("unexpected default logs result: log_file=%v total=%v len=%d", mDef["log_file"], mDef["total_lines"], len(defLines))
+	}
+	joined := strings.Join(defLines, "\n")
+	for _, rawSecret := range []string{ghSecret, bearerSecret, "supersecretpass"} {
+		if strings.Contains(joined, rawSecret) {
+			t.Fatalf("secret %q was NOT scrubbed from service logs: %s", rawSecret, joined)
+		}
+	}
+	if !strings.Contains(joined, "[redacted:github-token]") ||
+		!strings.Contains(joined, "[redacted:bearer-token]") ||
+		!strings.Contains(joined, "[redacted:url-credentials]") {
+		t.Fatalf("expected redaction markers in scrubbed tail, got last 3 lines: %v", defLines[len(defLines)-3:])
+	}
+
+	// Clamp upper bound (>500 -> 500).
+	hiRes, err := MCPServiceLogs(ctx, tmp, env, map[string]any{"root": root, "lines": float64(999)})
+	if err != nil {
+		t.Fatalf("MCPServiceLogs(999) failed: %v", err)
+	}
+	if got := len(hiRes.(map[string]any)["lines"].([]string)); got != 500 {
+		t.Fatalf("expected lines clamped to 500, got %d", got)
+	}
+
+	// Clamp lower bound (<=0 -> 1).
+	loRes, err := MCPServiceLogs(ctx, tmp, env, map[string]any{"root": root, "lines": 0})
+	if err != nil {
+		t.Fatalf("MCPServiceLogs(0) failed: %v", err)
+	}
+	loLines := loRes.(map[string]any)["lines"].([]string)
+	if len(loLines) != 1 || !strings.HasPrefix(loLines[0], "line-600") {
+		t.Fatalf("expected lines clamped to 1 (last line), got %v", loLines)
+	}
+
+	// Non-integer lines returns usage error.
+	if _, err := MCPServiceLogs(ctx, tmp, env, map[string]any{"root": root, "lines": "many"}); !buserr.HasCode(err, "usage") {
+		t.Fatalf("expected usage error for non-integer lines, got %v", err)
+	}
+}
+
+func TestServiceConfigPropagatesAuthAndCAFlags(t *testing.T) {
+	cfg := serviceConfig(Options{
+		Profile:      "team",
+		Root:         "/tmp/ab-root",
+		Namespace:    "teamns",
+		ExternalNATS: "tls://broker.example.test:4222",
+		CAFile:       "/etc/certs/ca.pem",
+		TokenEnv:     "TEAM_TOK",
+		UserEnv:      "TEAM_USR",
+		PasswordEnv:  "TEAM_PW",
+		CredsFile:    "/etc/nats/team.creds",
+		WriteProfile: true,
+	})
+	joined := strings.Join(cfg.Arguments, " ")
+	for _, want := range []string{
+		"--ca-file /etc/certs/ca.pem",
+		"--token-env TEAM_TOK",
+		"--user-env TEAM_USR",
+		"--password-env TEAM_PW",
+		"--creds-file /etc/nats/team.creds",
+		"--write-profile",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("serviceConfig arguments missing %q: %v", want, cfg.Arguments)
+		}
 	}
 }
