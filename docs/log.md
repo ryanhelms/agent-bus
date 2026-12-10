@@ -2,6 +2,7 @@
 
 ## 2026-12-10
 
+- Eliminated the blocking 5-second remote `agent-bus status --json` probe during `mcp-launch.mjs` startup (preventing Codex and other harnesses from racing past MCP `initialize`), shared a single token/TLS-aware `natsutil.ConnectionPool` across Directory, Mailbox/Records, Protocol Registry, and NATS adapter in `bus.Open`, and parallelized `BuildStatus` with single-scan records/pause reads in `v2.3.4`.
 - Added the portable Agent Bus Web UI (`ui/`, Preact + Signals + strict TypeScript client + zero-dependency Node 22 ESM bridge) and documented its operating modes (`readonly`/`operator`), fail-closed security boundaries, environment variables, and container deployment in `docs/architecture/web-ui.md`.
 - Fixed critical out-of-order cursor floor advancement in `Router.MarkHandled` and `Router.Receive`, exposed structured `paused` (`ALL` & per-adapter `paused_at`/`reason`/`paused_by`) + `paused_all` on `status --json`, and added `--no-register` / `AGENT_BUS_NO_REGISTER=1` passive read-only mode in `v2.3.3`.
 - Fixed CLI flag parsing for `--active` (`identity list`), `--clear-wire` (`protocol switch`), and `--markdown` (`protocol compile`) with static `boolFlagSet` invariant coverage in `v2.3.2`.

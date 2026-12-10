@@ -179,7 +179,9 @@ func (f *FileDirectory) Close() error { return nil }
 
 // NatsDirectory wraps state.KVRows backed by JetStream KV (`AGENT_BUS_IDENTITIES`).
 type NatsDirectory struct {
-	rows state.KVRows
+	rows    state.KVRows
+	release func()
+	mu      sync.Mutex
 }
 
 // NewNatsDirectory wraps an existing KVRows handle.
@@ -189,7 +191,22 @@ func NewNatsDirectory(rows state.KVRows) *NatsDirectory {
 
 // OpenNatsDirectory connects to JetStream KV and opens a NatsDirectory.
 func OpenNatsDirectory(ctx context.Context, cfg natsutil.ClientConfig, env map[string]string) (*NatsDirectory, error) {
-	js, err := natsutil.OpenJetStream(ctx, cfg, env)
+	return OpenNatsDirectoryWithPool(ctx, nil, cfg, env)
+}
+
+// OpenNatsDirectoryWithPool opens a NatsDirectory sharing pool when provided.
+func OpenNatsDirectoryWithPool(ctx context.Context, pool *natsutil.ConnectionPool, cfg natsutil.ClientConfig, env map[string]string) (*NatsDirectory, error) {
+	var js *natsutil.JSClient
+	var rel func()
+	var err error
+	if pool != nil {
+		js, rel, err = pool.Acquire(ctx, cfg, env)
+	} else {
+		js, err = natsutil.OpenJetStream(ctx, cfg, env)
+		if js != nil {
+			rel = js.Close
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -199,10 +216,12 @@ func OpenNatsDirectory(ctx context.Context, cfg natsutil.ClientConfig, env map[s
 	}
 	rows, err := state.NewNatsKVRows(js, bucket, cfg.Provision)
 	if err != nil {
-		js.Close()
+		if rel != nil {
+			rel()
+		}
 		return nil, errors.Wrap("identity_unavailable", "open NATS identity directory", err)
 	}
-	return &NatsDirectory{rows: rows}, nil
+	return &NatsDirectory{rows: rows, release: rel}, nil
 }
 
 func (n *NatsDirectory) Type() string { return "nats" }
@@ -256,4 +275,16 @@ func (n *NatsDirectory) List(ctx context.Context, prefix string) (map[string]map
 	return out, nil
 }
 
-func (n *NatsDirectory) Close() error { return nil }
+func (n *NatsDirectory) Close() error {
+	if n == nil {
+		return nil
+	}
+	n.mu.Lock()
+	rel := n.release
+	n.release = nil
+	n.mu.Unlock()
+	if rel != nil {
+		rel()
+	}
+	return nil
+}

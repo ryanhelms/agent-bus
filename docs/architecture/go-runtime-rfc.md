@@ -5,12 +5,12 @@ description: Single-binary Go v2.3 module boundaries, pure-Go crypto and TLS, ty
 status: stable
 tags: [architecture, go, runtime, crypto, protobuf, mcp, plugin, v2.3]
 generated:
-  by: antigravity/2.3.0
-  at: "2026-12-10T22:35:00Z"
+  by: antigravity/2.3.4
+  at: "2026-12-10T23:55:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# Agent Bus Go v2 Runtime Architecture (`v2.3.1`)
+# Agent Bus Go v2 Runtime Architecture (`v2.3.4`)
 
 `agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/`. It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`71` tools + `2` subscribable resources + `4` resource templates), signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
 
@@ -50,7 +50,7 @@ stale_after: "2027-06-10T00:00:00Z"
 | `internal/enroll` | Out-of-Band Enrollment | `FileStore`/`KeychainStore`/`EnvStore`, `Enroller`, `EnrollBlob` v2 (X25519 + Ed25519), standing `AutoState` rules, `enroll exec`. |
 | `internal/extensions` | Backbone Extensions | `ExtensionHost` (ordered pipeline, circuit breaker, DLQ, checkpoints), `Wiretap` (`json`/`protobuf`), `Slack`, `Webhook` (HMAC-SHA-256), `Subprocess` (SHA-256 pinned NDJSON JSON-RPC 2.0), `Fake`. |
 | `internal/tlsutil` | Pure-Go PKI | Private CA + ECDSA P-256 server cert/key generation, SAN validation, `0600` permission enforcement. |
-| `internal/bus` | Runtime Assembly | `bus.Open` context assembly, `BuildStatus`, `RunDoctor` + Linux `/proc/<pid>/stat` zombie detection, `WatchInbox` (with lease heartbeat), `Outstanding` requests, `ExtensionSummary`. |
+| `internal/bus` | Runtime Assembly | `bus.Open` context assembly with shared `natsutil.ConnectionPool` across Directory, Mailbox/Records, Protocol Registry, and NATS adapter, concurrent `BuildStatus`, `RunDoctor` + Linux `/proc/<pid>/stat` zombie detection, `WatchInbox` (with lease heartbeat), `Outstanding` requests, `ExtensionSummary`. |
 | `internal/service` | Service & Setup Facade | Embedded `nats-server/v2` + Authority + `ExtensionHost`, `kardianos/service` + detached daemon fallback with preserved fallback ports, Linux zombie PID detection, profile CA/auth isolation (`WriteTrustedProfile`), idempotent `setup`. |
 | `internal/updater` | Signed Auto-Update | GitHub Releases manifest/checksum/Ed25519 verifier, ETag caching, CI/container auto-disable, preflight `--version --json`, graceful drain, atomic swap, 15s health check + rollback. |
 | `internal/mcp` | In-Process MCP Server | JSON-RPC 2.0 stdio server exposing 71 tools (`tools.go`, `tools_ops.go`), 2 subscribable push resources, and 4 parameterized URI templates (`resources.go`) with background lease renewal. |
@@ -61,7 +61,7 @@ stale_after: "2027-06-10T00:00:00Z"
 The shipped v2 plugin lives at `plugins/agent-bus/` (while legacy Node v1.4.0 compatibility files stay at the repo root and are hashed by `scripts/build-mcp-manifest.mjs --check`):
 
 - **Zero binaries in git:** Contains exclusively auditable manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.antigravity-plugin/plugin.json`, `plugin.json`, `.mcp.json`, `mcp_config.json`, `hooks.json`, `hooks/claude.json`, `hooks/codex.json`), skill instructions (`skills/agent-bus/SKILL.md`), 9 slash commands (`commands/bus*.md`), and thin Node launcher/hook scripts (`scripts/mcp-launch.mjs`, `scripts/bootstrap.mjs`, `scripts/locate-binary.mjs`, `scripts/detect-state.mjs`, `hooks/session-start.mjs`, `hooks/pre-compact.mjs`).
-- **Trusted binary resolution:** `locate-binary.mjs` resolves `agent-bus` strictly from trusted user/system paths (never workspace `.`), verifies semver and wire compatibility via `agent-bus --version --json`, and hands off stdio directly to `agent-bus mcp`.
+- **Trusted binary resolution & non-blocking MCP launch:** `locate-binary.mjs` resolves `agent-bus` strictly from trusted user/system paths (never workspace `.`), verifies semver and wire compatibility via `agent-bus --version --json`, and `mcp-launch.mjs` skips network `status` queries when already ready (`skipStatusQuery: true`) so MCP `initialize` and `tools/list` answer immediately without blocking harness startup on remote WAN NATS RTTs.
 - **Bootstrap Mode -> Live Hot-Upgrade:** When first-run auto-setup is skipped (`AGENT_BUS_NO_AUTO_SETUP=1` / CI) or offline, `mcp-launch.mjs` stays alive in Bootstrap Mode exposing `setup_status` and `setup_install`, hot-upgrading in place to the live Go MCP server without restarting the harness.
 - **Codex & multi-harness env passthrough:** `plugins/agent-bus/.mcp.json` declares `env_vars` covering `AGENT_BUS_NATS_*`, `AGENT_BUS_CA_FILE`, `AGENT_BUS_CONFIG`, `AGENT_BUS_ROOT`, `AGENT_BUS_PROFILE`, `AGENT_BUS_AGENT`, `AGENT_BUS_HOST`, `AGENT_BUS_SESSION_ID`, `AGENT_BUS_ACTOR_KIND`, `AGENT_BUS_OPERATOR_*`, `AGENT_BUS_PRESENCE`, `AGENT_BUS_VIEWING_ROOM`, `AGENT_BUS_WIRE_CODEC`, `AGENT_BUS_PLUGIN_ROOT`, `AGENT_BUS_BIN`, `AGENT_BUS_AUTO_SETUP`, `AGENT_BUS_SETUP_MODE`, and `SLACK_*`.
 

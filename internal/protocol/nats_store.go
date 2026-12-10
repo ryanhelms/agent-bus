@@ -18,6 +18,7 @@ const DefaultNatsProtocolBucket = "AGENT_BUS_PROTOCOL"
 // NatsProtocolStoreOptions configures NatsProtocolStore.
 type NatsProtocolStoreOptions struct {
 	Client       *natsutil.JSClient
+	Pool         *natsutil.ConnectionPool
 	ClientConfig natsutil.ClientConfig
 	Env          map[string]string
 	Bucket       string
@@ -31,11 +32,13 @@ type NatsProtocolStore struct {
 	bucket     string
 	provision  bool
 	extClient  *natsutil.JSClient
+	pool       *natsutil.ConnectionPool
 	ownsClient bool
 
-	mu     sync.Mutex
-	client *natsutil.JSClient
-	kv     nats.KeyValue
+	mu      sync.Mutex
+	client  *natsutil.JSClient
+	release func()
+	kv      nats.KeyValue
 }
 
 // NewNatsProtocolStore constructs a NATS JetStream KV-backed Store.
@@ -59,7 +62,8 @@ func NewNatsProtocolStore(opts NatsProtocolStoreOptions) *NatsProtocolStore {
 		bucket:     bucket,
 		provision:  provision,
 		extClient:  opts.Client,
-		ownsClient: opts.Client == nil,
+		pool:       opts.Pool,
+		ownsClient: opts.Client == nil && opts.Pool == nil,
 	}
 }
 
@@ -88,13 +92,24 @@ func (s *NatsProtocolStore) connect(ctx context.Context) (*natsutil.JSClient, na
 		return s.client, s.kv, nil
 	}
 	client := s.extClient
+	var rel func()
 	if client == nil {
-		opened, err := natsutil.OpenJetStream(ctx, s.cfg, s.env)
-		if err != nil {
-			return nil, nil, s.wrapErr(err)
+		if s.pool != nil {
+			opened, releaseFn, err := s.pool.Acquire(ctx, s.cfg, s.env)
+			if err != nil {
+				return nil, nil, s.wrapErr(err)
+			}
+			client = opened
+			rel = releaseFn
+		} else {
+			opened, err := natsutil.OpenJetStream(ctx, s.cfg, s.env)
+			if err != nil {
+				return nil, nil, s.wrapErr(err)
+			}
+			client = opened
+			s.ownsClient = true
+			rel = opened.Close
 		}
-		client = opened
-		s.ownsClient = true
 	}
 	kv, err := client.KV(s.bucket, s.provision)
 	if err != nil && s.provision {
@@ -105,12 +120,13 @@ func (s *NatsProtocolStore) connect(ctx context.Context) (*natsutil.JSClient, na
 		}
 	}
 	if err != nil {
-		if s.ownsClient {
-			client.Close()
+		if rel != nil {
+			rel()
 		}
 		return nil, nil, s.wrapErr(err)
 	}
 	s.client = client
+	s.release = rel
 	s.kv = kv
 	return client, kv, nil
 }
@@ -270,21 +286,25 @@ func (s *NatsProtocolStore) Subscribe(ctx context.Context, onChange func()) (fun
 	}, nil
 }
 
-// Close releases the underlying JetStream connection if owned by this store.
+// Close releases the underlying JetStream connection if owned or pooled by this store.
 func (s *NatsProtocolStore) Close() error {
 	s.mu.Lock()
 	client := s.client
+	rel := s.release
 	owns := s.ownsClient
 	s.client = nil
+	s.release = nil
 	s.kv = nil
 	s.mu.Unlock()
-	if owns && client != nil {
+	if rel != nil {
+		rel()
+	} else if owns && client != nil {
 		client.Close()
 	}
 	return nil
 }
 
-func createProtocolStoreFromConfig(root string, protoCfg map[string]any, env map[string]string) (Store, error) {
+func createProtocolStoreFromConfig(root string, protoCfg map[string]any, env map[string]string, pool *natsutil.ConnectionPool) (Store, error) {
 	var regCfg map[string]any
 	if protoCfg != nil {
 		regCfg, _ = protoCfg["registry"].(map[string]any)
@@ -312,6 +332,7 @@ func createProtocolStoreFromConfig(root string, protoCfg map[string]any, env map
 		}
 		clientCfg := natsutil.ClientConfigFromMap(regCfg)
 		return NewNatsProtocolStore(NatsProtocolStoreOptions{
+			Pool:         pool,
 			ClientConfig: clientCfg,
 			Env:          env,
 			Bucket:       clientCfg.Bucket,

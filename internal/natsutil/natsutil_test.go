@@ -240,3 +240,44 @@ func TestCheckSpecRejections(t *testing.T) {
 		t.Fatalf("unexpected ClientConfigFromMap: %+v", cfg)
 	}
 }
+
+func TestPoolKeyDistinguishesTokensAndTLS(t *testing.T) {
+	base := ClientConfig{
+		Servers:  []string{"tls://127.0.0.1:4222"},
+		TokenEnv: "TOK_ENV",
+	}
+	kA := poolKey(base, map[string]string{"TOK_ENV": "token-alpha"})
+	kB := poolKey(base, map[string]string{"TOK_ENV": "token-beta"})
+	if kA == kB {
+		t.Fatalf("expected distinct pool keys for different tokens, both got %s", kA)
+	}
+
+	tlsA := ClientConfig{
+		Servers: []string{"tls://127.0.0.1:4222"},
+		TLS:     &TLSClientConfig{CAFile: "/tmp/ca-a.pem"},
+	}
+	tlsB := ClientConfig{
+		Servers: []string{"tls://127.0.0.1:4222"},
+		TLS:     &TLSClientConfig{CAFile: "/tmp/ca-b.pem"},
+	}
+	if poolKey(tlsA, nil) == poolKey(tlsB, nil) {
+		t.Fatal("expected distinct pool keys for different TLS CA files")
+	}
+
+	// Identical effective token + TLS must produce identical pool key so subsystems share 1 connection.
+	same1 := ClientConfig{
+		Name:     "dir",
+		Servers:  []string{"tls://127.0.0.1:4222"},
+		TokenEnv: "TOK_ENV",
+		TLS:      &TLSClientConfig{CAFile: "/tmp/ca-a.pem"},
+	}
+	same2 := ClientConfig{
+		Name:     "adapter",
+		Servers:  []string{"tls://127.0.0.1:4222"},
+		TokenEnv: "TOK_ENV",
+		TLS:      &TLSClientConfig{CAFile: "/tmp/ca-a.pem"},
+	}
+	if poolKey(same1, map[string]string{"TOK_ENV": "token-alpha"}) != poolKey(same2, map[string]string{"TOK_ENV": "token-alpha"}) {
+		t.Fatal("expected identical pool keys for matching target/auth/TLS across subsystems")
+	}
+}

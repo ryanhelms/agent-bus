@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ryanhelms/agent-bus/internal/adapters"
@@ -85,7 +86,7 @@ type Context struct {
 	Version   string
 	Now       func() time.Time
 
-	ownsJS []*natsutil.JSClient
+	releases []func()
 }
 
 // Open initializes Config, Directory, Identity, Mailbox/Sink, Adapters, Protocol Runtime, and Router in-process.
@@ -127,7 +128,18 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 	}
 	root := cfg.Root()
 	pool := natsutil.NewConnectionPool()
-	var ownsJS []*natsutil.JSClient
+	var releases []func()
+	cleanupPartial := func(dir identity.Directory) {
+		if dir != nil {
+			_ = dir.Close()
+		}
+		for _, rel := range releases {
+			if rel != nil {
+				rel()
+			}
+		}
+		pool.CloseAll()
+	}
 
 	dir := opts.Directory
 	if dir == nil {
@@ -153,8 +165,9 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			if fellBackToMailbox {
 				cc.Bucket = ""
 			}
-			d, dErr := identity.OpenNatsDirectory(ctx, cc, env)
+			d, dErr := identity.OpenNatsDirectoryWithPool(ctx, pool, cc, env)
 			if dErr != nil {
+				cleanupPartial(nil)
 				return nil, dErr
 			}
 			dir = d
@@ -293,44 +306,67 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 		fsFallback := state.NewFileState(filepath.Join(root, "state"), nowFn)
 		if mbType == "nats" && mbCfg != nil && !opts.Offline {
 			cc := natsutil.ClientConfigFromMap(mbCfg)
-			jsClient, jErr := natsutil.OpenJetStream(ctx, cc, env)
+			jsClient, jsRel, jErr := pool.Acquire(ctx, cc, env)
 			if jErr != nil {
-				if dir != nil {
-					_ = dir.Close()
-				}
+				cleanupPartial(dir)
 				return nil, jErr
 			}
-			ownsJS = append(ownsJS, jsClient)
+			releases = append(releases, jsRel)
 			mbBase := cc.Bucket
 			if mbBase == "" {
 				mbBase = natsutil.DefaultMailboxBucket
 			}
 			buckets := natsutil.MailboxBuckets(mbBase, endpoint)
 			provision := cc.Provision && !opts.ReadOnly
-			if st == nil {
-				if opts.ReadOnly && endpoint == "" {
-					st = fsFallback
-				} else {
-					stateRows, sErr := state.NewNatsKVRows(jsClient, buckets.Mailbox, provision)
-					if sErr != nil {
-						if opts.ReadOnly && strings.Contains(sErr.Error(), "bucket not found") {
-							st = fsFallback
-						} else {
-							jsClient.Close()
-							return nil, sErr
-						}
-					} else {
-						st = state.NewKVState(stateRows, endpoint, fsFallback, nowFn)
-					}
+
+			needState := st == nil && !(opts.ReadOnly && endpoint == "")
+			needSink := sink == nil
+			if st == nil && opts.ReadOnly && endpoint == "" {
+				st = fsFallback
+			}
+
+			var stateRows *state.NatsKVRows
+			var recRows *state.NatsKVRows
+			var sErr, rErr error
+			if needState && needSink {
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					stateRows, sErr = state.NewNatsKVRows(jsClient, buckets.Mailbox, provision)
+				}()
+				go func() {
+					defer wg.Done()
+					recRows, rErr = state.NewNatsKVRows(jsClient, buckets.Records, provision)
+				}()
+				wg.Wait()
+			} else {
+				if needState {
+					stateRows, sErr = state.NewNatsKVRows(jsClient, buckets.Mailbox, provision)
+				}
+				if needSink {
+					recRows, rErr = state.NewNatsKVRows(jsClient, buckets.Records, provision)
 				}
 			}
-			if sink == nil {
-				recRows, rErr := state.NewNatsKVRows(jsClient, buckets.Records, provision)
+
+			if needState {
+				if sErr != nil {
+					if opts.ReadOnly && strings.Contains(sErr.Error(), "bucket not found") {
+						st = fsFallback
+					} else {
+						cleanupPartial(dir)
+						return nil, sErr
+					}
+				} else {
+					st = state.NewKVState(stateRows, endpoint, fsFallback, nowFn)
+				}
+			}
+			if needSink {
 				if rErr != nil {
 					if opts.ReadOnly && strings.Contains(rErr.Error(), "bucket not found") {
 						sink = state.NewRecordSink(cfg.RecordQueueDir(), ticketPat, nowFn)
 					} else {
-						jsClient.Close()
+						cleanupPartial(dir)
 						return nil, rErr
 					}
 				} else {
@@ -392,9 +428,11 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			Root:        root,
 			ProtoConfig: protoCfg,
 			Env:         env,
+			Pool:        pool,
 			Identity:    ri,
 		})
 		if err != nil {
+			cleanupPartial(dir)
 			return nil, err
 		}
 		sessID := ""
@@ -459,7 +497,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 		Pool:      pool,
 		Version:   verTag,
 		Now:       nowFn,
-		ownsJS:    ownsJS,
+		releases:  releases,
 	}, nil
 }
 
@@ -484,9 +522,9 @@ func (c *Context) Close() error {
 	if c.State != nil {
 		_ = c.State.Close()
 	}
-	for _, jsc := range c.ownsJS {
-		if jsc != nil {
-			jsc.Close()
+	for _, rel := range c.releases {
+		if rel != nil {
+			rel()
 		}
 	}
 	if c.Pool != nil {

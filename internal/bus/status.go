@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"sync"
 
 	"github.com/ryanhelms/agent-bus/internal/config"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
@@ -117,23 +118,89 @@ func ExtensionSummary(ctx context.Context, cfg *config.Config, stateDir string, 
 // BuildStatus produces the full secret-scrubbed status map shared by CLI `status` and MCP `agent-bus://status`.
 func BuildStatus(ctx context.Context, bc *Context) (map[string]any, error) {
 	recMap := map[string]any{}
+	pausedMap := map[string]state.PauseInfo{}
+	pausedListOK := false
+	openRooms := 0
+	archRooms := 0
+	activeCodec := ""
+
+	var wg sync.WaitGroup
 	if bc.Sink != nil {
-		for _, st := range []string{"pending", "claimed", "done", "failed"} {
-			list, err := bc.Sink.List(ctx, st)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			list, err := bc.Sink.List(ctx)
 			if err != nil {
 				recMap = map[string]any{"unavailable": true}
-				break
+				return
 			}
-			recMap[st] = len(list)
-		}
+			counts := map[string]int{
+				"pending": 0,
+				"claimed": 0,
+				"done":    0,
+				"failed":  0,
+			}
+			for _, item := range list {
+				stStr, _ := item["state"].(string)
+				if stStr == "" {
+					stStr, _ = item["status"].(string)
+				}
+				if _, tracked := counts[stStr]; tracked {
+					counts[stStr]++
+				}
+			}
+			recMap = map[string]any{
+				"pending": counts["pending"],
+				"claimed": counts["claimed"],
+				"done":    counts["done"],
+				"failed":  counts["failed"],
+			}
+		}()
 	}
-	pausedMap := state.PausedDetails(ctx, bc.State)
+	if bc.State != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raw, err := bc.State.PausedList(ctx)
+			if err != nil {
+				return
+			}
+			pausedListOK = true
+			for k, v := range raw {
+				pausedMap[k] = state.ParsePauseRecord(v)
+			}
+		}()
+	}
+	if bc.Router != nil && bc.Router.Rooms != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if rooms, err := bc.Router.Rooms.ListRooms(ctx, router.ListRoomsOptions{}); err == nil {
+				for _, rm := range rooms {
+					if stStr, _ := rm["state"].(string); stStr == "archived" {
+						archRooms++
+					} else {
+						openRooms++
+					}
+				}
+			}
+		}()
+	}
+	if bc.Protocol != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			activeCodec = bc.Protocol.ActiveWireCodec(ctx)
+		}()
+	}
+	wg.Wait()
+
 	allPause, pausedAll := pausedMap["ALL"]
 	adInfo := make(map[string]any, len(bc.Adapters))
 	for name, ad := range bc.Adapters {
 		directInfo, directPaused := pausedMap[name]
 		paused := directPaused || pausedAll
-		if !paused && bc.State != nil {
+		if !paused && !pausedListOK && bc.State != nil {
 			paused, _ = bc.State.IsPaused(ctx, name)
 		}
 		entry := map[string]any{
@@ -175,17 +242,6 @@ func BuildStatus(ctx context.Context, bc *Context) (map[string]any, error) {
 		agentNames = []string{}
 	}
 
-	openRooms := 0
-	archRooms := 0
-	if rooms, err := bc.Router.Rooms.ListRooms(ctx, router.ListRoomsOptions{}); err == nil {
-		for _, rm := range rooms {
-			if stStr, _ := rm["state"].(string); stStr == "archived" {
-				archRooms++
-			} else {
-				openRooms++
-			}
-		}
-	}
 	extSummary, _ := ExtensionSummary(ctx, bc.Config, filepath.Join(bc.Config.Root(), "state"), bc.Env, "")
 
 	info := map[string]any{
@@ -215,10 +271,8 @@ func BuildStatus(ctx context.Context, bc *Context) (map[string]any, error) {
 		},
 		"service": ReadServiceDescriptor(bc.Config.Root()),
 	}
-	if bc.Protocol != nil {
-		if activeCodec := bc.Protocol.ActiveWireCodec(ctx); activeCodec != "" {
-			info["active_wire_codec"] = activeCodec
-		}
+	if activeCodec != "" {
+		info["active_wire_codec"] = activeCodec
 	}
 	if bc.Identity != nil {
 		info["identity"] = identity.PublicIdentity(bc.Identity)
