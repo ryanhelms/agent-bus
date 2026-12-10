@@ -114,12 +114,16 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) *DoctorReport {
 	}
 
 	// Open context cleanly in read-only mode
+	probeAgent := agent
+	if probeAgent == "" {
+		probeAgent = "doctor-probe"
+	}
 	bc, oErr := Open(ctx, OpenOptions{
 		CWD:          opts.CWD,
 		Env:          env,
 		Profile:      opts.Profile,
 		Scope:        opts.Scope,
-		Agent:        agent,
+		Agent:        probeAgent,
 		Config:       cfg,
 		SkipIdentity: agent == "" || opts.Offline,
 		ReadOnly:     true,

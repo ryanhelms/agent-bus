@@ -127,7 +127,6 @@ func TestSetupAutoFallsBackToLocalWhenOSServiceUnavailable(t *testing.T) {
 		"HOME":            home,
 		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
 		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
-		"AGENT_BUS_AGENT": "agent-local",
 	}
 
 	var buf bytes.Buffer

@@ -123,6 +123,7 @@ func WriteLocalProfile(opts Options) (string, error) {
 	if ads == nil {
 		ads = map[string]any{}
 	}
+	delete(ads, "nats")
 	ads["local"] = map[string]any{"type": "local"}
 	doc["adapters"] = ads
 	delete(doc, "directory")
@@ -178,11 +179,19 @@ func defaultServiceControl(opts Options, action string) error {
 }
 
 func defaultVerifyBus(ctx context.Context, opts Options, mode string) (string, []string, error) {
+	probeAgent := strings.TrimSpace(opts.Agent)
+	skipID := probeAgent == ""
+	if probeAgent == "" {
+		probeAgent = "setup-probe"
+	}
 	b, err := bus.Open(ctx, bus.OpenOptions{
-		CWD:     opts.CWD,
-		Env:     opts.Env,
-		Profile: opts.Profile,
-		Agent:   opts.Agent,
+		CWD:          opts.CWD,
+		Env:          opts.Env,
+		Profile:      opts.Profile,
+		Agent:        probeAgent,
+		SkipIdentity: skipID,
+		ReadOnly:     skipID,
+		Offline:      mode == "local",
 	})
 	if err != nil {
 		return "", nil, err
@@ -190,7 +199,7 @@ func defaultVerifyBus(ctx context.Context, opts Options, mode string) (string, [
 	defer func() { _ = b.Close() }()
 
 	id := ""
-	if b.Identity != nil {
+	if !skipID && b.Identity != nil {
 		id = b.Identity.Address
 		if id == "" {
 			id = b.Identity.Agent
@@ -457,7 +466,7 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	logStep("Verifying bus connectivity and agent identity...")
 	ident, routes, verifyErr := opts.VerifyBusFn(ctx, opts.Service, effectiveMode)
 	if verifyErr != nil {
-		return nil, buserr.Wrap("setup_verify_failed", "bus connectivity verification failed", verifyErr)
+		return nil, buserr.Wrap("setup_verify_failed", "bus connectivity verification failed: "+verifyErr.Error(), verifyErr)
 	}
 
 	rec := OnboardingRecord{
