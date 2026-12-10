@@ -55,6 +55,24 @@ describe('rooms: policy', () => {
     assert.equal((await p.createRoom({ name: 'r2', private: false })).created, true);
   });
 
+  it('enforces caps.invite and caps.archive in RoomManager without calling unsupported adapter hooks', async () => {
+    const noInviteAdapter = new FakeAdapter({ agent: 'agent-a', hub, capabilities: { invite: false } });
+    noInviteAdapter.invite = async () => { throw new Error('invite should not be called'); };
+    const rInvite = routerFor(noInviteAdapter, { dir });
+    await rInvite.createRoom({ name: 'r-no-inv' });
+    const inv = await rInvite.invite('r-no-inv', ['agent-b']);
+    assert.equal(inv[0].status, 'unsupported');
+    assert.deepEqual(inv[0].adapters, { fake: 'unsupported' });
+    assert.equal(inv[0].invite_sent, false);
+
+    const noArchiveAdapter = new FakeAdapter({ agent: 'agent-a', hub, capabilities: { archive: false } });
+    noArchiveAdapter.archive = async () => { throw new Error('archive should not be called'); };
+    const rArchive = routerFor(noArchiveAdapter, { dir });
+    await rArchive.createRoom({ name: 'r-no-arch' });
+    await assert.rejects(rArchive.archive('r-no-arch'), (e) => e.code === 'archive_unsupported');
+    assert.equal((await rArchive.showRoom('r-no-arch')).state, 'open');
+  });
+
   it('archives by owner or admin only; an admin role may clean up any room', async () => {
     const registry = { agents: { 'agent-a': { may_send: '*' }, 'agent-b': { may_send: '*' }, 'agent-c': { may_send: '*' } }, roles: { coordinator: 'agent-c' } };
     const rooms = { admins: ['coordinator'] };

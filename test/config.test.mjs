@@ -322,4 +322,19 @@ describe('config: named trusted bus profiles', () => {
     fs.symlinkSync(path.join(dir, 'outside.json'), path.join(dir, 'user', 'profiles', 'escape.json'));
     assert.throws(() => loadConfig({ cwd: dir, env: env(), profile: 'escape' }), (e) => e.code === 'bad_config');
   });
+
+  it('resolves relative protocol.signing_key_file, public_key_file, and registry.directory against config file directory', () => {
+    put('user/config.json', {
+      agent: 'agent-a',
+      protocol: {
+        public_key_file: './keys/protocol.pub',
+        signing_key_file: './keys/protocol.key',
+        registry: { type: 'filesystem', directory: './protocol-reg' },
+      },
+    });
+    const { config } = loadConfig({ cwd: dir, env: env() });
+    assert.equal(config.protocol.public_key_file, path.join(dir, 'user', 'keys', 'protocol.pub'));
+    assert.equal(config.protocol.signing_key_file, path.join(dir, 'user', 'keys', 'protocol.key'));
+    assert.equal(config.protocol.registry.directory, path.join(dir, 'user', 'protocol-reg'));
+  });
 });

@@ -147,6 +147,27 @@ test('CLI resume completes the exact staged change after an interrupted publicat
   assert.equal(w.ok('reader',['protocol','show']).revision,resumed.revision);
 });
 
+test('CLI abort clears a stuck staged publication so a fresh publish can proceed', t => {
+  const w = world(t);
+  w.trustDevices();
+  w.ok('admin', ['protocol', 'init']);
+  const genesis = w.ok('admin', ['protocol', 'show']);
+  const fault = path.join(w.dir, 'interrupt-abort.cjs');
+  fs.writeFileSync(fault, "const fs=require('node:fs');const link=fs.linkSync;fs.linkSync=(a,b)=>{if(String(b).endsWith('000000000001.json')&&require('node:path').basename(require('node:path').dirname(b))==='versions')process.exit(73);return link(a,b);};");
+  const attempted = w.execute('admin', ['--json', 'protocol', 'publish', '--in', '-', '--expected', genesis.revision], payload(9), { NODE_OPTIONS: '--require=' + fault });
+  assert.equal(attempted.code, 73, attempted.err);
+  assert.ok(w.ok('admin', ['protocol', 'status']).staged, 'stuck stage exists');
+
+  const aborted = w.ok('admin', ['protocol', 'abort', '--expected', genesis.revision, '--reason', 'abandon bad draft']);
+  assert.equal(aborted.sequence, 1);
+  assert.equal(aborted.reason, 'abandon bad draft');
+  assert.equal(w.ok('admin', ['protocol', 'status']).staged, null);
+
+  const fresh = w.ok('admin', ['protocol', 'publish', '--expected', genesis.revision, '--in', '-'], payload(10));
+  assert.equal(fresh.sequence, 1);
+  assert.equal(fresh.bundle.instructions, payload(10).instructions);
+});
+
 async function useJetStream(w,t,bucket) {
   const server=path.join(w.dir,'nats');
   fs.mkdirSync(server);
