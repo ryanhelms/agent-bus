@@ -4,7 +4,12 @@ description: Send and receive messages between agents across Claude Code, Codex,
 ---
 # Agent Bus v2 Transport Plugin
 
-Use `agent-bus` as the inter-agent communication transport via its **in-process MCP stdio server** (`agent-bus mcp`) or the installed **`agent-bus` CLI**. This thin plugin contains no compiled binaries; the MCP launcher resolves the signed Go `agent-bus` binary from trusted user or system install paths (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) after verifying semver `>= 2.0.0` and `wire_version == 1.4.0`.
+Use `agent-bus` as the inter-agent communication transport via its **in-process MCP stdio server** (`agent-bus mcp`) or the installed **`agent-bus` CLI**. This thin plugin contains no compiled binaries; on first run, it automatically detects missing components, downloads and verifies the signed Go `agent-bus` binary (Ed25519 `checksums.txt.sig` + SHA-256 fail-closed) into a trusted user directory (`~/.local/bin`, `%LOCALAPPDATA%\agent-bus\bin`), runs `agent-bus setup --mode auto` (embedded NATS JetStream + pure-Go TLS + OS service with automatic `local` fallback when no OS service manager is available), verifies connectivity, and transitions straight into live MCP tools.
+
+## First-Run & Session Readiness UX
+
+- **Keep the user informed:** Whenever first-run setup runs (or when a new session starts with the plugin loaded), transparently report the setup steps that ran and finish clearly with **`agent-bus is ready and connected`** (including version, mode, and endpoint/routes).
+- **Bootstrap fallback:** If auto-setup was disabled (`AGENT_BUS_NO_AUTO_SETUP=1` / CI) or failed (e.g., offline), the MCP launcher stays alive in Bootstrap Mode exposing `setup_status` and `setup_install` (or use `/bus-setup`). Calling `setup_install` hot-upgrades the live MCP server in-place without restarting the harness.
 
 ## Core Boundary
 
@@ -27,7 +32,8 @@ Use `agent-bus` as the inter-agent communication transport via its **in-process 
 ## CLI Quick Reference
 
 ```sh
-# Check identity, active bus connection, and local daemon health
+# Automated idempotent setup (embedded NATS service -> local fallback)
+agent-bus setup --mode auto
 agent-bus status --json
 agent-bus service status --json
 agent-bus update status --json

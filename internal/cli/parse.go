@@ -35,6 +35,7 @@ type Runtime struct {
 	Stdin          io.Reader
 	ServiceHandler ExtraHandler
 	UpdateHandler  ExtraHandler
+	SetupHandler   ExtraHandler
 }
 
 // ParsedFlags holds normalized GNU-style long options parsed from CLI arguments.
@@ -148,8 +149,9 @@ var boolFlagSet = map[string]bool{
 	"foreground":     true,
 	"follow":         true,
 	"yes":            true,
-	"stage-only":     true,
-	"healthy":        true,
+	"stage-only":      true,
+	"healthy":         true,
+	"non-interactive": true,
 }
 
 // parseCLIArgs splits argv into positional args and parsed GNU flags, supporting `--` stop sentinel.

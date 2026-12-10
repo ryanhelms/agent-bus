@@ -13,5 +13,6 @@ func main() {
 	os.Exit(cli.Run(context.Background(), os.Args[1:], cli.Runtime{
 		ServiceHandler: service.CLIHandler,
 		UpdateHandler:  updater.CLIHandler,
+		SetupHandler:   service.SetupCLIHandler,
 	}))
 }

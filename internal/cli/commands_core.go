@@ -36,7 +36,7 @@ Protocol, Enrollment & Backbone:
   nats <serve|provision|provision-mailbox>
 
 Operations & Runtime:
-  mcp | init | doctor | config explain | status | pause | resume | compact
+  mcp | setup | init | doctor | config explain | status | pause | resume | compact
   service <install|start|stop|restart|status|logs|uninstall|run>
   update <check|apply>
 `
@@ -125,6 +125,12 @@ func Run(ctx context.Context, argv []string, rt Runtime) int {
 		code, err = cmdExtension(ctx, &rt, rest, flags)
 	case "nats":
 		err = cmdNats(ctx, &rt, rest, flags)
+	case "setup":
+		if rt.SetupHandler == nil {
+			err = buserr.New("usage", "setup handler not registered")
+		} else {
+			code, err = rt.SetupHandler(ctx, &rt, rest, flags)
+		}
 	case "service":
 		if rt.ServiceHandler == nil {
 			err = buserr.New("usage", "service handler not registered")

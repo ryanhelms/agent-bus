@@ -1,30 +1,38 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
-import { resolveTrustedBinary } from "../scripts/locate-binary.mjs";
+import { ensureReady } from "../scripts/bootstrap.mjs";
 
-const found = resolveTrustedBinary();
-if (!found.ok) {
+const emitted = [];
+let res;
+try {
+  res = await ensureReady({
+    log: (line) => {
+      emitted.push(line);
+      process.stdout.write(`${line}\n`);
+    },
+  });
+} catch (err) {
+  const msg = err?.message || String(err);
   process.stdout.write(
-    `[agent-bus] binary not ready (${found.reason}). Install the Go agent-bus binary into ~/.local/bin or /usr/local/bin.\n`,
+    `[agent-bus] First-run setup could not complete automatically (${msg}). Run /bus-setup or call the setup_install MCP tool to retry.\n`,
   );
   process.exit(0);
 }
 
-let statusSummary = "";
-try {
-  const raw = execFileSync(found.binPath, ["status", "--json"], {
-    encoding: "utf8",
-    timeout: 4000,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const st = JSON.parse(raw);
-  const routes = Array.isArray(st?.routes) ? st.routes.join(",") : "";
-  const idPart = st?.mailbox || st?.agent || "unregistered";
-  statusSummary = ` identity=${idPart}${routes ? ` routes=${routes}` : ""}`;
-} catch {
-  statusSummary = "";
+if (!res.ok) {
+  const stateLabel = res.state || "unconfigured";
+  process.stdout.write(
+    `[agent-bus] Setup paused (state=${stateLabel}: ${res.reason}). Run /bus-setup or call the setup_install MCP tool when ready.\n`,
+  );
+  process.exit(0);
 }
 
-process.stdout.write(
-  `[agent-bus v${found.version} wire=${found.wireVersion}]${statusSummary} — MCP tools and resources (agent-bus://protocol/active, agent-bus://inbox/unread) ready.\n`,
-);
+if (res.performedSetup && !res.onPath && res.installDir) {
+  process.stdout.write(
+    `[agent-bus] Tip: add ${res.installDir} to your PATH to invoke the agent-bus CLI directly (MCP works automatically).\n`,
+  );
+}
+
+const finalLine = `[agent-bus] ${res.readyMessage} — MCP tools and resources (agent-bus://protocol/active, agent-bus://inbox/unread) active.`;
+if (!emitted.includes(finalLine)) {
+  process.stdout.write(`${finalLine}\n`);
+}
