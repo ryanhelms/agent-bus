@@ -281,6 +281,20 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				"service":         svcDesc,
 				"onboarding":      onboard,
 				"onboarding_path": onboardPath,
+				"harnesses":       bus.DetectInstalledHarnesses(env),
+			}
+			if onboard != nil {
+				if fb, _ := onboard["fallback_reason"].(string); strings.TrimSpace(fb) != "" {
+					out["onboarding_fallback"] = strings.TrimSpace(fb)
+				}
+			}
+			if svcDesc != nil {
+				if le, _ := svcDesc["last_error"].(string); strings.TrimSpace(le) != "" {
+					out["service_last_error"] = strings.TrimSpace(le)
+				}
+			}
+			if stale := bus.DetectStaleProcesses(env, version.Version); len(stale) > 0 {
+				out["stale_processes"] = stale
 			}
 			return secrets.RedactDeep(out), false, nil
 		},

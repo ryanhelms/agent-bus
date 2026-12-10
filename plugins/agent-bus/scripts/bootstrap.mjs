@@ -23,7 +23,7 @@ import {
   isWorkspaceOrUnsafePath,
   probeBinaryVersion,
 } from "./locate-binary.mjs";
-import { defaultConfigPath, detectState, mapPlatformArch } from "./detect-state.mjs";
+import { defaultConfigPath, detectState, isPidAlive, mapPlatformArch } from "./detect-state.mjs";
 
 export const DEFAULT_RELEASE_REPO = "ryanhelms/agent-bus";
 
@@ -37,16 +37,6 @@ const execFileAsync = promisify(execFile);
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
 }
 
 /**
@@ -308,7 +298,7 @@ export async function installSignedBinary({
 
   const headers = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "agent-bus-plugin-bootstrap/2.1.0",
+    "User-Agent": `agent-bus-plugin-bootstrap/${MIN_BINARY_VERSION}`,
   };
   if (env.GITHUB_TOKEN) {
     headers.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
@@ -417,10 +407,31 @@ export async function installSignedBinary({
   }
 }
 
+function resolveActiveNatsUrl(detected) {
+  return (
+    (detected?.service?.healthy ? detected.service.natsUrl : null) ||
+    detected?.config?.natsUrl ||
+    null
+  );
+}
+
+function resolveReadyMode(detected) {
+  const activeNatsUrl = resolveActiveNatsUrl(detected);
+  if (detected?.config?.isExternalNats) return "external";
+  if (detected?.config?.hasSlack && !activeNatsUrl) return "slack";
+  if (detected?.service?.healthy) return "service";
+  if (detected?.config?.hasSlack) return "slack";
+  return detected?.onboarding?.mode || "local";
+}
+
 export function formatReadyBanner({ version, mode, natsUrl, routes, identity }) {
   const parts = [];
   if (version) parts.push(`v${version}`);
-  if (mode) parts.push(`mode=${mode}`);
+  const effectiveMode =
+    !natsUrl && Array.isArray(routes) && routes.includes("slack") && (!mode || mode === "local")
+      ? "slack"
+      : mode;
+  if (effectiveMode) parts.push(`mode=${effectiveMode}`);
   if (natsUrl) {
     parts.push(`nats=${natsUrl}`);
   } else if (Array.isArray(routes) && routes.length > 0) {
@@ -558,14 +569,13 @@ export async function ensureReady({
   const initial = detectState({ env, cwd, profile });
   if (initial.ready && !force) {
     const st = await queryRuntimeStatus(initial.binary.binPath, env);
-    const readyMode =
-      initial.onboarding.mode ||
-      (initial.config.isExternalNats ? "external" : initial.service.healthy ? "service" : "local");
+    const readyMode = resolveReadyMode(initial);
+    const activeNatsUrl = resolveActiveNatsUrl(initial);
     const readyMessage = formatReadyBanner({
       version: initial.binary.version,
       wireVersion: initial.binary.wireVersion,
       mode: readyMode,
-      natsUrl: initial.service.natsUrl || initial.config.natsUrl,
+      natsUrl: activeNatsUrl,
       routes: st?.routes || initial.config.routes,
       identity: st?.mailbox || st?.agent || null,
     });
@@ -610,14 +620,13 @@ export async function ensureReady({
       const current = detectState({ env, cwd, profile });
       if (current.ready && !force) {
         const st = await queryRuntimeStatus(current.binary.binPath, env);
-        const readyMode =
-          current.onboarding.mode ||
-          (current.config.isExternalNats ? "external" : current.service.healthy ? "service" : "local");
+        const readyMode = resolveReadyMode(current);
+        const activeNatsUrl = resolveActiveNatsUrl(current);
         const readyMessage = formatReadyBanner({
           version: current.binary.version,
           wireVersion: current.binary.wireVersion,
           mode: readyMode,
-          natsUrl: current.service.natsUrl || current.config.natsUrl,
+          natsUrl: activeNatsUrl,
           routes: st?.routes || current.config.routes,
           identity: st?.mailbox || st?.agent || null,
         });
@@ -641,6 +650,7 @@ export async function ensureReady({
       let binPath = current.binary.binPath;
       let binVersion = current.binary.version;
       let wireVersion = current.binary.wireVersion;
+      let installedBinary = false;
 
       if (current.state === "missing_binary" || current.state === "incompatible_binary") {
         emit(
@@ -658,6 +668,54 @@ export async function ensureReady({
         binPath = installed.binPath;
         binVersion = installed.version;
         wireVersion = installed.wireVersion;
+        installedBinary = true;
+      }
+
+      const explicitSetupRequested = Boolean(
+        force ||
+          mode ||
+          externalNats ||
+          caFile ||
+          tokenEnv ||
+          userEnv ||
+          passwordEnv ||
+          credsFile,
+      );
+      if (installedBinary && !explicitSetupRequested) {
+        const postInstall = detectState({ env, cwd, profile });
+        if (postInstall.ready) {
+          const st = await queryRuntimeStatus(binPath, env);
+          const readyMode = resolveReadyMode(postInstall);
+          const activeNatsUrl = resolveActiveNatsUrl(postInstall);
+          const readyMessage = formatReadyBanner({
+            version: postInstall.binary.version || binVersion,
+            wireVersion: postInstall.binary.wireVersion || wireVersion,
+            mode: readyMode,
+            natsUrl: activeNatsUrl,
+            routes: st?.routes || postInstall.config.routes,
+            identity: st?.mailbox || st?.agent || null,
+          });
+          emit(
+            `[agent-bus] Preserved existing Agent Bus configuration (mode=${readyMode}); skipped re-running setup.`,
+          );
+          emit(`[agent-bus] ${readyMessage}`);
+          return {
+            ok: true,
+            alreadyReady: false,
+            performedSetup: true,
+            binaryUpgradedOnly: true,
+            state: "ready",
+            binPath,
+            version: postInstall.binary.version || binVersion,
+            wireVersion: postInstall.binary.wireVersion || wireVersion,
+            mode: readyMode,
+            onPath: postInstall.onPath,
+            installDir: postInstall.installDir,
+            readyMessage,
+            steps,
+            detected: postInstall,
+          };
+        }
       }
 
       const setupMode = externalNats ? "external" : mode || env.AGENT_BUS_SETUP_MODE || "auto";
@@ -682,17 +740,22 @@ export async function ensureReady({
         }
       }
 
+      const post = detectState({ env, cwd, profile });
+      const activeNatsUrl = setupRes?.nats_url || resolveActiveNatsUrl(post);
+      const readyMode =
+        post.config.hasSlack && !activeNatsUrl
+          ? "slack"
+          : setupRes?.mode || resolveReadyMode(post);
       const readyMessage = formatReadyBanner({
         version: setupRes?.version || binVersion,
         wireVersion: setupRes?.wire_version || wireVersion,
-        mode: setupRes?.mode,
-        natsUrl: setupRes?.nats_url,
-        routes: setupRes?.routes,
+        mode: readyMode,
+        natsUrl: activeNatsUrl,
+        routes: setupRes?.routes || post.config.routes,
         identity: setupRes?.identity,
       });
       emit(`[agent-bus] ${readyMessage}`);
 
-      const post = detectState({ env, cwd, profile });
       return {
         ok: true,
         alreadyReady: false,
@@ -701,7 +764,7 @@ export async function ensureReady({
         binPath,
         version: setupRes?.version || binVersion,
         wireVersion: setupRes?.wire_version || wireVersion,
-        mode: setupRes?.mode,
+        mode: readyMode,
         fallbackReason: setupRes?.fallback_reason || null,
         onPath: post.onPath,
         installDir: post.installDir,

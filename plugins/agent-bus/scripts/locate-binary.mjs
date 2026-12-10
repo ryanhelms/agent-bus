@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 
 export const EXPECTED_WIRE_VERSION = "1.4.0";
-export const MIN_BINARY_VERSION = "2.2.1";
+export const MIN_BINARY_VERSION = "2.2.2";
 
 export function parseSemver(raw) {
   const clean = String(raw || "").trim().replace(/^v/, "").split(/[+-]/)[0];
@@ -140,7 +140,11 @@ export function isWorkspaceOrUnsafePath(candidate, cwd = process.cwd(), env = pr
 }
 
 function trustedInstallDirs(env = process.env) {
-  const dirs = [...standardUserInstallDirs(env)];
+  const dirs = [];
+  if (env.AGENT_BUS_INSTALL_DIR && isAbsolute(env.AGENT_BUS_INSTALL_DIR)) {
+    dirs.push(env.AGENT_BUS_INSTALL_DIR);
+  }
+  dirs.push(...standardUserInstallDirs(env));
   const pathRaw = env.PATH || "";
   for (const entry of pathRaw.split(delimiter)) {
     if (!entry || entry === "." || entry === ".." || !isAbsolute(entry)) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -28,7 +29,7 @@ import (
 type OnboardingRecord struct {
 	Version        string `json:"version"`
 	WireVersion    string `json:"wire_version"`
-	Mode           string `json:"mode"` // service | local | external
+	Mode           string `json:"mode"` // service | local | external | slack | preserved
 	Profile        string `json:"profile,omitempty"`
 	ConfigPath     string `json:"config_path,omitempty"`
 	NATSURL        string `json:"nats_url,omitempty"`
@@ -41,6 +42,7 @@ type SetupOptions struct {
 	Service        Options
 	Mode           string // auto | service | local | external
 	NonInteractive bool
+	PortExplicit   bool
 	HealthTimeout  time.Duration
 	PollInterval   time.Duration
 
@@ -51,6 +53,7 @@ type SetupOptions struct {
 	StopDetachedFn   func(root string) error
 	ReadDescriptorFn func(root string) map[string]any
 	VerifyBusFn      func(ctx context.Context, opts Options, mode string) (identity string, routes []string, err error)
+	ProbePortFn      func(host string, port int) error
 }
 
 // SetupResult summarizes the outcome of `agent-bus setup`.
@@ -154,6 +157,9 @@ func WriteLocalProfile(opts Options) (string, error) {
 			doc["protocol"] = protoDoc
 		}
 	}
+	if _, err := backupConfigIfModified(target, doc); err != nil {
+		return "", err
+	}
 	if err := writeJSONAtomic(target, doc, 0o600); err != nil {
 		return "", err
 	}
@@ -170,6 +176,9 @@ func isLoopbackNATSURL(raw string) bool {
 }
 
 func defaultServiceStatus(opts Options) (string, error) {
+	if isIsolatedHomeEnv(opts.Env) {
+		return "not_installed", nil
+	}
 	svc, err := kservice.New(&serviceProgram{opts: opts}, serviceConfig(opts))
 	if err != nil {
 		return "unsupported", err
@@ -357,6 +366,9 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	if opts.VerifyBusFn == nil {
 		opts.VerifyBusFn = defaultVerifyBus
 	}
+	if opts.ProbePortFn == nil {
+		opts.ProbePortFn = probeTCPPort
+	}
 
 	var steps []string
 	logStep := func(msg string) {
@@ -367,6 +379,8 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	}
 
 	explicitAgent := strings.TrimSpace(opts.Service.Agent)
+	explicitHost := strings.TrimSpace(opts.Service.Host)
+	portExplicit := opts.PortExplicit || opts.Service.Port > 0
 	wireCodec, err := normalizeWireCodecOption(opts.Service.WireCodec)
 	if err != nil {
 		return nil, err
@@ -382,6 +396,7 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	if err != nil {
 		return nil, err
 	}
+	targetCfgExists := fileExists(targetCfgPath)
 	existingOnboarding := ReadOnboarding(opts.Service.Root)
 
 	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
@@ -398,18 +413,26 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	}
 
 	effectiveMode := mode
+	existingRoutes := cfg.Routes()
+	hasNatsRoute, hasSlackRoute, nonLocalNonNatsRoutes := classifyConfigRoutes(cfg)
 	existingExternalURL := ""
+	existingLoopbackURL := ""
 	var existingNatsAd map[string]any
 	if natsAd := natsAdapterMap(cfg); natsAd != nil {
 		existingNatsAd = natsAd
 		cc := configToFirstServer(natsAd)
-		if cc != "" && !isLoopbackNATSURL(cc) {
-			existingExternalURL = cc
+		if cc != "" {
+			if !isLoopbackNATSURL(cc) {
+				existingExternalURL = cc
+			} else {
+				existingLoopbackURL = cc
+			}
 		}
 	}
 
+	preferredPort := 0
 	if mode == "auto" {
-		if existingExternalURL != "" {
+		if existingExternalURL != "" && (hasNatsRoute || len(nonLocalNonNatsRoutes) == 0) {
 			effectiveMode = "external"
 			opts.Service.ExternalNATS = existingExternalURL
 			existingCC := natsutil.ClientConfigFromMap(existingNatsAd)
@@ -428,10 +451,36 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 			if opts.Service.CAFile == "" && !opts.Service.NoTLS && existingCC.TLS != nil && existingCC.TLS.CAFile != "" {
 				opts.Service.CAFile = existingCC.TLS.CAFile
 			}
-		} else if existingOnboarding != nil && existingOnboarding.Mode == "local" && len(cfg.Routes()) > 0 && cfg.Routes()[0] == "local" {
+		} else if targetCfgExists && len(nonLocalNonNatsRoutes) > 0 && !hasNatsRoute {
+			if hasSlackRoute {
+				effectiveMode = "slack"
+			} else {
+				effectiveMode = "preserved"
+			}
+		} else if existingOnboarding != nil && existingOnboarding.Mode == "local" && len(existingRoutes) > 0 && existingRoutes[0] == "local" {
 			effectiveMode = "local"
 		} else {
 			effectiveMode = "service"
+			if targetCfgExists && hasNatsRoute && existingLoopbackURL != "" {
+				if u, uErr := url.Parse(existingLoopbackURL); uErr == nil {
+					if !portExplicit {
+						if p, pErr := strconv.Atoi(u.Port()); pErr == nil && p > 0 {
+							preferredPort = p
+						}
+					}
+					if explicitHost == "" && u.Hostname() != "" && isLoopbackNATSURL(existingLoopbackURL) {
+						opts.Service.Host = u.Hostname()
+					}
+					existingCC := natsutil.ClientConfigFromMap(existingNatsAd)
+					if !opts.Service.NoTLS && opts.Service.CAFile == "" && strings.EqualFold(u.Scheme, "nats") && (existingCC.TLS == nil || existingCC.TLS.CAFile == "") {
+						opts.Service.NoTLS = true
+					}
+				}
+			}
+		}
+	} else if effectiveMode == "service" && !portExplicit && targetCfgExists && hasNatsRoute && existingLoopbackURL != "" {
+		if p := parseURLPort(existingLoopbackURL); p > 0 {
+			preferredPort = p
 		}
 	}
 
@@ -442,69 +491,127 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 		serviceHealthy bool
 	)
 
+	if effectiveMode == "slack" || effectiveMode == "preserved" {
+		configPath = targetCfgPath
+		logStep(fmt.Sprintf("Preserving existing configured routes (%v) in %s; pass --mode service or --external-nats to switch.", existingRoutes, targetCfgPath))
+	}
+
 	if effectiveMode == "service" {
 		opts.Service.WriteProfile = true
-		p := opts.Service.Port
-		if p <= 0 {
-			p = 4222
-		}
-		dh := dialableHost(opts.Service.Host)
-		if strings.Contains(dh, ":") && !strings.HasPrefix(dh, "[") {
-			dh = "[" + dh + "]"
-		}
-		scheme := "tls"
+		desc := opts.ReadDescriptorFn(opts.Service.Root)
+		descMode, _ := desc["mode"].(string)
+		descURL, _ := desc["nats_url"].(string)
+		descPort := parseURLPort(descURL)
+		alreadyHealthy := isDescriptorHealthy(desc) &&
+			(descMode == "" || descMode == "embedded") &&
+			(descriptorPID(desc) <= 0 || isPIDAlive(descriptorPID(desc))) &&
+			(!portExplicit || descPort == 0 || descPort == opts.Service.Port)
+
 		caFile := ""
-		if opts.Service.NoTLS {
-			scheme = "nats"
+		if alreadyHealthy {
+			serviceHealthy = true
+			if descURL != "" {
+				natsURL = descURL
+			}
+			if strings.HasPrefix(strings.ToLower(natsURL), "nats://") {
+				opts.Service.NoTLS = true
+			} else if c, ok := desc["tls_ca_file"].(string); ok && strings.TrimSpace(c) != "" {
+				caFile = strings.TrimSpace(c)
+			}
+			if !opts.Service.NoTLS && caFile == "" {
+				bundle, certErr := tlsutil.EnsureCAAndServerCert(tlsutil.CertOptions{
+					Dir:   opts.Service.TLSDir,
+					Hosts: collectSANHosts(opts.Service),
+				})
+				if certErr == nil {
+					caFile = bundle.CAFile
+				}
+			}
+			if natsURL == "" {
+				p := opts.Service.Port
+				if p <= 0 {
+					p = 4222
+				}
+				natsURL = formatEmbeddedNATSURL(opts.Service.Host, p, !opts.Service.NoTLS)
+			}
+			logStep(fmt.Sprintf("Local embedded NATS service is already running and healthy (%s).", natsURL))
 		} else {
-			logStep("Generating/verifying pure-Go TLS CA and server certificates...")
-			bundle, certErr := tlsutil.EnsureCAAndServerCert(tlsutil.CertOptions{
-				Dir:   opts.Service.TLSDir,
-				Hosts: collectSANHosts(opts.Service),
-			})
-			if certErr != nil {
-				if mode == "auto" {
-					fallbackReason = fmt.Sprintf("TLS provisioning failed: %v", certErr)
+			chosenPort, conflictedPort, portErr := selectEmbeddedPort(opts.Service.Host, opts.Service.Port, portExplicit, preferredPort, opts.ProbePortFn)
+			if portErr != nil {
+				if !portExplicit && mode == "auto" {
+					fallbackReason = portErr.Error()
 					logStep(fmt.Sprintf("%s; falling back to zero-daemon local mode.", fallbackReason))
 					effectiveMode = "local"
 				} else {
-					return nil, certErr
+					return nil, portErr
 				}
 			} else {
-				caFile = bundle.CAFile
-			}
-		}
-
-		if effectiveMode == "service" {
-			natsURL = fmt.Sprintf("%s://%s:%d", scheme, dh, p)
-			logStep(fmt.Sprintf("Writing trusted profile (%s -> %s)...", targetCfgPath, natsURL))
-			writtenPath, wpErr := WriteTrustedProfile(opts.Service, natsURL, caFile)
-			if wpErr != nil {
-				return nil, wpErr
-			}
-			configPath = writtenPath
-
-			desc := opts.ReadDescriptorFn(opts.Service.Root)
-			if isDescriptorHealthy(desc) && (descriptorPID(desc) <= 0 || isPIDAlive(descriptorPID(desc))) {
-				serviceHealthy = true
-				if u, ok := desc["nats_url"].(string); ok && u != "" {
-					natsURL = u
+				if conflictedPort > 0 {
+					opts.Service.Port = chosenPort
+					logStep(fmt.Sprintf("Port %s is already in use by another process; using non-conflicting port %s for embedded NATS.",
+						net.JoinHostPort(opts.Service.Host, strconv.Itoa(conflictedPort)),
+						net.JoinHostPort(opts.Service.Host, strconv.Itoa(chosenPort))))
+				} else if chosenPort != 4222 {
+					opts.Service.Port = chosenPort
 				}
-				logStep(fmt.Sprintf("Local embedded NATS service is already running and healthy (%s).", natsURL))
-			} else {
+
+				if !opts.Service.NoTLS {
+					logStep("Generating/verifying pure-Go TLS CA and server certificates...")
+					bundle, certErr := tlsutil.EnsureCAAndServerCert(tlsutil.CertOptions{
+						Dir:   opts.Service.TLSDir,
+						Hosts: collectSANHosts(opts.Service),
+					})
+					if certErr != nil {
+						if mode == "auto" {
+							fallbackReason = fmt.Sprintf("TLS provisioning failed: %v", certErr)
+							logStep(fmt.Sprintf("%s; falling back to zero-daemon local mode.", fallbackReason))
+							effectiveMode = "local"
+						} else {
+							return nil, certErr
+						}
+					} else {
+						caFile = bundle.CAFile
+					}
+				}
+			}
+
+			if effectiveMode == "service" {
+				natsURL = formatEmbeddedNATSURL(opts.Service.Host, chosenPort, !opts.Service.NoTLS)
+				installedByUs := false
 				osState, statusErr := opts.ServiceStatusFn(opts.Service)
 				svcErr := statusErr
 				if svcErr == nil {
-					if osState == "not_installed" {
-						logStep("Installing OS user service for embedded NATS JetStream + Authority...")
-						svcErr = opts.ServiceControlFn(opts.Service, "install")
-					}
-					if svcErr == nil && osState != "running" {
-						logStep("Starting Agent Bus background service...")
-						svcErr = opts.ServiceControlFn(opts.Service, "start")
-					} else if svcErr == nil && osState == "running" {
-						logStep("Restarting unhealthy Agent Bus background service...")
-						svcErr = opts.ServiceControlFn(opts.Service, "restart")
+					if osState != "not_installed" && (conflictedPort > 0 || portExplicit) {
+						if osState == "running" {
+							_ = opts.ServiceControlFn(opts.Service, "stop")
+						}
+						logStep(fmt.Sprintf("Reinstalling OS user service for embedded NATS on %s...", net.JoinHostPort(opts.Service.Host, strconv.Itoa(chosenPort))))
+						svcErr = opts.ServiceControlFn(opts.Service, "uninstall")
+						if svcErr == nil {
+							svcErr = opts.ServiceControlFn(opts.Service, "install")
+							if svcErr == nil {
+								installedByUs = true
+							}
+						}
+						if svcErr == nil {
+							logStep("Starting Agent Bus background service...")
+							svcErr = opts.ServiceControlFn(opts.Service, "start")
+						}
+					} else {
+						if osState == "not_installed" {
+							logStep("Installing OS user service for embedded NATS JetStream + Authority...")
+							svcErr = opts.ServiceControlFn(opts.Service, "install")
+							if svcErr == nil {
+								installedByUs = true
+							}
+						}
+						if svcErr == nil && osState != "running" {
+							logStep("Starting Agent Bus background service...")
+							svcErr = opts.ServiceControlFn(opts.Service, "start")
+						} else if svcErr == nil && osState == "running" {
+							logStep("Restarting unhealthy Agent Bus background service...")
+							svcErr = opts.ServiceControlFn(opts.Service, "restart")
+						}
 					}
 				}
 				startedVia := "os_service"
@@ -512,6 +619,7 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 					logStep(fmt.Sprintf("OS service manager unavailable (%v); starting detached local embedded NATS service...", svcErr))
 					pid, detErr := opts.StartDetachedFn(opts.Service)
 					if detErr != nil {
+						cleanupFailedEmbeddedService(opts, installedByUs, logStep)
 						if mode == "auto" {
 							fallbackReason = fmt.Sprintf("embedded NATS daemon unavailable (%v)", detErr)
 							logStep(fmt.Sprintf("%s; falling back to zero-daemon local mode.", fallbackReason))
@@ -532,16 +640,40 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 						if u, hasU := readyDesc["nats_url"].(string); hasU && u != "" {
 							natsURL = u
 						}
+						if c, hasC := readyDesc["tls_ca_file"].(string); hasC && c != "" && caFile == "" {
+							caFile = c
+						}
 						logStep(fmt.Sprintf("Local embedded NATS service is healthy (%s, %s).", natsURL, startedVia))
-					} else if mode == "auto" {
-						fallbackReason = "embedded NATS service did not become healthy before timeout"
-						logStep(fmt.Sprintf("%s; falling back to zero-daemon local mode.", fallbackReason))
-						effectiveMode = "local"
 					} else {
-						return nil, buserr.New("service_unhealthy", "Agent Bus service did not report healthy before timeout")
+						cleanupFailedEmbeddedService(opts, installedByUs, logStep)
+						detail := strOrNone(readyDesc["last_error"])
+						if mode == "auto" {
+							if detail != "none" {
+								fallbackReason = fmt.Sprintf("embedded NATS service failed to become healthy: %s", detail)
+							} else {
+								fallbackReason = "embedded NATS service did not become healthy before timeout"
+							}
+							logStep(fmt.Sprintf("%s; falling back to zero-daemon local mode.", fallbackReason))
+							effectiveMode = "local"
+						} else {
+							if detail != "none" {
+								return nil, buserr.New("service_unhealthy", fmt.Sprintf("Agent Bus service did not report healthy before timeout: %s", detail))
+							}
+							return nil, buserr.New("service_unhealthy", "Agent Bus service did not report healthy before timeout")
+						}
 					}
 				}
 			}
+		}
+
+		// Write trusted profile ONLY after embedded NATS is confirmed healthy so failed starts never clobber existing config.
+		if effectiveMode == "service" && serviceHealthy {
+			logStep(fmt.Sprintf("Writing trusted profile (%s -> %s)...", targetCfgPath, natsURL))
+			writtenPath, wpErr := WriteTrustedProfile(opts.Service, natsURL, caFile)
+			if wpErr != nil {
+				return nil, wpErr
+			}
+			configPath = writtenPath
 		}
 	}
 
@@ -655,26 +787,187 @@ func configToFirstServer(natsAd map[string]any) string {
 	return ""
 }
 
+func fileExists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func parseURLPort(raw string) int {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p <= 0 {
+		return 0
+	}
+	return p
+}
+
+func formatEmbeddedNATSURL(host string, port int, useTLS bool) string {
+	dh := dialableHost(host)
+	if strings.Contains(dh, ":") && !strings.HasPrefix(dh, "[") {
+		dh = "[" + dh + "]"
+	}
+	scheme := "tls"
+	if !useTLS {
+		scheme = "nats"
+	}
+	return fmt.Sprintf("%s://%s:%d", scheme, dh, port)
+}
+
+func classifyConfigRoutes(cfg *config.Config) (hasNats bool, hasSlack bool, nonLocalNonNats []string) {
+	if cfg == nil {
+		return false, false, nil
+	}
+	adapters, _ := cfg.Raw["adapters"].(map[string]any)
+	for _, r := range cfg.Routes() {
+		name := strings.ToLower(strings.TrimSpace(r))
+		if name == "" {
+			continue
+		}
+		adType := name
+		if adapters != nil {
+			if m, ok := adapters[r].(map[string]any); ok && m != nil {
+				if tp, ok := m["type"].(string); ok && strings.TrimSpace(tp) != "" {
+					adType = strings.ToLower(strings.TrimSpace(tp))
+				}
+			}
+		}
+		switch adType {
+		case "nats":
+			hasNats = true
+		case "local":
+			// built-in filesystem route
+		default:
+			nonLocalNonNats = append(nonLocalNonNats, r)
+			if adType == "slack" || name == "slack" {
+				hasSlack = true
+			}
+		}
+	}
+	return hasNats, hasSlack, nonLocalNonNats
+}
+
+func selectEmbeddedPort(host string, requestedPort int, portExplicit bool, preferredPort int, probeFn func(string, int) error) (chosenPort int, conflictedPort int, err error) {
+	if strings.TrimSpace(host) == "" {
+		host = "127.0.0.1"
+	}
+	if probeFn == nil {
+		probeFn = probeTCPPort
+	}
+	if portExplicit {
+		if requestedPort <= 0 {
+			requestedPort = 4222
+		}
+		if probeErr := probeFn(host, requestedPort); probeErr != nil {
+			suggested := 14222
+			if requestedPort == suggested {
+				suggested = 14223
+			}
+			for cand := 14222; cand <= 14242; cand++ {
+				if cand == requestedPort {
+					continue
+				}
+				if probeFn(host, cand) == nil {
+					suggested = cand
+					break
+				}
+			}
+			return 0, requestedPort, buserr.New("port_in_use",
+				fmt.Sprintf("cannot bind embedded NATS on %s: address already in use (another process is listening on this port). Re-run with --port %d or --external-nats <url>",
+					net.JoinHostPort(host, strconv.Itoa(requestedPort)), suggested))
+		}
+		return requestedPort, 0, nil
+	}
+
+	candidates := make([]int, 0, 23)
+	seen := map[int]bool{}
+	addCand := func(p int) {
+		if p > 0 && !seen[p] {
+			seen[p] = true
+			candidates = append(candidates, p)
+		}
+	}
+	if preferredPort > 0 {
+		addCand(preferredPort)
+	}
+	addCand(4222)
+	for p := 14222; p <= 14242; p++ {
+		addCand(p)
+	}
+
+	firstCand := candidates[0]
+	for _, cand := range candidates {
+		if probeFn(host, cand) == nil {
+			if cand != firstCand {
+				return cand, firstCand, nil
+			}
+			return cand, 0, nil
+		}
+	}
+	return 0, firstCand, buserr.New("port_in_use",
+		fmt.Sprintf("cannot bind embedded NATS on %s or fallback ports 14222-14242: all candidate ports are in use. Re-run with --port <free-port> or --external-nats <url>",
+			net.JoinHostPort(host, strconv.Itoa(firstCand))))
+}
+
 func stopLocalEmbeddedService(opts SetupOptions, logStep func(string)) {
 	desc := opts.ReadDescriptorFn(opts.Service.Root)
-	if desc == nil {
+	descRunning := false
+	descMode := ""
+	descPID := 0
+	if desc != nil {
+		descRunning, _ = desc["running"].(bool)
+		descMode, _ = desc["mode"].(string)
+		descPID = descriptorPID(desc)
+	}
+	if descMode != "" && descMode != "embedded" {
 		return
 	}
-	running, _ := desc["running"].(bool)
-	descMode, _ := desc["mode"].(string)
-	if !running || (descMode != "" && descMode != "embedded") {
+
+	osState, stErr := opts.ServiceStatusFn(opts.Service)
+	osRunning := stErr == nil && osState == "running"
+	pidAlive := descPID > 0 && isPIDAlive(descPID)
+
+	if !descRunning && !osRunning && !pidAlive {
 		return
 	}
+
 	logStep("Stopping running local embedded NATS service...")
 	osStopped := false
-	if st, stErr := opts.ServiceStatusFn(opts.Service); stErr == nil && st == "running" {
+	if osRunning {
 		if err := opts.ServiceControlFn(opts.Service, "stop"); err == nil {
 			osStopped = true
 		}
 	}
 	still := opts.ReadDescriptorFn(opts.Service.Root)
 	stillRunning, _ := still["running"].(bool)
-	if !osStopped || stillRunning {
+	stillPID := descriptorPID(still)
+	if (!osStopped && (descRunning || pidAlive)) || stillRunning || (stillPID > 0 && isPIDAlive(stillPID)) {
+		_ = opts.StopDetachedFn(opts.Service.Root)
+	}
+}
+
+func cleanupFailedEmbeddedService(opts SetupOptions, installedByUs bool, logStep func(string)) {
+	desc := opts.ReadDescriptorFn(opts.Service.Root)
+	osState, stErr := opts.ServiceStatusFn(opts.Service)
+	if stErr == nil && (osState == "running" || osState == "stopped") {
+		if osState == "running" {
+			logStep("Stopping unhealthy local embedded NATS OS service...")
+			_ = opts.ServiceControlFn(opts.Service, "stop")
+		}
+		if installedByUs || !isDescriptorHealthy(desc) {
+			logStep("Uninstalling failed local embedded NATS OS service so it does not crash-loop...")
+			_ = opts.ServiceControlFn(opts.Service, "uninstall")
+		}
+	}
+	still := opts.ReadDescriptorFn(opts.Service.Root)
+	stillRunning, _ := still["running"].(bool)
+	stillPID := descriptorPID(still)
+	if stillRunning || (stillPID > 0 && isPIDAlive(stillPID)) {
 		_ = opts.StopDetachedFn(opts.Service.Root)
 	}
 }
@@ -768,6 +1061,7 @@ func MCPSetup(ctx context.Context, cwd string, env map[string]string, args map[s
 		},
 		Mode:           mode,
 		NonInteractive: true,
+		PortExplicit:   hasPort && port > 0,
 	}
 	if mcpSetupOptionsHook != nil {
 		mcpSetupOptionsHook(&setupOpts)
@@ -778,12 +1072,14 @@ func MCPSetup(ctx context.Context, cwd string, env map[string]string, args map[s
 // SetupCLIHandler handles `agent-bus setup [--mode auto|service|local|external] ...`.
 func SetupCLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.ParsedFlags) (int, error) {
 	port := 0
+	portExplicit := false
 	if flags.Has("port") {
 		p, err := flags.PositiveInt("port")
 		if err != nil {
 			return cli.ExitUsage, err
 		}
 		port = p
+		portExplicit = true
 	}
 	runEnv := map[string]string{}
 	for k, v := range rt.Env {
@@ -825,6 +1121,7 @@ func SetupCLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags 
 		},
 		Mode:           mode,
 		NonInteractive: flags.Bool("non-interactive"),
+		PortExplicit:   portExplicit,
 	}, progressOut)
 	if err != nil {
 		return buserr.Classify(err).CLIExit, err

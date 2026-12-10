@@ -118,4 +118,16 @@ record(finalLine);
 if (updateNotice) {
   record(updateNotice);
 }
+const fallbackReason = res.detected?.onboarding?.fallbackReason || res.fallbackReason || null;
+if (fallbackReason) {
+  record(
+    `[agent-bus] Note: previous setup fell back to local mode (${fallbackReason}). Run /bus-setup or agent-bus doctor to repair.`,
+  );
+}
+const unconfigured = res.detected?.unconfiguredHarnesses;
+if (Array.isArray(unconfigured) && unconfigured.length > 0) {
+  record(
+    `[agent-bus] Tip: agent-bus is not yet wired into: ${unconfigured.join(", ")} (see /bus-setup for one-line MCP config).`,
+  );
+}
 finish();

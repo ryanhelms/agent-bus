@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/ryanhelms/agent-bus/internal/config"
@@ -35,13 +37,15 @@ type DoctorCheck struct {
 
 // DoctorReport summarizes read-only health and configuration checks.
 type DoctorReport struct {
-	Exit         int           `json:"exit"`
-	OK           int           `json:"ok"`
-	Warn         int           `json:"warn"`
-	Fail         int           `json:"fail"`
-	Version      string        `json:"version"`
-	WireVersion  string        `json:"wire_version"`
-	Checks       []DoctorCheck `json:"checks"`
+	Exit           int            `json:"exit"`
+	OK             int            `json:"ok"`
+	Warn           int            `json:"warn"`
+	Fail           int            `json:"fail"`
+	Version        string         `json:"version"`
+	WireVersion    string         `json:"wire_version"`
+	Checks         []DoctorCheck  `json:"checks"`
+	Harnesses      []HarnessInfo  `json:"harnesses,omitempty"`
+	StaleProcesses []StaleProcess `json:"stale_processes,omitempty"`
 }
 
 // RunDoctor executes read-only configuration, filesystem, adapter, and protocol checks.
@@ -113,6 +117,44 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) *DoctorReport {
 		add("ok", "state.dir", stateDir+" (will be created on first use)", "")
 	}
 
+	// Check onboarding fallback state (read-only local descriptor).
+	if onboard := ReadOnboardingDescriptor(cfg.Root()); onboard != nil {
+		if fb, _ := onboard["fallback_reason"].(string); strings.TrimSpace(fb) != "" {
+			fb = strings.TrimSpace(fb)
+			mode, _ := onboard["mode"].(string)
+			text := fmt.Sprintf("onboarding recorded fallback reason: %s", fb)
+			if mode == "local" || slices.Contains(cfg.Routes(), "local") {
+				text = fmt.Sprintf("setup fell back to local mode: %s", fb)
+			}
+			add("warn", "onboarding.fallback", text, "repair with 'agent-bus setup --mode service' or configure external NATS via 'agent-bus setup --external-nats <url>'")
+		}
+	}
+
+	// Check background service descriptor health (read-only local descriptor).
+	svcPath := filepath.Join(cfg.Root(), "service.json")
+	if fileExists(svcPath) {
+		svcDesc := ReadServiceDescriptor(cfg.Root())
+		lastErr, _ := svcDesc["last_error"].(string)
+		lastErr = strings.TrimSpace(lastErr)
+		running, _ := svcDesc["running"].(bool)
+		healthy, _ := svcDesc["healthy"].(bool)
+		pid, _ := intFromAny(svcDesc["pid"])
+
+		var issues []string
+		if lastErr != "" {
+			issues = append(issues, "last_error: "+lastErr)
+		}
+		if running && pid > 0 && !isPIDAliveFn(pid) {
+			issues = append(issues, fmt.Sprintf("service.json reports running=true but pid %d is not alive (stale PID)", pid))
+		}
+		if running && !healthy {
+			issues = append(issues, "service.json reports running=true but healthy=false")
+		}
+		if len(issues) > 0 {
+			add("warn", "service.health", "background service unhealthy: "+strings.Join(issues, "; "), "inspect with 'agent-bus service status' and 'agent-bus service logs', or reset with 'agent-bus service uninstall'")
+		}
+	}
+
 	// Open context cleanly in read-only mode
 	probeAgent := agent
 	if probeAgent == "" {
@@ -137,7 +179,17 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) *DoctorReport {
 	defer func() { _ = bc.Close() }()
 
 	if !opts.Offline {
-		for name, ad := range bc.Adapters {
+		activeRoutes := make(map[string]bool, len(cfg.Routes()))
+		for _, r := range cfg.Routes() {
+			activeRoutes[r] = true
+		}
+		adapterNames := make([]string, 0, len(bc.Adapters))
+		for name := range bc.Adapters {
+			adapterNames = append(adapterNames, name)
+		}
+		sort.Strings(adapterNames)
+		for _, name := range adapterNames {
+			ad := bc.Adapters[name]
 			h, hErr := ad.Health(ctx)
 			if hErr != nil || h["ok"] == false {
 				msg := "health check failed"
@@ -145,8 +197,11 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) *DoctorReport {
 					msg = hErr.Error()
 				} else if d, ok := h["detail"].(string); ok && d != "" {
 					msg = d
+				} else if e, ok := h["error"].(string); ok && e != "" {
+					msg = e
 				}
-				add("fail", "adapter."+name, fmt.Sprintf("%s unhealthy: %s", name, msg), "check adapter connectivity/credentials")
+				level, text, fix := diagnoseAdapterFailure(cfg, env, name, ad, msg, activeRoutes[name])
+				add(level, "adapter."+name, text, fix)
 			} else {
 				add("ok", "adapter."+name, fmt.Sprintf("%s healthy (%s)", name, ad.Type()), "")
 			}
@@ -169,6 +224,48 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) *DoctorReport {
 			add("fail", "inbox.read", rErr.Error(), "check inbox connectivity")
 		} else {
 			add("ok", "inbox.read", fmt.Sprintf("read-only inbox check succeeded (%d message(s))", len(rcv.Messages)), "")
+		}
+	}
+
+	if !opts.Offline {
+		harnesses := DetectInstalledHarnesses(env)
+		if len(harnesses) > 0 {
+			rep.Harnesses = harnesses
+			for _, h := range harnesses {
+				if !h.Installed {
+					continue
+				}
+				if h.Configured {
+					text := h.Name + " configured"
+					if h.Details != "" {
+						text = fmt.Sprintf("%s configured (%s)", h.Name, h.Details)
+					}
+					add("ok", "harness."+h.Name, text, "")
+				} else {
+					text := fmt.Sprintf("%s detected on this machine but agent-bus MCP/plugin is not configured", h.Name)
+					add("warn", "harness."+h.Name, text, h.Fix)
+				}
+			}
+		}
+
+		if env["AGENT_BUS_DOCTOR_SKIP_PROCS"] != "1" {
+			stale := DetectStaleProcesses(env, version.Version)
+			if len(stale) > 0 {
+				rep.StaleProcesses = stale
+				parts := make([]string, 0, len(stale))
+				fixes := make([]string, 0, len(stale))
+				for _, sp := range stale {
+					parts = append(parts, fmt.Sprintf("pid %d [%s]: %s", sp.PID, sp.Kind, sp.Summary))
+					if sp.Fix != "" && !slices.Contains(fixes, sp.Fix) {
+						fixes = append(fixes, sp.Fix)
+					}
+				}
+				fixText := strings.Join(fixes, "; ")
+				if len(fixes) > 2 {
+					fixText = "terminate legacy Node agent-bus watchers and restart harness sessions running older MCP versions"
+				}
+				add("warn", "runtime.processes", fmt.Sprintf("found %d stale/legacy agent-bus process(es): %s", len(stale), strings.Join(parts, "; ")), fixText)
+			}
 		}
 	}
 

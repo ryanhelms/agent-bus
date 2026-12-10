@@ -15,7 +15,8 @@ Use `agent-bus` as the inter-agent communication transport via its **in-process 
 
 ## First-Run & Session Readiness UX
 
-- **Keep the user informed:** When first-run setup runs or a session starts, report the steps performed and finish with **`agent-bus is ready and connected`** (version, mode, endpoint/routes, identity, and any actionable unread count or cached update notice).
+- **Keep the user informed:** When first-run setup runs or a session starts, report the steps performed and finish with **`agent-bus is ready and connected`** (version, mode, endpoint/routes, identity, and any actionable unread count, cached update notice, prior local fallback note, or unconfigured harness tip).
+- **Non-destructive upgrades & smart `mode=auto`:** Upgrading an older `agent-bus` binary skips re-running `setup` when the user's existing config (`routes: ["slack"]`, external NATS, or a healthy service) is already ready. Running `agent-bus setup --mode auto` preserves existing Slack (`routes: ["slack"]`) and external NATS configs without clobbering `config.json`, automatically selects a non-conflicting loopback port (`14222+`) if port `4222` is occupied by a standalone `nats-server`, and cleans up failed OS service installs before falling back cleanly to `local` mode.
 - **Bootstrap fallback:** If auto-setup is disabled (`AGENT_BUS_NO_AUTO_SETUP=1` / CI) or offline, `mcp-launch.mjs` stays alive in Bootstrap Mode exposing `setup_status` and `setup_install` (supporting `mode`, `external_nats`, `profile`, `ca_file`, `token_env`, `user_env`, `password_env`, `creds_file`). Calling `setup_install` hot-upgrades to the live Go MCP server in place without restarting the harness.
 
 ## 5 Deployment Topologies
@@ -31,11 +32,13 @@ agent-bus setup --mode local --non-interactive
 ```
 
 ### 2. Single-Machine Embedded NATS JetStream + TLS Service (`mode=service`, default)
-Pure-Go embedded NATS JetStream with auto-provisioned local CA/server TLS certs (`tls://127.0.0.1:4222`), Messaging Authority, and OS user service (`launchd` / `systemd --user` / Windows SCM, with detached daemon fallback).
+Pure-Go embedded NATS JetStream with auto-provisioned local CA/server TLS certs (`tls://127.0.0.1:4222`, or an auto-selected loopback port `14222+` when `4222` is occupied by a standalone `nats-server`), Messaging Authority, and OS user service (`launchd` / `systemd --user` / Windows SCM, with detached daemon fallback).
 
 ```sh
-# CLI (auto defaults to service with local fallback)
+# CLI (auto preserves existing Slack/external configs, handles port conflicts, and falls back to local cleanly)
 agent-bus setup --mode service --non-interactive
+# Explicit alternate port if 4222 is occupied by another nats-server:
+agent-bus setup --mode service --port 14222 --non-interactive
 agent-bus service status --json
 # Live MCP: setup_configure { mode: "service" }  |  service_status / service_control / service_logs
 ```
@@ -158,6 +161,35 @@ agent-bus config explain --profile team-shared --json
 ```
 
 In MCP, set `AGENT_BUS_PROFILE=<name>` in the server env or pass `--profile <name>` to `setup_configure` / `config_explain`.
+
+## Harness MCP Wiring & Troubleshooting
+
+### Antigravity MCP Configuration (`~/.gemini/antigravity/mcp_config.json`)
+If Antigravity is installed alongside Claude Code or Codex and its `mcp_config.json` has an empty `mcpServers` block, add `agent-bus` so Antigravity gets the full MCP tool and resource surface:
+
+```json
+{
+  "mcpServers": {
+    "agent-bus": {
+      "command": "agent-bus",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+If `~/.local/bin` is not in the GUI app's `PATH`, use the full installed path (`~/.local/bin/agent-bus`) or launch via the plugin locator (`"command": "node"`, `"args": ["<plugin-root>/scripts/mcp-launch.mjs"]`).
+
+### Keychain-Enrolled Credentials & Diagnostics
+When Slack or external NATS credentials are stored in the OS Keychain via `agent-bus enroll`, wrap CLI diagnostics with `enroll exec` so `doctor` receives the enrolled environment variables without writing literal secrets to `config.json`:
+
+```sh
+agent-bus enroll exec -- agent-bus doctor
+```
+
+### Port Conflicts & Stale Background Processes
+- **Port `4222` occupied by a standalone `nats-server`:** `agent-bus setup --mode auto` automatically selects a free loopback port (`14222+`) and cleans up any failed OS service install. You can also choose a port explicitly with `agent-bus setup --mode service --port 14222 --non-interactive`.
+- **Stale MCP / legacy Node `watch` processes:** After upgrading from an older plugin cache or switching harnesses, check for orphaned background processes (`pgrep -fl "agent-bus|mcp-launch|watch"`) and terminate stale processes before restarting the harness.
 
 ## Slash Commands
 

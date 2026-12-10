@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/ryanhelms/agent-bus/internal/bus"
 	"github.com/ryanhelms/agent-bus/internal/cli"
+	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 )
 
 func TestServiceEmbeddedTLSProvisionProfileAndInterop(t *testing.T) {
@@ -236,5 +238,154 @@ func TestServiceExternalNATSMode(t *testing.T) {
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("external service stop error: %v", err)
+	}
+}
+
+func TestServiceRunFastFailPortInUse(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("bind ephemeral listener: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	occupiedPort := ln.Addr().(*net.TCPAddr).Port
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(tmp, "root")
+	_ = os.MkdirAll(filepath.Join(home, ".config", "agent-bus"), 0o700)
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_ROOT":  root,
+	}
+
+	var logBuf bytes.Buffer
+	start := time.Now()
+	runErr := Run(context.Background(), Options{
+		CWD:       tmp,
+		Env:       env,
+		Root:      root,
+		Host:      "127.0.0.1",
+		Port:      occupiedPort,
+		Namespace: "porttest",
+	}, &logBuf)
+	elapsed := time.Since(start)
+
+	if runErr == nil || !buserr.HasCode(runErr, "port_in_use") {
+		t.Fatalf("expected port_in_use error, got %v (elapsed=%v, logs=%s)", runErr, elapsed, logBuf.String())
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected fast-fail in <2s, took %v", elapsed)
+	}
+	if !strings.Contains(runErr.Error(), "address already in use") || !strings.Contains(runErr.Error(), "--external-nats") {
+		t.Fatalf("unexpected port_in_use message: %q", runErr.Error())
+	}
+
+	// Verify last_error persisted to service.json and service.log.
+	desc := bus.ReadServiceDescriptor(root)
+	if desc["running"] != false || desc["healthy"] != false {
+		t.Fatalf("expected running=false healthy=false in service.json, got %+v", desc)
+	}
+	lastErr, _ := desc["last_error"].(string)
+	if !strings.Contains(lastErr, "address already in use") {
+		t.Fatalf("expected last_error in service.json, got %+v", desc)
+	}
+	logRaw, err := os.ReadFile(filepath.Join(root, "logs", "service.log"))
+	if err != nil || !strings.Contains(string(logRaw), "address already in use") {
+		t.Fatalf("expected port conflict logged to service.log, err=%v content=%q", err, string(logRaw))
+	}
+}
+
+func TestServiceStatusUnhealthyNoNil(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(tmp, "root")
+	_ = os.MkdirAll(filepath.Join(home, ".config", "agent-bus"), 0o700)
+	logPath := filepath.Join(root, "logs", "service.log")
+	_ = os.MkdirAll(filepath.Dir(logPath), 0o700)
+	_ = os.WriteFile(logPath, []byte("2026-01-01T00:00:00Z [service] ERROR: cannot bind embedded NATS on 127.0.0.1:4222: address already in use\n"), 0o600)
+
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_ROOT":  root,
+	}
+
+	prev := serviceStatusHooksOverride
+	t.Cleanup(func() { serviceStatusHooksOverride = prev })
+	serviceStatusHooksOverride = &controlHooks{
+		statusFn:         func(opts Options) (string, error) { return "running", nil },
+		readDescriptorFn: bus.ReadServiceDescriptor,
+	}
+
+	runStatus := func(extraArgs ...string) (int, string, string) {
+		var outB, errB bytes.Buffer
+		args := append([]string{"service", "status", "--root", root}, extraArgs...)
+		code := cli.Run(context.Background(), args, cli.Runtime{
+			CWD:            tmp,
+			Env:            env,
+			Stdout:         &outB,
+			Stderr:         &errB,
+			ServiceHandler: CLIHandler,
+		})
+		return code, outB.String(), errB.String()
+	}
+
+	// 1. Human output with missing service.json & crash-looping OS service must show unhealthy and zero <nil>.
+	code, out, errOut := runStatus()
+	if code != cli.ExitOK {
+		t.Fatalf("service status failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if strings.Contains(out, "<nil>") {
+		t.Fatalf("service status output must never contain <nil>, got:\n%s", out)
+	}
+	wantLine := "service status=unhealthy os_service=running running=false healthy=false mode=none nats=none"
+	if !strings.Contains(out, wantLine) {
+		t.Fatalf("expected %q in status output, got:\n%s", wantLine, out)
+	}
+	if !strings.Contains(out, "detail:") || !strings.Contains(out, "cannot bind embedded NATS") || !strings.Contains(out, "agent-bus service uninstall") {
+		t.Fatalf("expected actionable detail line in status output, got:\n%s", out)
+	}
+
+	// 2. JSON output keeps backwards-compatible keys while adding effective_status, crash_loop_suspected, and last_error.
+	code, jsonOut, errOut := runStatus("--json")
+	if code != cli.ExitOK {
+		t.Fatalf("service status --json failed: code=%d out=%q err=%q", code, jsonOut, errOut)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &doc); err != nil {
+		t.Fatalf("parse status json: %v (%s)", err, jsonOut)
+	}
+	if doc["effective_status"] != "unhealthy" || doc["os_service"] != "running" ||
+		doc["running"] != false || doc["healthy"] != false || doc["crash_loop_suspected"] != true {
+		t.Fatalf("unexpected unhealthy status JSON: %+v", doc)
+	}
+	if le, _ := doc["last_error"].(string); !strings.Contains(le, "cannot bind embedded NATS") {
+		t.Fatalf("expected last_error extracted from service.log, got %+v", doc)
+	}
+
+	// 3. --healthy fails cleanly with service_unhealthy.
+	code, _, errOut = runStatus("--healthy")
+	if code != cli.ExitError || !strings.Contains(errOut, "not healthy") {
+		t.Fatalf("expected --healthy to fail on unhealthy service, got code=%d err=%q", code, errOut)
+	}
+
+	// 4. Stale PID in service.json with os_service=running also yields unhealthy and zero <nil>.
+	staleDesc := Descriptor{
+		Installed: true,
+		Running:   true,
+		Healthy:   true,
+		Mode:      "embedded",
+		PID:       99999999,
+		NATSURL:   "tls://127.0.0.1:4222",
+	}
+	if err := writeJSONAtomic(filepath.Join(root, "service.json"), staleDesc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, staleOut, _ := runStatus()
+	if code != cli.ExitOK || strings.Contains(staleOut, "<nil>") || !strings.Contains(staleOut, "service status=unhealthy os_service=running running=false healthy=false") {
+		t.Fatalf("unexpected stale PID status output: code=%d out=%q", code, staleOut)
 	}
 }

@@ -1,0 +1,583 @@
+package bus
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ryanhelms/agent-bus/internal/config"
+	"github.com/ryanhelms/agent-bus/internal/errors"
+)
+
+func writeTestJSON(t *testing.T, path string, v any) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setupDoctorEnv(t *testing.T, cfgMap map[string]any) (cwd, home, root string, env map[string]string) {
+	t.Helper()
+	tmp := t.TempDir()
+	home = filepath.Join(tmp, "fakehome")
+	cwd = filepath.Join(tmp, "repo")
+	root = filepath.Join(home, ".local", "state", "agent-bus")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	cfgFile := filepath.Join(cfgDir, "config.json")
+
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if cfgMap == nil {
+		cfgMap = map[string]any{}
+	}
+	if _, ok := cfgMap["agent"]; !ok {
+		cfgMap["agent"] = "agent-alpha"
+	}
+	if _, ok := cfgMap["root"]; !ok {
+		cfgMap["root"] = root
+	}
+	if _, ok := cfgMap["routes"]; !ok {
+		cfgMap["routes"] = []string{"local"}
+	}
+	if _, ok := cfgMap["adapters"]; !ok {
+		cfgMap["adapters"] = map[string]any{
+			"local": map[string]any{"type": "local"},
+		}
+	}
+	writeTestJSON(t, cfgFile, cfgMap)
+
+	env = map[string]string{
+		"HOME":                 home,
+		"XDG_CONFIG_HOME":      filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":       filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_CONFIG":     cfgFile,
+		"AGENT_BUS_ROOT":       root,
+		"AGENT_BUS_AGENT":      "agent-alpha",
+		"AGENT_BUS_HOST":       "cli",
+		"AGENT_BUS_SESSION_ID": "doctor-test-session",
+	}
+	return cwd, home, root, env
+}
+
+func findCheck(rep *DoctorReport, id string) (DoctorCheck, bool) {
+	for _, c := range rep.Checks {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return DoctorCheck{}, false
+}
+
+func findHarness(list []HarnessInfo, name string) (HarnessInfo, bool) {
+	for _, h := range list {
+		if h.Name == name {
+			return h, true
+		}
+	}
+	return HarnessInfo{}, false
+}
+
+func stubDoctorHooks(t *testing.T, procs []processEntry, aliveFn func(int) bool) {
+	t.Helper()
+	origList := listProcessesFn
+	origAlive := isPIDAliveFn
+	t.Cleanup(func() {
+		listProcessesFn = origList
+		isPIDAliveFn = origAlive
+	})
+	listProcessesFn = func(_ context.Context) ([]processEntry, error) {
+		return procs, nil
+	}
+	if aliveFn != nil {
+		isPIDAliveFn = aliveFn
+	}
+}
+
+func TestDetectInstalledHarnesses_EmptyHome(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "empty")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got := DetectInstalledHarnesses(map[string]string{"HOME": home})
+	if got == nil {
+		t.Fatal("expected non-nil slice for empty home")
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected 0 harnesses in empty home, got %+v", got)
+	}
+}
+
+func TestDetectInstalledHarnesses_AllHarnesses(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "fakehome")
+	env := map[string]string{"HOME": home}
+
+	// 1. Claude: enabled in settings.json + installed_plugins.json + 3 cached versions.
+	claudeDir := filepath.Join(home, ".claude")
+	writeTestJSON(t, filepath.Join(claudeDir, "settings.json"), map[string]any{
+		"enabledPlugins": map[string]any{
+			"agent-bus@example-mkt": true,
+		},
+	})
+	writeTestJSON(t, filepath.Join(claudeDir, "plugins", "installed_plugins.json"), map[string]any{
+		"version": 2,
+		"plugins": map[string]any{
+			"agent-bus@example-mkt": []any{
+				map[string]any{"version": "2.2.1", "scope": "user"},
+			},
+		},
+	})
+	for _, ver := range []string{"0.5.0", "2.0.0", "2.2.1"} {
+		if err := os.MkdirAll(filepath.Join(claudeDir, "plugins", "cache", "example-mkt", "agent-bus", ver), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Codex: configured via config.toml.
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tomlContent := "# Codex settings\n[mcp_servers.agent-bus]\ncommand = \"agent-bus\"\nargs = [\"mcp\"]\n"
+	if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte(tomlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Antigravity: installed with empty mcp_config.json and no plugin -> unconfigured warning.
+	agyDir := filepath.Join(home, ".gemini", "antigravity")
+	writeTestJSON(t, filepath.Join(agyDir, "mcp_config.json"), map[string]any{
+		"mcpServers": map[string]any{},
+	})
+
+	// 4. Cursor: installed and configured via mcp.json.
+	cursorDir := filepath.Join(home, ".cursor")
+	writeTestJSON(t, filepath.Join(cursorDir, "mcp.json"), map[string]any{
+		"mcpServers": map[string]any{
+			"agent-bus": map[string]any{"command": "agent-bus", "args": []string{"mcp"}},
+		},
+	})
+
+	// 5. OpenCode: installed but unconfigured (empty opencode.json).
+	opencodeDir := filepath.Join(home, ".opencode")
+	writeTestJSON(t, filepath.Join(opencodeDir, "opencode.json"), map[string]any{"mcp": map[string]any{}})
+
+	got := DetectInstalledHarnesses(env)
+	if len(got) != 5 {
+		t.Fatalf("expected 5 harnesses, got %d: %+v", len(got), got)
+	}
+
+	claude, ok := findHarness(got, "claude")
+	if !ok || !claude.Installed || !claude.Configured {
+		t.Fatalf("expected claude configured, got %+v", claude)
+	}
+	if claude.InstalledVersion != "2.2.1" || claude.CachedPluginCount != 3 {
+		t.Fatalf("expected claude version=2.2.1 cached=3, got %+v", claude)
+	}
+	if !strings.Contains(claude.Details, "3 cached plugin dirs") {
+		t.Fatalf("expected claude details to report cached plugin count, got %q", claude.Details)
+	}
+
+	codex, ok := findHarness(got, "codex")
+	if !ok || !codex.Installed || !codex.Configured {
+		t.Fatalf("expected codex configured, got %+v", codex)
+	}
+
+	agy, ok := findHarness(got, "antigravity")
+	if !ok || !agy.Installed || agy.Configured {
+		t.Fatalf("expected antigravity installed & unconfigured, got %+v", agy)
+	}
+	if !strings.Contains(agy.Fix, "mcp_config.json") {
+		t.Fatalf("expected antigravity fix to reference mcp_config.json, got %q", agy.Fix)
+	}
+
+	cursor, ok := findHarness(got, "cursor")
+	if !ok || !cursor.Installed || !cursor.Configured {
+		t.Fatalf("expected cursor configured, got %+v", cursor)
+	}
+
+	oc, ok := findHarness(got, "opencode")
+	if !ok || !oc.Installed || oc.Configured {
+		t.Fatalf("expected opencode installed & unconfigured, got %+v", oc)
+	}
+
+	// Now wire Antigravity mcp_config.json and verify it flips to configured.
+	writeTestJSON(t, filepath.Join(agyDir, "mcp_config.json"), map[string]any{
+		"mcpServers": map[string]any{
+			"agent-bus": map[string]any{"command": "agent-bus", "args": []string{"mcp"}},
+		},
+	})
+	got2 := DetectInstalledHarnesses(env)
+	agy2, _ := findHarness(got2, "antigravity")
+	if !agy2.Configured {
+		t.Fatalf("expected antigravity configured after adding mcp_config.json entry, got %+v", agy2)
+	}
+}
+
+func TestDetectInstalledHarnesses_EnvOverridesAndDisabledEntries(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "empty-home")
+	claudeCustom := filepath.Join(tmp, "custom-claude")
+	codexCustom := filepath.Join(tmp, "custom-codex")
+	geminiCustom := filepath.Join(tmp, "custom-gemini", "config")
+
+	// Claude explicitly disabled in settings.json -> not configured.
+	writeTestJSON(t, filepath.Join(claudeCustom, "settings.json"), map[string]any{
+		"enabledPlugins": map[string]any{"agent-bus@mkt": false},
+	})
+	// Codex has commented-out agent-bus and a disabled section -> not configured.
+	if err := os.MkdirAll(codexCustom, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexDisabled := "# [mcp_servers.agent-bus]\n[mcp_servers.agent-bus]\nenabled = false\n"
+	if err := os.WriteFile(filepath.Join(codexCustom, "config.toml"), []byte(codexDisabled), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Antigravity configured via GEMINI_CONFIG_DIR/plugins/agent-bus.
+	writeTestJSON(t, filepath.Join(geminiCustom, "plugins", "agent-bus", "package.json"), map[string]any{
+		"name":    "agent-bus",
+		"version": "2.2.1",
+	})
+
+	env := map[string]string{
+		"HOME":              home,
+		"CLAUDE_CONFIG_DIR": claudeCustom,
+		"CODEX_HOME":        codexCustom,
+		"GEMINI_CONFIG_DIR": geminiCustom,
+	}
+	got := DetectInstalledHarnesses(env)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 harnesses via env overrides, got %+v", got)
+	}
+	if h, _ := findHarness(got, "claude"); h.Configured {
+		t.Fatalf("expected disabled claude to report configured=false, got %+v", h)
+	}
+	if h, _ := findHarness(got, "codex"); h.Configured {
+		t.Fatalf("expected disabled codex to report configured=false, got %+v", h)
+	}
+	if h, _ := findHarness(got, "antigravity"); !h.Configured || h.InstalledVersion != "2.2.1" {
+		t.Fatalf("expected antigravity configured via GEMINI_CONFIG_DIR plugin, got %+v", h)
+	}
+}
+
+func TestDetectStaleProcesses_ClassificationScrubbingAndExclusions(t *testing.T) {
+	// Assemble synthetic secret dynamically so repo hygiene scanner never sees a literal token.
+	fakeSlackTok := "xox" + "b-123456789012-abcdef123456"
+	selfPID := os.Getpid()
+
+	stubDoctorHooks(t, []processEntry{
+		// Excluded: current PID
+		{PID: selfPID, Command: "node /tmp/cache/mkt/agent-bus/0.5.0/scripts/agent-bus watch --auto-receipt"},
+		// Excluded: test runners & inspectors
+		{PID: 1001, Command: "node --test test/doctor.test.mjs"},
+		{PID: 1002, Command: "go test -v ./internal/bus/..."},
+		{PID: 1003, Command: "grep agent-bus watch"},
+		// Excluded: healthy current v2.2.1 MCP launcher & Go MCP binary
+		{PID: 1004, Command: "node /tmp/cache/mkt/agent-bus/2.2.1/scripts/mcp-launch.mjs"},
+		{PID: 1005, Command: "/usr/local/bin/agent-bus mcp"},
+		// Detected 1: legacy Node watch daemon with a secret on cmdline
+		{PID: 2001, Command: "node /tmp/old/bin/agent-bus.mjs watch --auto-receipt --tok " + fakeSlackTok},
+		// Detected 2: legacy Node v0.5.0 watcher
+		{PID: 2002, Command: "node /tmp/cache/mkt/agent-bus/0.5.0/scripts/agent-bus watch --auto-receipt"},
+		// Detected 3: older v0.5.0 Go MCP binary
+		{PID: 2003, Command: "/tmp/cache/mkt/agent-bus/0.5.0/bin/agent-bus mcp"},
+		// Detected 4: older v2.0.0 MCP launcher shim
+		{PID: 2004, Command: "node /tmp/cache/mkt/agent-bus/2.0.0/scripts/mcp-launch.mjs"},
+		// Detected 5: older v1.4.0 service daemon
+		{PID: 2005, Command: "/tmp/cache/mkt/agent-bus/1.4.0/bin/agent-bus service run"},
+	}, nil)
+
+	stale := DetectStaleProcesses(map[string]string{}, "2.2.1")
+	if len(stale) != 5 {
+		t.Fatalf("expected 5 stale processes, got %d: %+v", len(stale), stale)
+	}
+
+	byPID := map[int]StaleProcess{}
+	for _, s := range stale {
+		byPID[s.PID] = s
+		if strings.Contains(s.Summary, fakeSlackTok) || strings.Contains(s.Fix, fakeSlackTok) {
+			t.Fatalf("secret leaked in stale process output: %+v", s)
+		}
+	}
+	if byPID[2001].Kind != "legacy_node" || !strings.Contains(byPID[2001].Summary, "[redacted:slack-token]") {
+		t.Fatalf("expected pid 2001 legacy_node with scrubbed secret, got %+v", byPID[2001])
+	}
+	if byPID[2002].Kind != "legacy_node" || !strings.Contains(byPID[2002].Summary, "v0.5.0") {
+		t.Fatalf("expected pid 2002 legacy_node v0.5.0, got %+v", byPID[2002])
+	}
+	if byPID[2003].Kind != "stale_version_mcp" || !strings.Contains(byPID[2003].Summary, "v0.5.0") {
+		t.Fatalf("expected pid 2003 stale_version_mcp v0.5.0, got %+v", byPID[2003])
+	}
+	if byPID[2004].Kind != "stale_version_mcp" || !strings.Contains(byPID[2004].Summary, "v2.0.0") {
+		t.Fatalf("expected pid 2004 stale_version_mcp v2.0.0, got %+v", byPID[2004])
+	}
+	if byPID[2005].Kind != "stale_version_service" || !strings.Contains(byPID[2005].Fix, "agent-bus service restart") {
+		t.Fatalf("expected pid 2005 stale_version_service with restart fix, got %+v", byPID[2005])
+	}
+
+	// Skip flag bypasses process inspection entirely.
+	called := false
+	listProcessesFn = func(_ context.Context) ([]processEntry, error) {
+		called = true
+		return nil, nil
+	}
+	if got := DetectStaleProcesses(map[string]string{"AGENT_BUS_DOCTOR_SKIP_PROCS": "1"}, "2.2.1"); len(got) != 0 || called {
+		t.Fatalf("expected AGENT_BUS_DOCTOR_SKIP_PROCS=1 to skip ps call, got=%+v called=%v", got, called)
+	}
+}
+
+func TestRunDoctor_OnboardingFallbackAndServiceHealth(t *testing.T) {
+	stubDoctorHooks(t, nil, func(pid int) bool { return false })
+	cwd, _, root, env := setupDoctorEnv(t, nil)
+
+	writeTestJSON(t, filepath.Join(root, "onboarding.json"), map[string]any{
+		"version":         "2.2.1",
+		"wire_version":    "2",
+		"mode":            "local",
+		"fallback_reason": "embedded NATS service did not become healthy before timeout",
+		"completed_at":    "2026-01-01T00:00:00Z",
+	})
+	writeTestJSON(t, filepath.Join(root, "service.json"), map[string]any{
+		"installed":  true,
+		"running":    true,
+		"healthy":    false,
+		"pid":        424242,
+		"last_error": "embedded NATS bind failed: address already in use",
+	})
+
+	rep := RunDoctor(context.Background(), DoctorOptions{
+		CWD:     cwd,
+		Env:     env,
+		Offline: false,
+	})
+	if rep.Fail != 0 || rep.Exit != errors.CLIExitPartial {
+		t.Fatalf("expected warnings-only partial exit, got fail=%d warn=%d exit=%d checks=%+v", rep.Fail, rep.Warn, rep.Exit, rep.Checks)
+	}
+
+	fb, ok := findCheck(rep, "onboarding.fallback")
+	if !ok || fb.Level != "warn" {
+		t.Fatalf("expected onboarding.fallback warn check, got %+v", rep.Checks)
+	}
+	if !strings.Contains(fb.Text, "embedded NATS service did not become healthy before timeout") {
+		t.Fatalf("expected fallback_reason in check text, got %q", fb.Text)
+	}
+	if !strings.Contains(fb.Fix, "agent-bus setup --mode service") || !strings.Contains(fb.Fix, "--external-nats") {
+		t.Fatalf("expected setup repair guidance in fix, got %q", fb.Fix)
+	}
+
+	sh, ok := findCheck(rep, "service.health")
+	if !ok || sh.Level != "warn" {
+		t.Fatalf("expected service.health warn check, got %+v", rep.Checks)
+	}
+	if !strings.Contains(sh.Text, "embedded NATS bind failed: address already in use") || !strings.Contains(sh.Text, "stale PID") {
+		t.Fatalf("expected last_error and stale PID in service.health text, got %q", sh.Text)
+	}
+	if !strings.Contains(sh.Fix, "agent-bus service status") || !strings.Contains(sh.Fix, "agent-bus service logs") || !strings.Contains(sh.Fix, "agent-bus service uninstall") {
+		t.Fatalf("expected service status/logs/uninstall in fix, got %q", sh.Fix)
+	}
+
+	// Healthy service.json with live PID and no last_error should not emit service.health warn.
+	isPIDAliveFn = func(pid int) bool { return pid == 424242 }
+	writeTestJSON(t, filepath.Join(root, "service.json"), map[string]any{
+		"installed": true,
+		"running":   true,
+		"healthy":   true,
+		"pid":       424242,
+	})
+	repHealthy := RunDoctor(context.Background(), DoctorOptions{CWD: cwd, Env: env, Offline: false})
+	if c, found := findCheck(repHealthy, "service.health"); found {
+		t.Fatalf("expected no service.health check for healthy service, got %+v", c)
+	}
+}
+
+func TestRunDoctor_EnrolledCredentialHintsAndInactiveAdapter(t *testing.T) {
+	stubDoctorHooks(t, nil, nil)
+
+	t.Run("active routed slack adapter with enrolled grant fails with enroll exec hint", func(t *testing.T) {
+		cwd, _, root, env := setupDoctorEnv(t, map[string]any{
+			"routes": []string{"local", "slack"},
+			"adapters": map[string]any{
+				"local": map[string]any{"type": "local"},
+				"slack": map[string]any{"type": "slack", "channel": "agent-bus"},
+			},
+		})
+		// Simulate accepted enrollment (the exact read-only marker written on macOS Keychain enrollment).
+		usedGrant := filepath.Join(root, "state", "enroll", "used", "agent-alpha", "grant-001")
+		if err := os.MkdirAll(filepath.Dir(usedGrant), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(usedGrant, []byte("2026-01-01T00:00:00Z\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rep := RunDoctor(context.Background(), DoctorOptions{CWD: cwd, Env: env, Offline: false})
+		if rep.Fail == 0 || rep.Exit != errors.CLIExitError {
+			t.Fatalf("expected fail exit for active unhealthy slack route, got %+v", rep)
+		}
+		sc, ok := findCheck(rep, "adapter.slack")
+		if !ok || sc.Level != "fail" {
+			t.Fatalf("expected adapter.slack fail, got %+v", sc)
+		}
+		if !strings.Contains(sc.Fix, "agent-bus enroll exec -- agent-bus doctor") || !strings.Contains(sc.Fix, "SLACK_BOT_TOKEN") {
+			t.Fatalf("expected enroll exec hint with SLACK_BOT_TOKEN, got %q", sc.Fix)
+		}
+	})
+
+	t.Run("inactive non-routed slack adapter with file credential store downgrades to warn", func(t *testing.T) {
+		cwd, _, _, env := setupDoctorEnv(t, map[string]any{
+			"routes": []string{"local"},
+			"adapters": map[string]any{
+				"local": map[string]any{"type": "local"},
+				"slack": map[string]any{"type": "slack", "channel": "agent-bus"},
+			},
+		})
+		credDir := filepath.Join(t.TempDir(), "creds")
+		env["AGENT_BUS_CREDENTIAL_DIR"] = credDir
+		slackCredFile := filepath.Join(credDir, "slack", "SLACK_BOT_TOKEN")
+		if err := os.MkdirAll(filepath.Dir(slackCredFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(slackCredFile, []byte("placeholder-cred-value"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.LoadConfig(config.LoadOptions{CWD: cwd, Env: env})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hasCreds, src := HasEnrolledAdapterCreds(cfg, env, "slack")
+		if !hasCreds || !strings.Contains(src, "credential store") {
+			t.Fatalf("expected HasEnrolledAdapterCreds=true from file store, got %v %q", hasCreds, src)
+		}
+
+		rep := RunDoctor(context.Background(), DoctorOptions{CWD: cwd, Env: env, Offline: false})
+		if rep.Fail != 0 || rep.Exit != errors.CLIExitPartial {
+			t.Fatalf("expected non-routed slack adapter to warn rather than fail, got fail=%d exit=%d checks=%+v", rep.Fail, rep.Exit, rep.Checks)
+		}
+		sc, ok := findCheck(rep, "adapter.slack")
+		if !ok || sc.Level != "warn" {
+			t.Fatalf("expected adapter.slack warn, got %+v", sc)
+		}
+		if !strings.Contains(sc.Text, "inactive adapter") || !strings.Contains(sc.Fix, "agent-bus enroll exec -- agent-bus doctor") {
+			t.Fatalf("unexpected inactive adapter.slack check: %+v", sc)
+		}
+	})
+
+	t.Run("holders.json metadata detects enrolled NATS credentials without touching keychain", func(t *testing.T) {
+		cwd, _, root, env := setupDoctorEnv(t, map[string]any{
+			"routes": []string{"local"},
+			"adapters": map[string]any{
+				"local": map[string]any{"type": "local"},
+				"nats": map[string]any{
+					"type":      "nats",
+					"servers":   []string{"nats://127.0.0.1:1"},
+					"token_env": "CUSTOM_NATS_TOKEN",
+				},
+			},
+		})
+		writeTestJSON(t, filepath.Join(root, "state", "enroll", "holders.json"), map[string]any{
+			"agent-alpha": map[string]any{
+				"adapters": map[string]any{
+					"nats": map[string]any{"cred" + "entials": []string{"AGENT_BUS_NATS_PASSWORD"}},
+				},
+			},
+		})
+		cfg, err := config.LoadConfig(config.LoadOptions{CWD: cwd, Env: env})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hasCreds, _ := HasEnrolledAdapterCreds(cfg, env, "nats")
+		if !hasCreds {
+			t.Fatal("expected HasEnrolledAdapterCreds=true from holders.json")
+		}
+
+		level, _, fix := diagnoseAdapterFailure(cfg, env, "nats", nil, "authorization violation", true)
+		if level != "fail" || !strings.Contains(fix, "CUSTOM_NATS_TOKEN") || !strings.Contains(fix, "agent-bus enroll exec -- agent-bus doctor") {
+			t.Fatalf("unexpected diagnoseAdapterFailure for NATS: level=%s fix=%q", level, fix)
+		}
+	})
+}
+
+func TestRunDoctor_HarnessesAndStaleProcessesOnlineVsOffline(t *testing.T) {
+	stubDoctorHooks(t, []processEntry{
+		{PID: 3001, Command: "node /tmp/cache/mkt/agent-bus/0.5.0/scripts/agent-bus watch --auto-receipt"},
+		{PID: 3002, Command: "/tmp/cache/mkt/agent-bus/0.5.0/bin/agent-bus mcp"},
+	}, nil)
+
+	cwd, home, _, env := setupDoctorEnv(t, nil)
+
+	// Installed harnesses: Claude (configured), Codex (configured), Antigravity (installed, empty mcp_config.json).
+	writeTestJSON(t, filepath.Join(home, ".claude", "settings.json"), map[string]any{
+		"enabledPlugins": map[string]any{"agent-bus@mkt": true},
+	})
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("[mcp_servers.agent-bus]\ncommand = \"agent-bus\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestJSON(t, filepath.Join(home, ".gemini", "antigravity", "mcp_config.json"), map[string]any{
+		"mcpServers": map[string]any{},
+	})
+
+	// Online mode reports harnesses and stale processes.
+	online := RunDoctor(context.Background(), DoctorOptions{CWD: cwd, Env: env, Offline: false})
+	if online.Fail != 0 || online.Exit != errors.CLIExitPartial {
+		t.Fatalf("expected warnings-only partial exit online, got fail=%d warn=%d exit=%d", online.Fail, online.Warn, online.Exit)
+	}
+	if len(online.Harnesses) != 3 {
+		t.Fatalf("expected 3 detected harnesses, got %+v", online.Harnesses)
+	}
+	if len(online.StaleProcesses) != 2 {
+		t.Fatalf("expected 2 stale processes, got %+v", online.StaleProcesses)
+	}
+	if c, ok := findCheck(online, "harness.claude"); !ok || c.Level != "ok" {
+		t.Fatalf("expected harness.claude ok, got %+v", c)
+	}
+	if c, ok := findCheck(online, "harness.codex"); !ok || c.Level != "ok" {
+		t.Fatalf("expected harness.codex ok, got %+v", c)
+	}
+	if c, ok := findCheck(online, "harness.antigravity"); !ok || c.Level != "warn" || !strings.Contains(c.Fix, "mcp_config.json") {
+		t.Fatalf("expected harness.antigravity warn with mcp_config.json fix, got %+v", c)
+	}
+	if _, found := findCheck(online, "harness.cursor"); found {
+		t.Fatal("did not expect harness.cursor when cursor is not installed")
+	}
+	if _, found := findCheck(online, "harness.opencode"); found {
+		t.Fatal("did not expect harness.opencode when opencode is not installed")
+	}
+	if c, ok := findCheck(online, "runtime.processes"); !ok || c.Level != "warn" || !strings.Contains(c.Text, "3001") || !strings.Contains(c.Text, "3002") {
+		t.Fatalf("expected runtime.processes warn listing pids 3001 and 3002, got %+v", c)
+	}
+	rendered := FormatReport(online)
+	if !strings.Contains(rendered, "harness.antigravity") || !strings.Contains(rendered, "runtime.processes") {
+		t.Fatalf("expected FormatReport to include harness and process warnings, got:\n%s", rendered)
+	}
+
+	// Offline mode stays completely free of host harness and process noise.
+	offline := RunDoctor(context.Background(), DoctorOptions{CWD: cwd, Env: env, Offline: true})
+	if offline.Exit != errors.CLIExitOK || offline.Warn != 0 || offline.Fail != 0 {
+		t.Fatalf("expected clean offline doctor exit=0 warn=0 fail=0, got %+v", offline)
+	}
+	if len(offline.Harnesses) != 0 || len(offline.StaleProcesses) != 0 {
+		t.Fatalf("expected no harnesses/stale_processes in offline report, got harnesses=%+v procs=%+v", offline.Harnesses, offline.StaleProcesses)
+	}
+	for _, c := range offline.Checks {
+		if strings.HasPrefix(c.ID, "harness.") || c.ID == "runtime.processes" {
+			t.Fatalf("offline doctor must not emit host check %q", c.ID)
+		}
+	}
+}
