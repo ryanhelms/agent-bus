@@ -127,13 +127,38 @@ func BuildStatus(ctx context.Context, bc *Context) (map[string]any, error) {
 			recMap[st] = len(list)
 		}
 	}
+	pausedMap := state.PausedDetails(ctx, bc.State)
+	allPause, pausedAll := pausedMap["ALL"]
 	adInfo := make(map[string]any, len(bc.Adapters))
 	for name, ad := range bc.Adapters {
-		paused, _ := bc.State.IsPaused(ctx, name)
-		adInfo[name] = map[string]any{
+		directInfo, directPaused := pausedMap[name]
+		paused := directPaused || pausedAll
+		if !paused && bc.State != nil {
+			paused, _ = bc.State.IsPaused(ctx, name)
+		}
+		entry := map[string]any{
 			"paused":       paused,
 			"capabilities": ad.Capabilities(),
 		}
+		if paused {
+			meta := directInfo
+			if !directPaused && pausedAll {
+				meta = allPause
+				entry["paused_by_all"] = true
+			} else if pausedAll {
+				entry["paused_by_all"] = true
+			}
+			if meta.Reason != "" {
+				entry["pause_reason"] = meta.Reason
+			}
+			if meta.PausedAt != "" {
+				entry["paused_at"] = meta.PausedAt
+			}
+			if meta.PausedBy != "" {
+				entry["paused_by"] = meta.PausedBy
+			}
+		}
+		adInfo[name] = entry
 	}
 	regMode := "open (no agents registered: every sender allowed)"
 	var agentNames []string
@@ -176,6 +201,8 @@ func BuildStatus(ctx context.Context, bc *Context) (map[string]any, error) {
 		"extensions":    extSummary,
 		"routes":        bc.Config.Routes(),
 		"route_source":  "config",
+		"paused":        pausedMap,
+		"paused_all":    pausedAll,
 		"adapters":      adInfo,
 		"registry": map[string]any{
 			"mode":   regMode,

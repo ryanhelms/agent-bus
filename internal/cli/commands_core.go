@@ -306,14 +306,28 @@ func cmdPauseResume(ctx context.Context, rt *Runtime, paused bool, rest []string
 			return buserr.New("bad_config", "unknown adapter "+adapter)
 		}
 	}
-	if err := bc.State.SetPaused(ctx, adapter, paused, flags.Str("reason")); err != nil {
+	reason := strings.TrimSpace(flags.Str("reason"))
+	pausedBy := bc.Agent
+	if bc.Identity != nil && bc.Identity.Address != "" {
+		pausedBy = bc.Identity.Address
+	}
+	if err := bc.State.SetPaused(ctx, adapter, paused, reason, pausedBy); err != nil {
 		return err
 	}
 	stateWord := "paused"
 	if !paused {
 		stateWord = "resumed"
 	}
-	rt.print(flags, map[string]any{"adapter": adapter, "paused": paused}, fmt.Sprintf("%s %s", adapter, stateWord))
+	out := map[string]any{"adapter": adapter, "paused": paused}
+	if paused {
+		if reason != "" {
+			out["reason"] = reason
+		}
+		if pausedBy != "" {
+			out["paused_by"] = pausedBy
+		}
+	}
+	rt.print(flags, out, fmt.Sprintf("%s %s", adapter, stateWord))
 	return nil
 }
 

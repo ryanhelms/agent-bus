@@ -87,7 +87,7 @@ Common session & operator overrides accepted across bus commands:
 | `mcp` | Run in-process JSON-RPC 2.0 MCP server on stdio (`[--profile NAME] [--config PATH] [--agent ID]`) |
 | `setup` | `[--mode auto\|service\|local\|external] [--external-nats URL] [--host H] [--port P] [--namespace NS] [--ca-file PATH] [--token-env VAR \| --user-env VAR --password-env VAR \| --creds-file PATH] [--wire-codec auto\|protobuf-v2\|json-v1] [--no-tls] [--operator-from-git] [--operator-name N] [--operator-handle H] [--operator-email E] [--share-email] [--non-interactive]` |
 | `init` | Initialize minimal local config (`[--agent ID] [--root DIR] [--force]`) |
-| `status` | Live identity (resolved automatically even when `AGENT_BUS_AGENT` is unset in `v2.3.1+`), routes, adapters, extensions, rooms, records, and service summary |
+| `status` | Live identity (resolved automatically even when `AGENT_BUS_AGENT` is unset in `v2.3.1+`), routes, structured `paused` map (`ALL` & per-adapter `reason`/`paused_at`/`paused_by`) + `paused_all`, adapters, extensions, rooms, records, and service summary (`--no-register` or `AGENT_BUS_NO_REGISTER=1` skips directory registration for passive read-only consoles) |
 | `doctor` | `[--offline] [--read]` — read-only health & preflight diagnostics |
 | `config` | `explain [--profile NAME] [--scope exact\|ancestors\|global]` — effective config, provenance, and `project_ignored` |
 | `pause` / `resume` | `<adapter\|ALL> [--reason TEXT]` — session-scoped transport adapter kill switch (supports `ALL` across CLI & MCP in `v2.3.1+`) |

@@ -546,11 +546,15 @@ func (k *KVState) SetPaused(ctx context.Context, adapter string, paused bool, re
 	if !paused {
 		return k.rows.Delete(ctx, key)
 	}
-	r := k.now().UTC().Format("2006-01-02T15:04:05.000Z")
-	if len(reason) > 0 && reason[0] != "" {
+	nowISO := k.now().UTC().Format("2006-01-02T15:04:05.000Z")
+	var r, by string
+	if len(reason) > 0 {
 		r = reason[0]
 	}
-	return k.rows.Set(ctx, key, r)
+	if len(reason) > 1 {
+		by = reason[1]
+	}
+	return k.rows.Set(ctx, key, EncodePauseRecord(nowISO, r, by))
 }
 
 func (k *KVState) PausedList(ctx context.Context) (map[string]string, error) {

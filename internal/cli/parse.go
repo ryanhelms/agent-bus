@@ -166,6 +166,7 @@ var boolFlagSet = map[string]bool{
 	"clear-email":       true,
 	"clear-viewing":     true,
 	"operator-from-git": true,
+	"no-register":       true,
 }
 
 // parseCLIArgs splits argv into positional args and parsed GNU flags, supporting `--` stop sentinel.
@@ -389,6 +390,7 @@ func (rt *Runtime) openBusMode(ctx context.Context, flags ParsedFlags, readOnly,
 		HasPresence:    hasPresence,
 		HasViewingRoom: hasViewingRoom,
 		SkipIdentity:   skipIdent,
+		NoRegister:     flags.Bool("no-register"),
 		NeedProtocol:   needProto,
 		ReadOnly:       readOnly,
 		Offline:        offline,

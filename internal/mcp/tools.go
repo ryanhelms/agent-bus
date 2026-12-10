@@ -784,11 +784,17 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 	// ---- Status, Service, Update ----
 	reg.Register(ToolDef{
 		Name:        "status",
-		Description: "Show the active Agent Bus identity, routes, queue and workspace configuration.",
-		InputSchema: objSchema(nil),
+		Description: "Show the active Agent Bus identity, routes, paused kill-switches, queue and workspace configuration.",
+		InputSchema: objSchema(map[string]any{
+			"no_register": boolProp("Inspect bus status without registering or refreshing a peer directory session row."),
+		}),
 		Annotations: map[string]any{"readOnlyHint": true},
-		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
-			bc, err := openBus(ctx, env)
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			noReg := boolArg(args["no_register"])
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = true
+				o.NoRegister = noReg
+			})
 			if err != nil {
 				return nil, false, err
 			}
@@ -1130,12 +1136,17 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 		Name:        "room_list",
 		Description: "List tracked rooms, including opaque refs.",
 		InputSchema: objSchema(map[string]any{
-			"state": map[string]any{"type": "string", "enum": []string{"open", "archived"}, "description": "Filter rooms by lifecycle state."},
-			"idle":  boolProp("Include idle duration metadata for rooms."),
+			"state":       map[string]any{"type": "string", "enum": []string{"open", "archived"}, "description": "Filter rooms by lifecycle state."},
+			"idle":        boolProp("Include idle duration metadata for rooms."),
+			"no_register": boolProp("Inspect rooms without registering a peer directory session row."),
 		}),
 		Annotations: map[string]any{"readOnlyHint": true},
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
-			bc, err := openBus(ctx, env)
+			noReg := boolArg(args["no_register"])
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = true
+				o.NoRegister = noReg
+			})
 			if err != nil {
 				return nil, false, err
 			}

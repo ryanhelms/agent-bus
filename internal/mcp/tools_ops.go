@@ -720,10 +720,24 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 						return nil, false, buserr.New("bad_config", "unknown adapter "+adapterName)
 					}
 				}
-				if err := bc.State.SetPaused(ctx, adapterName, paused, strVal(args["reason"])); err != nil {
+				reason := strings.TrimSpace(strVal(args["reason"]))
+				pausedBy := bc.Agent
+				if bc.Identity != nil && bc.Identity.Address != "" {
+					pausedBy = bc.Identity.Address
+				}
+				if err := bc.State.SetPaused(ctx, adapterName, paused, reason, pausedBy); err != nil {
 					return nil, false, err
 				}
-				return map[string]any{"adapter": adapterName, "paused": paused}, false, nil
+				out := map[string]any{"adapter": adapterName, "paused": paused}
+				if paused {
+					if reason != "" {
+						out["reason"] = reason
+					}
+					if pausedBy != "" {
+						out["paused_by"] = pausedBy
+					}
+				}
+				return out, false, nil
 			},
 		})
 	}
