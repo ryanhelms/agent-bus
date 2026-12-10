@@ -608,6 +608,7 @@ type SendRequest struct {
 	Envelope      *Envelope              `protobuf:"bytes,1,opt,name=envelope,proto3" json:"envelope,omitempty"`
 	Recipients    []string               `protobuf:"bytes,2,rep,name=recipients,proto3" json:"recipients,omitempty"`
 	System        bool                   `protobuf:"varint,3,opt,name=system,proto3" json:"system,omitempty"`
+	HasRecipients bool                   `protobuf:"varint,4,opt,name=has_recipients,json=hasRecipients,proto3" json:"has_recipients,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -659,6 +660,13 @@ func (x *SendRequest) GetRecipients() []string {
 func (x *SendRequest) GetSystem() bool {
 	if x != nil {
 		return x.System
+	}
+	return false
+}
+
+func (x *SendRequest) GetHasRecipients() bool {
+	if x != nil {
+		return x.HasRecipients
 	}
 	return false
 }
@@ -2368,13 +2376,14 @@ const file_agentbus_v2_rpc_proto_rawDesc = "" +
 	"\x04rows\x18\x01 \x03(\v2\x17.agentbus.v2.HistoryRowR\x04rows\x12\x1f\n" +
 	"\vnext_cursor\x18\x02 \x01(\tR\n" +
 	"nextCursor\x12\x19\n" +
-	"\bhas_more\x18\x03 \x01(\bR\ahasMore\"x\n" +
+	"\bhas_more\x18\x03 \x01(\bR\ahasMore\"\x9f\x01\n" +
 	"\vSendRequest\x121\n" +
 	"\benvelope\x18\x01 \x01(\v2\x15.agentbus.v2.EnvelopeR\benvelope\x12\x1e\n" +
 	"\n" +
 	"recipients\x18\x02 \x03(\tR\n" +
 	"recipients\x12\x16\n" +
-	"\x06system\x18\x03 \x01(\bR\x06system\"\x96\x01\n" +
+	"\x06system\x18\x03 \x01(\bR\x06system\x12%\n" +
+	"\x0ehas_recipients\x18\x04 \x01(\bR\rhasRecipients\"\x96\x01\n" +
 	"\fSendResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x16\n" +

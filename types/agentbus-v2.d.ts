@@ -277,6 +277,7 @@ export interface SendRequest {
   envelope?: Envelope;
   recipients: string[];
   system: boolean;
+  has_recipients: boolean;
 }
 
 /** SendResponse acknowledges durable JetStream persistence of an envelope. */

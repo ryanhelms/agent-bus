@@ -218,6 +218,7 @@ func (m *SendRequest) CloneVT() *SendRequest {
 	r := new(SendRequest)
 	r.Envelope = m.Envelope.CloneVT()
 	r.System = m.System
+	r.HasRecipients = m.HasRecipients
 	if rhs := m.Recipients; rhs != nil {
 		tmpContainer := make([]string, len(rhs))
 		copy(tmpContainer, rhs)
@@ -1474,6 +1475,16 @@ func (m *SendRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.HasRecipients {
+		i--
+		if m.HasRecipients {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x20
 	}
 	if m.System {
 		i--
@@ -3434,6 +3445,9 @@ func (m *SendRequest) SizeVT() (n int) {
 		}
 	}
 	if m.System {
+		n += 2
+	}
+	if m.HasRecipients {
 		n += 2
 	}
 	n += len(m.unknownFields)
@@ -5709,6 +5723,26 @@ func (m *SendRequest) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.System = bool(v != 0)
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field HasRecipients", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.HasRecipients = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

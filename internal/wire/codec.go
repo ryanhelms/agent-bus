@@ -399,8 +399,12 @@ func (c *JSONv1Codec) MarshalRPCRequest(req *agentbusv2.AuthorityRPCRequest) ([]
 			if p.Send.Envelope != nil {
 				input["envelope"] = normalizeEnvelopeForJSON(EnvelopeFromProto(p.Send.Envelope))
 			}
-			if len(p.Send.Recipients) > 0 {
-				input["recipients"] = slices.Clone(p.Send.Recipients)
+			if p.Send.HasRecipients || len(p.Send.Recipients) > 0 {
+				recips := []string{}
+				if len(p.Send.Recipients) > 0 {
+					recips = slices.Clone(p.Send.Recipients)
+				}
+				input["recipients"] = recips
 			}
 			if p.Send.System {
 				input["system"] = true
@@ -636,11 +640,17 @@ func (c *JSONv1Codec) UnmarshalRPCRequest(data []byte) (*agentbusv2.AuthorityRPC
 			envProto = EnvelopeToProto(envObj)
 		}
 		sysFlag, _ := inputMap["system"].(bool)
+		_, hasRecips := inputMap["recipients"]
+		recips := toStringSlice(inputMap["recipients"])
+		if len(recips) > 0 {
+			hasRecips = true
+		}
 		req.Payload = &agentbusv2.AuthorityRPCRequest_Send{
 			Send: &agentbusv2.SendRequest{
-				Envelope:   envProto,
-				Recipients: toStringSlice(inputMap["recipients"]),
-				System:     sysFlag,
+				Envelope:      envProto,
+				Recipients:    recips,
+				System:        sysFlag,
+				HasRecipients: hasRecips,
 			},
 		}
 	case "create", "create_room":
