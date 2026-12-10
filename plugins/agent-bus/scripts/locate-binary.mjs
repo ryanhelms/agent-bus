@@ -78,33 +78,7 @@ function isExecutableFile(filePath) {
   }
 }
 
-/**
- * Determine whether `candidate` resides in a workspace or git working tree.
- * Workspace/repo binaries MUST never be trusted by plugin locators.
- */
-export function isWorkspaceOrUnsafePath(candidate, cwd = process.cwd()) {
-  if (!candidate || !isAbsolute(candidate)) return true;
-  const realCand = safeRealpath(candidate);
-  if (!realCand) return true;
-  const realCwd = safeRealpath(cwd);
-  if (realCwd && isInsideDir(realCand, realCwd)) {
-    return true;
-  }
-  const cwdRepo = realCwd ? findGitRepoRoot(realCwd) : null;
-  if (cwdRepo && isInsideDir(realCand, cwdRepo)) {
-    return true;
-  }
-  const candRepo = findGitRepoRoot(dirname(realCand));
-  if (candRepo) {
-    return true;
-  }
-  if (isWorldWritable(realCand) || isWorldWritable(dirname(realCand))) {
-    return true;
-  }
-  return false;
-}
-
-function trustedInstallDirs(env = process.env) {
+function standardUserInstallDirs(env = process.env) {
   const home = env.HOME || env.USERPROFILE || homedir();
   const dirs = [];
   if (home) {
@@ -119,6 +93,54 @@ function trustedInstallDirs(env = process.env) {
   if (process.platform !== "win32") {
     dirs.push("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin");
   }
+  return dirs;
+}
+
+function isStandardTrustedInstallPath(realCand, env = process.env) {
+  for (const dir of standardUserInstallDirs(env)) {
+    const realDir = safeRealpath(dir);
+    if (realDir && isInsideDir(realCand, realDir)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Determine whether `candidate` resides in a workspace or git working tree.
+ * Workspace/repo binaries MUST never be trusted by plugin locators.
+ * Standard user/system install dirs (e.g. ~/.local/bin) remain trusted when
+ * a user launches their harness from $HOME or / (provided they are not in a git repo).
+ */
+export function isWorkspaceOrUnsafePath(candidate, cwd = process.cwd(), env = process.env) {
+  if (!candidate || !isAbsolute(candidate)) return true;
+  const realCand = safeRealpath(candidate);
+  if (!realCand) return true;
+  if (isWorldWritable(realCand) || isWorldWritable(dirname(realCand))) {
+    return true;
+  }
+  const candRepo = findGitRepoRoot(dirname(realCand));
+  if (candRepo) {
+    return true;
+  }
+  const realCwd = safeRealpath(cwd);
+  const cwdRepo = realCwd ? findGitRepoRoot(realCwd) : null;
+  if (cwdRepo && isInsideDir(realCand, cwdRepo)) {
+    return true;
+  }
+  if (realCwd && isInsideDir(realCand, realCwd)) {
+    const home = env.HOME || env.USERPROFILE || homedir();
+    const realHome = home ? safeRealpath(home) : null;
+    const isHomeOrRootCwd = realCwd === realHome || dirname(realCwd) === realCwd;
+    if (!(isHomeOrRootCwd && isStandardTrustedInstallPath(realCand, env))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function trustedInstallDirs(env = process.env) {
+  const dirs = [...standardUserInstallDirs(env)];
   const pathRaw = env.PATH || "";
   for (const entry of pathRaw.split(delimiter)) {
     if (!entry || entry === "." || entry === ".." || !isAbsolute(entry)) {
@@ -217,7 +239,7 @@ export function resolveTrustedBinary({
     }
     seenReal.add(real);
 
-    if (isWorkspaceOrUnsafePath(raw, cwd)) {
+    if (isWorkspaceOrUnsafePath(raw, cwd, env)) {
       rejected.push({ path: raw, reason: "rejected untrusted workspace or writable path" });
       continue;
     }

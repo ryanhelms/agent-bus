@@ -123,8 +123,16 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   });
   assert.equal(rejWire.ok, false);
 
-  // Valid external dir passes cleanly
+  // Valid external dir passes cleanly (including when user launches from $HOME, while direct $HOME/agent-bus is still rejected)
   writeFakeBin(goodDir, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
+  const homeRootBin = writeFakeBin(fakeHome, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
+  assert.equal(isWorkspaceOrUnsafePath(homeRootBin, fakeHome, { HOME: fakeHome }), true);
+  assert.equal(isWorkspaceOrUnsafePath(join(goodDir, "agent-bus"), fakeHome, { HOME: fakeHome }), false);
+  const okFromHome = resolveTrustedBinary({
+    cwd: fakeHome,
+    env: { HOME: fakeHome, PATH: "" },
+  });
+  assert.equal(okFromHome.ok, true);
   const ok = resolveTrustedBinary({
     cwd: ws,
     env: { HOME: fakeHome, PATH: "" },

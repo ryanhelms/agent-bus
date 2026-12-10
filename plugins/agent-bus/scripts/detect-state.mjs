@@ -89,7 +89,7 @@ export function defaultInstallDir(env = process.env, cwd = process.cwd()) {
   }
   const candidate = join(home, ".local", "bin");
   const checkTarget = existsSync(candidate) ? candidate : existsSync(home) ? home : null;
-  if (!checkTarget || !isWorkspaceOrUnsafePath(checkTarget, cwd)) {
+  if (!checkTarget || !isWorkspaceOrUnsafePath(checkTarget, cwd, env)) {
     return candidate;
   }
   return join(home, ".local", "share", "agent-bus", "bin");

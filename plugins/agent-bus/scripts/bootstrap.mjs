@@ -280,7 +280,7 @@ export async function installSignedBinary({
   const targetPath = join(installDir, exeName);
 
   mkdirSync(installDir, { recursive: true, mode: 0o755 });
-  if (isWorkspaceOrUnsafePath(installDir, cwd)) {
+  if (isWorkspaceOrUnsafePath(installDir, cwd, env)) {
     throw new Error(`refusing to install agent-bus into untrusted workspace/writable dir: ${installDir}`);
   }
 
