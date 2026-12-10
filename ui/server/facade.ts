@@ -1,0 +1,1197 @@
+import type { UiConfig } from './config.js';
+import type { BusSource } from './bus-source.js';
+import { createActionError, resolveAction } from './actions.js';
+import { SseEventHub, type SseSink } from './event-hub.js';
+import { scrubText, scrubValue, stripEndpointCredentials } from './scrub.js';
+import { WiretapTailer } from './wiretap.js';
+import type {
+  AdapterState,
+  BusRecordItem,
+  ConfigExplainRow,
+  DoctorCheck,
+  DoctorLevel,
+  DoctorReport,
+  EnrollAutoStatus,
+  EnrollRequest,
+  EnvelopeNeeds,
+  EnvelopeRecord,
+  ExtensionDetailPayload,
+  ExtensionDlqEntry,
+  ExtensionRecord,
+  ExtensionState,
+  HealthPayload,
+  IdentityRecord,
+  NatsBucket,
+  NatsGrant,
+  NatsTopology,
+  OperatorAttribution,
+  ProtocolAdoptionRow,
+  ProtocolHead,
+  ProtocolRuleItem,
+  ProtocolVersion,
+  RecordState,
+  RoomMember,
+  RoomRecord,
+  RoomViewer,
+  ServiceStatus,
+  StatusSummary,
+  UiSnapshot,
+  UpdateStatus,
+} from './types.js';
+
+/**
+ * GoF Facade:
+ * Coordinates BusSource (MCP/CLI strategy), optional WiretapTailer, SseEventHub,
+ * and server-enforced Action registry into a unified, scrubbed transport view.
+ * Guarantees zero write calls in readonly mode.
+ */
+
+type RawObj = Record<string, unknown>;
+
+function asObj(v: unknown): RawObj | null {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as RawObj) : null;
+}
+
+function asArr(v: unknown): unknown[] {
+  return Array.isArray(v) ? v : [];
+}
+
+function asStr(v: unknown): string | null {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
+}
+
+function asNum(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+export class BusBridgeFacade {
+  private readonly config: UiConfig;
+  private readonly source: BusSource;
+  private readonly hub = new SseEventHub(1000);
+  private readonly wiretap: WiretapTailer | null;
+  private readonly bootedAt = new Date().toISOString();
+
+  private ready = false;
+  private connected = false;
+  private lastSyncAt: string | null = null;
+  private lastError: string | null = null;
+
+  private statusSummary: StatusSummary = {
+    version: null,
+    busMode: 'unknown',
+    routes: [],
+    endpointHost: null,
+    identity: null,
+  };
+  private adapters: AdapterState[] = [];
+  private readonly localPauseOverlay = new Map<string, { since: string; by: string | null; reason: string | null }>();
+  private service: ServiceStatus = { state: 'unknown', uptime: null, healthy: false };
+  private updates: UpdateStatus = { currentVersion: null, latestVersion: null, updateAvailable: false };
+  private identities: IdentityRecord[] = [];
+  private readonly roomsMap = new Map<string, RoomRecord>();
+  private readonly envelopesMap = new Map<string, EnvelopeRecord>();
+  private openRequestIds: string[] = [];
+  private timeoutIds: string[] = [];
+  private records: BusRecordItem[] = [];
+  private protocolHead: ProtocolHead | null = null;
+  private protocolVersions: ProtocolVersion[] = [];
+  private protocolAdoption: ProtocolAdoptionRow[] = [];
+  private extensions: ExtensionRecord[] = [];
+  private enrollAuto: EnrollAutoStatus = { enabled: false, until: null };
+  private enrollPending: EnrollRequest[] = [];
+  private doctorReport: DoctorReport | null = null;
+  private doctorInFlight: Promise<DoctorReport> | null = null;
+  private lastDoctorAt = 0;
+
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private wiretapTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private unsubResource: (() => void) | null = null;
+  private refreshInFlight: Promise<void> | null = null;
+
+  constructor(config: UiConfig, source: BusSource) {
+    this.config = config;
+    this.source = source;
+    this.wiretap = config.wiretapPath ? new WiretapTailer(config.wiretapPath) : null;
+  }
+
+  async start(): Promise<void> {
+    await this.source.start();
+    this.unsubResource = this.source.onResourceUpdated(() => {
+      void this.refreshAll().then(() => {
+        this.hub.emit('snapshot', this.getSnapshot());
+      });
+    });
+
+    await this.refreshAll();
+    this.pollWiretap();
+    this.hub.emit('snapshot', this.getSnapshot());
+
+    this.heartbeatTimer = setInterval(() => this.hub.heartbeat(), 4000);
+    if (this.wiretap) {
+      this.wiretapTimer = setInterval(() => {
+        if (this.pollWiretap()) {
+          this.hub.emit('snapshot', this.getSnapshot());
+        }
+      }, this.config.wiretapPollMs);
+    }
+    this.pollTimer = setInterval(() => {
+      void this.refreshAll().then(() => {
+        this.hub.emit('snapshot', this.getSnapshot());
+      });
+    }, this.config.pollIntervalMs);
+  }
+
+  async stop(): Promise<void> {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    if (this.wiretapTimer) clearInterval(this.wiretapTimer);
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.unsubResource) this.unsubResource();
+    await this.source.stop();
+  }
+
+  subscribeEvents(sink: SseSink, lastEventId: number): () => void {
+    return this.hub.subscribe(sink, lastEventId);
+  }
+
+  getHealth(): HealthPayload {
+    return {
+      ok: this.connected,
+      ready: this.ready,
+      mode: this.config.mode,
+      source: this.source.kind,
+      version: this.updates.currentVersion ?? this.statusSummary.version,
+      bootedAt: this.bootedAt,
+      lastSyncAt: this.lastSyncAt,
+      lastError: this.lastError,
+      eventSeq: this.hub.seq,
+      envelopes: this.envelopesMap.size,
+      rooms: this.roomsMap.size,
+      identities: this.identities.length,
+      clients: this.hub.clientCount,
+    };
+  }
+
+  getSnapshot(actingOperator: OperatorAttribution | null = this.config.configuredOperator): UiSnapshot {
+    this.pollWiretap();
+    const viewersByRoom = new Map<string, RoomViewer[]>();
+    for (const id of this.identities) {
+      if (id.active && id.viewingRoom) {
+        const list = viewersByRoom.get(id.viewingRoom) ?? [];
+        list.push({
+          address: id.address,
+          alias: id.alias,
+          actorKind: id.actorKind,
+          operator: id.operator,
+          presence: id.presence ?? 'viewing',
+          since: id.leaseUntil,
+        });
+        viewersByRoom.set(id.viewingRoom, list);
+      }
+    }
+
+    const rooms: RoomRecord[] = [...this.roomsMap.values()]
+      .map((r) => ({
+        ...r,
+        viewers: viewersByRoom.get(r.name) ?? r.viewers,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    const timeoutSet = new Set(this.timeoutIds);
+    // G1: Join sender attribution dynamically at snapshot/read time so envelopes
+    // ingested before identity_list loads resolve operator attribution accurately.
+    const envelopes = [...this.envelopesMap.values()]
+      .map((e) => {
+        const matched = this.findIdentity(e.from);
+        const actorKind = matched
+          ? matched.actorKind
+          : e.actorKind;
+        const operator = matched?.operator ?? e.operator;
+        const fromAlias = matched
+          ? (matched.alias || matched.agentName || e.from)
+          : e.fromAlias;
+        return {
+          ...e,
+          actorKind,
+          operator,
+          fromAlias,
+          timedOut: e.timedOut || timeoutSet.has(e.id),
+        };
+      })
+      .sort((a, b) => a.ts.localeCompare(b.ts) || a.seq - b.seq)
+      .slice(-500);
+
+    return {
+      ts: new Date().toISOString(),
+      ready: this.ready,
+      connected: this.connected,
+      lastSyncAt: this.lastSyncAt,
+      lastError: this.lastError,
+      mode: this.config.mode,
+      actingOperator: this.config.mode === 'operator' ? actingOperator : null,
+      sourceKind: this.source.kind,
+      status: this.statusSummary,
+      adapters: this.adapters,
+      service: this.service,
+      updates: this.updates,
+      identities: this.identities,
+      rooms,
+      envelopes,
+      openRequestIds: this.openRequestIds,
+      timeoutIds: this.timeoutIds,
+      records: this.records,
+      protocol: {
+        head: this.protocolHead,
+        versions: this.protocolVersions,
+        adoption: this.protocolAdoption,
+      },
+      extensions: this.extensions,
+      enrollment: {
+        autoRelease: this.enrollAuto,
+        pending: this.enrollPending,
+      },
+      doctor: this.doctorReport,
+    };
+  }
+
+  async refreshAll(): Promise<void> {
+    if (this.refreshInFlight) return this.refreshInFlight;
+    this.refreshInFlight = this.doRefreshAll();
+    try {
+      await this.refreshInFlight;
+    } finally {
+      this.refreshInFlight = null;
+    }
+  }
+
+  private async doRefreshAll(): Promise<void> {
+    // Strictly read-only tools — never calls identity_ensure or mutating commands.
+    const results = await Promise.allSettled([
+      this.source.callTool<unknown>('status'),
+      this.source.callTool<unknown>('identity_list'),
+      this.source.callTool<unknown>('room_list'),
+      this.source.callTool<unknown>('inbox', { all: true, peek: true, limit: 250 }),
+      this.source.callTool<unknown>('requests'),
+      this.source.callTool<unknown>('timeouts'),
+      this.source.callTool<unknown>('records', { action: 'list' }),
+      this.source.callTool<unknown>('protocol_show'),
+      this.source.callTool<unknown>('protocol_versions'),
+      this.source.callTool<unknown>('protocol_status'),
+      this.source.callTool<unknown>('extension_list'),
+      this.source.callTool<unknown>('enroll_pending'),
+      this.source.callTool<unknown>('enroll_auto_status'),
+      this.source.callTool<unknown>('service_status'),
+      this.source.callTool<unknown>('update_status'),
+    ]);
+
+    const [
+      statusRes,
+      peersRes,
+      roomsRes,
+      inboxRes,
+      reqRes,
+      toRes,
+      recRes,
+      protoShowRes,
+      protoVerRes,
+      protoStatusRes,
+      extRes,
+      enrollPendRes,
+      enrollAutoRes,
+      svcRes,
+      updRes,
+    ] = results;
+
+    if (peersRes?.status === 'fulfilled') {
+      this.identities = this.normalizeIdentities(peersRes.value);
+    }
+    if (statusRes?.status === 'fulfilled') {
+      const parsed = this.normalizeStatus(statusRes.value);
+      this.statusSummary = parsed.summary;
+      this.adapters = parsed.adapters;
+    }
+    if (roomsRes?.status === 'fulfilled') {
+      this.mergeRooms(roomsRes.value);
+    }
+    if (inboxRes?.status === 'fulfilled') {
+      this.mergeEnvelopes(inboxRes.value);
+    }
+    if (reqRes?.status === 'fulfilled') {
+      this.openRequestIds = this.extractIdList(reqRes.value, 'requests');
+    }
+    if (toRes?.status === 'fulfilled') {
+      this.timeoutIds = this.extractIdList(toRes.value, 'timeouts');
+    }
+    if (recRes?.status === 'fulfilled') {
+      this.records = this.normalizeRecords(recRes.value);
+    }
+    if (protoShowRes?.status === 'fulfilled') {
+      this.protocolHead = this.normalizeProtocolHead(protoShowRes.value);
+    }
+    if (protoVerRes?.status === 'fulfilled') {
+      this.protocolVersions = this.normalizeProtocolVersions(protoVerRes.value, this.protocolHead?.sequence ?? 0);
+    }
+    if (protoStatusRes?.status === 'fulfilled') {
+      this.protocolAdoption = this.normalizeProtocolAdoption(protoStatusRes.value, this.protocolHead?.sequence ?? 0);
+    }
+    if (extRes?.status === 'fulfilled') {
+      this.extensions = this.normalizeExtensions(extRes.value);
+    }
+    if (enrollPendRes?.status === 'fulfilled') {
+      this.enrollPending = this.normalizeEnrollPending(enrollPendRes.value);
+    }
+    if (enrollAutoRes?.status === 'fulfilled') {
+      this.enrollAuto = this.normalizeEnrollAuto(enrollAutoRes.value);
+    }
+    if (svcRes?.status === 'fulfilled') {
+      this.service = this.normalizeServiceStatus(svcRes.value);
+    }
+    if (updRes?.status === 'fulfilled') {
+      this.updates = this.normalizeUpdateStatus(updRes.value);
+      if (this.updates.currentVersion) {
+        this.statusSummary = { ...this.statusSummary, version: this.updates.currentVersion };
+      }
+    }
+
+    // Hydrate room members for open rooms when room_list omits inline membership
+    const roomsNeedingMembers = [...this.roomsMap.values()]
+      .filter((r) => r.state === 'open')
+      .slice(0, 20);
+    if (roomsNeedingMembers.length > 0) {
+      const memberResults = await Promise.allSettled(
+        roomsNeedingMembers.map((r) => this.source.callTool<unknown>('room_members', { name: r.name })),
+      );
+      for (let i = 0; i < roomsNeedingMembers.length; i += 1) {
+        const room = roomsNeedingMembers[i];
+        const res = memberResults[i];
+        if (room && res?.status === 'fulfilled') {
+          const parsedMembers = this.normalizeRoomMembers(res.value);
+          if (parsedMembers.length > 0) {
+            const latest = this.roomsMap.get(room.name) ?? room;
+            this.roomsMap.set(room.name, { ...latest, members: parsedMembers });
+          }
+        }
+      }
+    }
+
+    const coreOk = statusRes?.status === 'fulfilled' || peersRes?.status === 'fulfilled';
+    this.connected = coreOk;
+    this.lastError = coreOk
+      ? null
+      : scrubText(
+          (statusRes?.status === 'rejected' ? statusRes.reason : null) ??
+            (peersRes?.status === 'rejected' ? peersRes.reason : 'disconnected'),
+        );
+    this.lastSyncAt = new Date().toISOString();
+    this.ready = true;
+  }
+
+  async runDoctor(offline = false): Promise<DoctorReport> {
+    if (this.doctorInFlight) return this.doctorInFlight;
+    const now = Date.now();
+    if (this.doctorReport && now - this.lastDoctorAt < this.config.doctorMinIntervalMs) {
+      return this.doctorReport;
+    }
+    this.doctorInFlight = (async () => {
+      const raw = await this.source.callTool<unknown>('doctor', offline ? { offline: true } : {});
+      const report = this.normalizeDoctor(raw);
+      this.doctorReport = report;
+      this.lastDoctorAt = Date.now();
+      this.hub.emit('snapshot', this.getSnapshot());
+      return report;
+    })();
+    try {
+      return await this.doctorInFlight;
+    } finally {
+      this.doctorInFlight = null;
+    }
+  }
+
+  async getConfigExplain(): Promise<readonly ConfigExplainRow[]> {
+    const raw = await this.source.callTool<unknown>('config_explain');
+    return this.normalizeConfigExplain(raw);
+  }
+
+  async getNatsTopology(): Promise<NatsTopology> {
+    let grantsRaw: unknown = null;
+    try {
+      grantsRaw = await this.source.callTool<unknown>('nats_grants');
+    } catch {
+      grantsRaw = null;
+    }
+    return this.normalizeNatsTopology(grantsRaw);
+  }
+
+  async getExtensionDetail(name: string): Promise<ExtensionDetailPayload> {
+    if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name)) {
+      throw createActionError(400, 'invalid_extension', 'Invalid extension name');
+    }
+    const [healthRes, dlqRes] = await Promise.allSettled([
+      this.source.callTool<unknown>('extension_health', { name }),
+      this.source.callTool<unknown>('extension_dlq', { action: 'list', name }),
+    ]);
+
+    const health: Record<string, string> = {};
+    if (healthRes?.status === 'fulfilled') {
+      const hObj = asObj(healthRes.value);
+      const extsObj = asObj(hObj?.['extensions']);
+      const target = asObj(extsObj?.[name]) ?? asObj(hObj?.[name]) ?? hObj;
+      if (target) {
+        const circuit = asStr(target['circuit']);
+        if (circuit && circuit.toLowerCase() !== 'closed') {
+          health['Circuit'] = scrubText(circuit);
+        }
+        const lastErr = asStr(target['last_error'] ?? target['error']);
+        if (lastErr) {
+          health['Last error'] = scrubText(lastErr);
+        }
+        if (typeof target['written'] === 'number' && Number.isFinite(target['written'])) {
+          health['Events written'] = String(target['written']);
+        }
+      }
+    }
+
+    const dlq: ExtensionDlqEntry[] = [];
+    if (dlqRes?.status === 'fulfilled') {
+      const rows = Array.isArray(dlqRes.value)
+        ? dlqRes.value
+        : asArr(asObj(dlqRes.value)?.['entries'] ?? asObj(dlqRes.value)?.['items']);
+      for (const item of rows) {
+        const obj = asObj(item);
+        if (!obj) continue;
+        const errObj = asObj(obj['error']);
+        const errText =
+          asStr(errObj?.['message']) ??
+          asStr(errObj?.['code']) ??
+          asStr(obj['error']) ??
+          asStr(obj['reason']) ??
+          'unknown error';
+        dlq.push({
+          seq: asNum(obj['seq'] ?? obj['sequence']),
+          error: scrubText(errText),
+          at: asStr(obj['at'] ?? obj['ts'] ?? obj['failed_at']),
+          attempts: asNum(obj['attempts'], 1),
+        });
+      }
+    }
+
+    return { name, health, dlq };
+  }
+
+  async executeAction(
+    actionName: string,
+    payload: Readonly<Record<string, unknown>>,
+    operator: OperatorAttribution | null,
+  ): Promise<unknown> {
+    if (actionName === 'doctor') {
+      return this.runDoctor(payload['offline'] === true);
+    }
+
+    const { def, args } = resolveAction(actionName, this.config.mode, payload, operator);
+    const envExtra = operator
+      ? {
+          AGENT_BUS_OPERATOR_HANDLE: operator.handle,
+          AGENT_BUS_OPERATOR_NAME: operator.name,
+          AGENT_BUS_SESSION_ID: `ui-operator-${operator.handle}`,
+        }
+      : undefined;
+
+    const result = await this.source.runCli<unknown>(args, {
+      ...(def.allowExit4 ? { allowExit4: true } : {}),
+      ...(envExtra ? { envExtra } : {}),
+    });
+
+    if (actionName === 'adapter_pause' && typeof payload['adapter'] === 'string') {
+      this.localPauseOverlay.set(payload['adapter'], {
+        since: new Date().toISOString(),
+        by: operator ? `@${operator.handle}` : null,
+        reason: typeof payload['reason'] === 'string' && payload['reason'].trim() ? payload['reason'].trim() : null,
+      });
+    } else if (actionName === 'adapter_resume' && typeof payload['adapter'] === 'string') {
+      if (payload['adapter'] === 'ALL') {
+        this.localPauseOverlay.clear();
+      } else {
+        this.localPauseOverlay.delete(payload['adapter']);
+      }
+    }
+
+    if (def.refreshAfter) {
+      this.pollWiretap();
+      await this.refreshAll();
+      this.hub.emit('snapshot', this.getSnapshot(operator));
+    }
+
+    return scrubValue(result);
+  }
+
+  private pollWiretap(): boolean {
+    if (!this.wiretap) return false;
+    const events = this.wiretap.poll();
+    if (events.length === 0) return false;
+    let changed = false;
+
+    for (const evt of events) {
+      if (evt.kind === 'post') {
+        const env = this.normalizeEnvelope(evt.envelope, evt.seq, evt.ts);
+        if (env && !this.envelopesMap.has(env.id)) {
+          this.envelopesMap.set(env.id, env);
+          if (env.room && !this.roomsMap.has(env.room)) {
+            this.roomsMap.set(env.room, {
+              name: env.room,
+              owner: env.from,
+              purpose: null,
+              isPrivate: true,
+              state: 'open',
+              archivedAt: null,
+              refs: [],
+              members: [{ address: env.from, actorKind: env.actorKind, status: 'member', at: env.ts }],
+              viewers: [],
+            });
+          }
+          changed = true;
+        }
+      } else if (evt.kind === 'create') {
+        const name = asStr(evt.room['name']) ?? asStr(evt.room['id']);
+        if (name) {
+          const existing = this.roomsMap.get(name);
+          const owner = asStr(evt.room['owner']) ?? evt.actor ?? existing?.owner ?? '';
+          this.roomsMap.set(name, {
+            name,
+            owner,
+            purpose: asStr(evt.room['purpose']) ?? existing?.purpose ?? null,
+            isPrivate: evt.room['private'] !== false,
+            state: evt.room['state'] === 'archived' ? 'archived' : 'open',
+            archivedAt: asStr(evt.room['archived_at']) ?? existing?.archivedAt ?? null,
+            refs: asArr(evt.room['refs']).filter((r): r is string => typeof r === 'string'),
+            members: existing?.members ?? (owner ? [{ address: owner, actorKind: 'agent', status: 'member', at: evt.ts }] : []),
+            viewers: existing?.viewers ?? [],
+          });
+          changed = true;
+        }
+      } else if (evt.kind === 'members') {
+        const existing = this.roomsMap.get(evt.roomName) ?? {
+          name: evt.roomName,
+          owner: '',
+          purpose: null,
+          isPrivate: true,
+          state: 'open' as const,
+          archivedAt: null,
+          refs: [],
+          members: [],
+          viewers: [],
+        };
+        const memberMap = new Map(existing.members.map((m) => [m.address, m]));
+        for (const ch of evt.changes) {
+          const id = this.findIdentity(ch.address);
+          memberMap.set(ch.address, {
+            address: ch.address,
+            actorKind: id?.actorKind ?? 'agent',
+            status: ch.status,
+            at: evt.ts,
+          });
+        }
+        this.roomsMap.set(evt.roomName, { ...existing, members: [...memberMap.values()] });
+        changed = true;
+      } else if (evt.kind === 'archive') {
+        const existing = this.roomsMap.get(evt.roomName);
+        if (existing) {
+          this.roomsMap.set(evt.roomName, { ...existing, state: 'archived', archivedAt: evt.at });
+          changed = true;
+        }
+      } else if (evt.kind === 'protocol') {
+        void this.refreshAll();
+        changed = true;
+      }
+    }
+
+    if (this.envelopesMap.size > 1000) {
+      const sorted = [...this.envelopesMap.values()].sort((a, b) => a.ts.localeCompare(b.ts));
+      const drop = sorted.slice(0, sorted.length - 1000);
+      for (const item of drop) this.envelopesMap.delete(item.id);
+    }
+
+    return changed;
+  }
+
+  private findIdentity(address: string): IdentityRecord | null {
+    for (const id of this.identities) {
+      if (id.address === address || id.alias === address) return id;
+    }
+    return null;
+  }
+
+  private normalizeOperator(raw: unknown): OperatorAttribution | null {
+    const obj = asObj(raw);
+    if (!obj) return null;
+    const handle = asStr(obj['handle']);
+    if (!handle) return null;
+    const name = asStr(obj['name']) ?? handle;
+    const email = asStr(obj['email']) ?? undefined;
+    return email ? { handle, name, email } : { handle, name };
+  }
+
+  private normalizeIdentities(raw: unknown): IdentityRecord[] {
+    const list = Array.isArray(raw) ? raw : asArr(asObj(raw)?.['identities'] ?? asObj(raw)?.['sessions']);
+    const out: IdentityRecord[] = [];
+    for (const item of list) {
+      const obj = asObj(item);
+      if (!obj) continue;
+      const address = asStr(obj['address']) ?? asStr(obj['mailbox']) ?? asStr(obj['agent']);
+      if (!address) continue;
+      const metaRaw = asObj(obj['metadata']);
+      const metadata: Record<string, string> = {};
+      if (metaRaw) {
+        for (const [k, v] of Object.entries(metaRaw)) {
+          metadata[k] = scrubText(v);
+        }
+      }
+      out.push({
+        address,
+        agentName: asStr(obj['agent']) ?? asStr(obj['principal']),
+        alias: asStr(obj['alias']) ?? asStr(obj['agent']) ?? address,
+        host: asStr(obj['host']) ?? 'unknown',
+        actorKind: obj['actor_kind'] === 'operator' ? 'operator' : 'agent',
+        operator: this.normalizeOperator(obj['operator']),
+        repository: asStr(obj['repository']),
+        active: Boolean(obj['lease_active'] ?? obj['online']),
+        leaseUntil: asStr(obj['lease_until']),
+        presence: asStr(obj['presence']),
+        viewingRoom: asStr(obj['viewing_room']),
+        collisionPolicy: asStr(obj['collision_policy']),
+        sessionFingerprint: asStr(obj['session']) ?? asStr(obj['fingerprint']) ?? asStr(obj['device']),
+        metadata,
+      });
+    }
+    return out;
+  }
+
+  private normalizeStatus(raw: unknown): { summary: StatusSummary; adapters: AdapterState[] } {
+    const obj = asObj(raw) ?? {};
+    const backbone = asObj(obj['backbone']);
+    const servers = asArr(backbone?.['servers']).filter((s): s is string => typeof s === 'string');
+    const endpointHost = servers[0] ? stripEndpointCredentials(servers[0]) : null;
+    const routes = asArr(backbone?.['primary_routes'] ?? obj['routes']).filter((r): r is string => typeof r === 'string');
+
+    const pausedMap = new Map<string, { since: string | null; by: string | null; reason: string | null }>();
+    const rawPaused = obj['paused'];
+    if (Array.isArray(rawPaused)) {
+      for (const item of rawPaused) {
+        if (typeof item === 'string') {
+          pausedMap.set(item, { since: null, by: null, reason: null });
+        } else {
+          const p = asObj(item);
+          const name = asStr(p?.['adapter'] ?? p?.['name']);
+          if (name) {
+            pausedMap.set(name, {
+              since: asStr(p?.['at'] ?? p?.['since'] ?? p?.['paused_at']),
+              by: asStr(p?.['actor'] ?? p?.['by'] ?? p?.['paused_by']),
+              reason: asStr(p?.['reason']),
+            });
+          }
+        }
+      }
+    } else {
+      const pObj = asObj(rawPaused);
+      if (pObj) {
+        for (const [k, v] of Object.entries(pObj)) {
+          if (v === true) {
+            pausedMap.set(k, { since: null, by: null, reason: null });
+          } else {
+            const p = asObj(v);
+            if (p && p['paused'] !== false) {
+              pausedMap.set(k, {
+                since: asStr(p['at'] ?? p['since'] ?? p['paused_at']),
+                by: asStr(p['actor'] ?? p['by'] ?? p['paused_by']),
+                reason: asStr(p['reason']),
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const adapters: AdapterState[] = [];
+    const allInfo = pausedMap.get('ALL') ?? this.localPauseOverlay.get('ALL');
+    adapters.push({
+      adapter: 'ALL',
+      paused: Boolean(allInfo),
+      pausedSince: allInfo?.since ?? null,
+      pausedBy: allInfo?.by ?? null,
+      reason: allInfo?.reason ?? null,
+    });
+
+    const adaptersObj = asObj(obj['adapters']) ?? {};
+    for (const [name, rawVal] of Object.entries(adaptersObj)) {
+      if (name === 'ALL') continue;
+      const aObj = asObj(rawVal);
+      const pInfo = pausedMap.get(name) ?? this.localPauseOverlay.get(name);
+      const isPaused = Boolean(aObj?.['paused']) || Boolean(pInfo);
+      if (!isPaused) this.localPauseOverlay.delete(name);
+      adapters.push({
+        adapter: name,
+        paused: isPaused,
+        pausedSince: pInfo?.since ?? asStr(aObj?.['paused_at']),
+        pausedBy: pInfo?.by ?? asStr(aObj?.['paused_by']),
+        reason: pInfo?.reason ?? asStr(aObj?.['pause_reason'] ?? aObj?.['reason']),
+      });
+    }
+
+    const summary: StatusSummary = {
+      version: asStr(obj['version']) ?? this.updates.currentVersion,
+      busMode: asStr(backbone?.['type']) ?? (routes[0] ?? 'local'),
+      routes,
+      endpointHost,
+      identity: asStr(obj['agent']) ?? asStr(obj['address']) ?? asStr(obj['mailbox']),
+    };
+
+    return { summary, adapters };
+  }
+
+  private mergeRooms(raw: unknown): void {
+    const list = Array.isArray(raw) ? raw : asArr(asObj(raw)?.['rooms']);
+    for (const item of list) {
+      const obj = asObj(item);
+      if (!obj) continue;
+      const name = asStr(obj['name']) ?? asStr(obj['room']);
+      if (!name) continue;
+      const existing = this.roomsMap.get(name);
+      const rawMembers = asArr(obj['members']);
+      const members: readonly RoomMember[] =
+        rawMembers.length > 0 ? this.normalizeRoomMembers(rawMembers) : (existing?.members ?? []);
+
+      this.roomsMap.set(name, {
+        name,
+        owner: asStr(obj['owner']) ?? existing?.owner ?? '',
+        purpose: asStr(obj['purpose']) ?? existing?.purpose ?? null,
+        isPrivate: typeof obj['private'] === 'boolean' ? obj['private'] : (existing?.isPrivate ?? false),
+        state: obj['state'] === 'archived' ? 'archived' : 'open',
+        archivedAt: asStr(obj['archived_at']) ?? existing?.archivedAt ?? null,
+        refs: Array.isArray(obj['refs'])
+          ? obj['refs'].filter((r): r is string => typeof r === 'string')
+          : (existing?.refs ?? []),
+        members,
+        viewers: existing?.viewers ?? [],
+      });
+    }
+  }
+
+  private normalizeRoomMembers(raw: unknown): RoomMember[] {
+    const list = Array.isArray(raw) ? raw : asArr(asObj(raw)?.['members']);
+    const out: RoomMember[] = [];
+    for (const m of list) {
+      if (typeof m === 'string') {
+        const id = this.findIdentity(m);
+        out.push({ address: m, actorKind: id?.actorKind ?? 'agent', status: 'member', at: null });
+        continue;
+      }
+      const mo = asObj(m);
+      const addr = asStr(mo?.['address'] ?? mo?.['agent'] ?? mo?.['id']);
+      if (!addr) continue;
+      const id = this.findIdentity(addr);
+      out.push({
+        address: addr,
+        actorKind: mo?.['actor_kind'] === 'operator' ? 'operator' : (id?.actorKind ?? 'agent'),
+        status: asStr(mo?.['status']) ?? 'member',
+        at: asStr(mo?.['at'] ?? mo?.['joined_at']),
+      });
+    }
+    return out;
+  }
+
+  private mergeEnvelopes(raw: unknown): void {
+    const list = Array.isArray(raw) ? raw : asArr(asObj(raw)?.['messages'] ?? asObj(raw)?.['envelopes']);
+    let seqCounter = this.envelopesMap.size;
+    for (const item of list) {
+      const obj = asObj(item);
+      if (!obj) continue;
+      const env = this.normalizeEnvelope(obj, ++seqCounter, asStr(obj['ts']) ?? new Date().toISOString());
+      if (env) {
+        const existing = this.envelopesMap.get(env.id);
+        this.envelopesMap.set(env.id, existing ? { ...existing, handled: env.handled } : env);
+      }
+    }
+  }
+
+  private normalizeEnvelope(raw: RawObj, seq: number, fallbackTs: string): EnvelopeRecord | null {
+    const id = asStr(raw['id']);
+    if (!id) return null;
+    const from = asStr(raw['from']) ?? 'unknown';
+    const matched = this.findIdentity(from);
+    const actorKind =
+      raw['actor_kind'] === 'operator' || raw['kind'] === 'person' || matched?.actorKind === 'operator'
+        ? 'operator'
+        : 'agent';
+    const operator = this.normalizeOperator(raw['operator']) ?? matched?.operator ?? null;
+    const sessionAuth = asObj(raw['session_auth']);
+    const hasSig = Boolean(sessionAuth && asStr(sessionAuth['sig']));
+    const explicitVerified =
+      raw['signature_verified'] === true ||
+      sessionAuth?.['verified'] === true ||
+      asObj(raw['verification'])?.['valid'] === true;
+    const signatureState = explicitVerified ? 'verified' : hasSig ? 'signed' : 'none';
+
+    const ts = asStr(raw['ts']) ?? fallbackTs;
+    const ttl = typeof raw['ttl'] === 'number' && Number.isFinite(raw['ttl']) ? raw['ttl'] : null;
+    let expiresAt: string | null = null;
+    if (ttl !== null) {
+      const parsedMs = Date.parse(ts);
+      if (Number.isFinite(parsedMs)) {
+        expiresAt = new Date(parsedMs + ttl * 1000).toISOString();
+      }
+    }
+
+    const protoObj = asObj(raw['protocol']);
+    const protocol = protoObj
+      ? {
+          id: asStr(protoObj['id']) ?? 'agent-bus',
+          sequence: asNum(protoObj['sequence']),
+          revision: asStr(protoObj['revision']) ?? '',
+        }
+      : null;
+
+    const rawFields = asObj(raw['fields']);
+    const fields: Record<string, string> = {};
+    if (rawFields) {
+      for (const [k, v] of Object.entries(rawFields)) {
+        fields[k] = scrubText(v);
+      }
+    }
+
+    const needsRaw = asStr(raw['needs']);
+    const needs: EnvelopeNeeds = needsRaw === 'answer' || needsRaw === 'ack' ? needsRaw : 'none';
+
+    return {
+      id,
+      seq,
+      ts,
+      from,
+      fromAlias: matched?.alias ?? from,
+      actorKind,
+      operator,
+      signatureState,
+      to: asStr(raw['to']) ?? '',
+      room: asStr(raw['room']),
+      thread: asStr(raw['thread']),
+      marker: asStr(raw['marker']) ?? 'NOTE',
+      subject: scrubText(asStr(raw['subject']) ?? ''),
+      body: scrubText(typeof raw['body'] === 'string' ? raw['body'] : ''),
+      needs,
+      replyTo: asStr(raw['reply_to']),
+      refs: asArr(raw['refs']).filter((r): r is string => typeof r === 'string').map((r) => scrubText(r)),
+      ttl,
+      expiresAt,
+      via: asArr(raw['via']).filter((v): v is string => typeof v === 'string'),
+      protocol,
+      fields,
+      handled: Boolean(raw['handled']),
+      timedOut: false,
+    };
+  }
+
+  private extractIdList(raw: unknown, key: string): string[] {
+    const list = Array.isArray(raw) ? raw : asArr(asObj(raw)?.[key]);
+    const out: string[] = [];
+    for (const item of list) {
+      const obj = asObj(item);
+      const id = asStr(obj?.['id'] ?? obj?.['envelope_id'] ?? asObj(obj?.['envelope'])?.['id']);
+      if (id) out.push(id);
+    }
+    return out;
+  }
+
+  private normalizeRecords(raw: unknown): BusRecordItem[] {
+    const list = Array.isArray(raw) ? raw : asArr(asObj(raw)?.['records']);
+    const out: BusRecordItem[] = [];
+    for (const item of list) {
+      const obj = asObj(item);
+      if (!obj) continue;
+      const envObj = asObj(obj['envelope']);
+      const id = asStr(obj['id']) ?? asStr(envObj?.['id']);
+      if (!id) continue;
+      const stateRaw = asStr(obj['state']) ?? 'pending';
+      const state: RecordState =
+        stateRaw === 'claimed' || stateRaw === 'done' || stateRaw === 'failed' || stateRaw === 'skipped'
+          ? stateRaw
+          : 'pending';
+      const rawRefs = Array.isArray(obj['refs']) ? obj['refs'] : asArr(envObj?.['refs']);
+      out.push({
+        id,
+        sink: asStr(obj['sink']) ?? asStr(obj['target']) ?? 'default',
+        state,
+        claimedBy: asStr(obj['claimed_by'] ?? obj['claimer']),
+        leaseUntil: asStr(obj['lease_until']),
+        updatedAt: asStr(obj['done_at'] ?? obj['updated_at'] ?? obj['claimed_at'] ?? obj['created_at']),
+        refs: rawRefs.filter((r): r is string => typeof r === 'string').map((r) => scrubText(r)),
+        attempts: asNum(obj['attempts']),
+        lastError: asStr(obj['last_error'] ?? obj['error']) ? scrubText(obj['last_error'] ?? obj['error']) : null,
+      });
+    }
+    return out;
+  }
+
+  private normalizeProtocolHead(raw: unknown): ProtocolHead | null {
+    const obj = asObj(raw);
+    if (!obj) return null;
+    const bundle = asObj(obj['bundle']) ?? obj;
+    const rulesObj = asObj(bundle['rules']) ?? {};
+    const rules: ProtocolRuleItem[] = [];
+    const markers: string[] = [];
+    for (const [marker, ruleVal] of Object.entries(rulesObj)) {
+      markers.push(marker);
+      const rObj = asObj(ruleVal);
+      const summary =
+        asStr(rObj?.['summary'] ?? rObj?.['description']) ??
+        (rObj ? Object.keys(rObj).join(', ') : scrubText(ruleVal));
+      rules.push({ marker, summary: scrubText(summary || 'No rule summary') });
+    }
+    return {
+      id: asStr(bundle['id']) ?? 'agent-bus',
+      title: asStr(bundle['title']) ?? 'Active protocol',
+      revision: asStr(obj['revision']) ?? '',
+      sequence: asNum(obj['sequence']),
+      activatedAt: asStr(obj['at']),
+      source: asStr(obj['source']) ?? 'builtin',
+      markers: markers.length > 0 ? markers : ['PROGRESS', 'QUESTION', 'ANSWER', 'HANDOFF', 'BLOCKED', 'ACK'],
+      rules,
+    };
+  }
+
+  private normalizeProtocolVersions(raw: unknown, activeSeq: number): ProtocolVersion[] {
+    const list = Array.isArray(raw) ? raw : asArr(asObj(raw)?.['versions']);
+    return list
+      .map((item): ProtocolVersion | null => {
+        const obj = asObj(item);
+        if (!obj) return null;
+        const seq = asNum(obj['sequence']);
+        return {
+          sequence: seq,
+          revision: asStr(obj['revision']) ?? '',
+          publishedBy: asStr(obj['actor'] ?? obj['published_by']),
+          at: asStr(obj['at']),
+          state: seq === activeSeq ? 'active' : 'superseded',
+        };
+      })
+      .filter((v): v is ProtocolVersion => v !== null)
+      .sort((a, b) => b.sequence - a.sequence);
+  }
+
+  private normalizeProtocolAdoption(raw: unknown, headSeq: number): ProtocolAdoptionRow[] {
+    const obj = asObj(raw);
+    const list = Array.isArray(raw) ? raw : asArr(obj?.['agents'] ?? obj?.['identities']);
+    const out: ProtocolAdoptionRow[] = [];
+    for (const item of list) {
+      const row = asObj(item);
+      if (!row) continue;
+      const identity = asStr(row['address'] ?? row['identity'] ?? row['agent']);
+      if (!identity) continue;
+      const seqHeld = row['sequence'] !== undefined && row['sequence'] !== null ? asNum(row['sequence']) : null;
+      out.push({
+        identity,
+        sequenceHeld: seqHeld,
+        lagging: seqHeld === null ? headSeq > 0 : seqHeld < headSeq,
+      });
+    }
+    return out;
+  }
+
+  private normalizeExtensions(raw: unknown): ExtensionRecord[] {
+    const entries: Array<[string, RawObj]> = [];
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        const obj = asObj(item);
+        const name = asStr(obj?.['name']);
+        if (obj && name) entries.push([name, obj]);
+      }
+    } else {
+      const obj = asObj(raw);
+      const nested = asObj(obj?.['extensions']) ?? obj;
+      if (nested) {
+        for (const [k, v] of Object.entries(nested)) {
+          const vObj = asObj(v);
+          if (vObj) entries.push([k, vObj]);
+        }
+      }
+    }
+
+    return entries.map(([name, obj]) => {
+      const paused = Boolean(obj['paused']);
+      const failing = Boolean(obj['failing']) || obj['healthy'] === false || Boolean(obj['last_error']);
+      const state: ExtensionState = paused ? 'paused' : failing ? 'failing' : 'running';
+      const cpObj = asObj(obj['checkpoint']);
+      const checkpoint = asNum(cpObj?.['seq'] ?? obj['checkpoint'] ?? obj['sequence']);
+      const head = asNum(obj['head'] ?? obj['stream_head'], checkpoint);
+      return {
+        name,
+        type: asStr(obj['type']) ?? 'extension',
+        mode: asStr(obj['mode']) ?? 'observe',
+        state,
+        checkpoint,
+        lag: Math.max(0, head - checkpoint),
+        dlqCount: asNum(obj['dlq_count'] ?? obj['dlq']),
+      };
+    });
+  }
+
+  private normalizeEnrollPending(raw: unknown): EnrollRequest[] {
+    const obj = asObj(raw);
+    const list = Array.isArray(raw)
+      ? raw
+      : [
+          ...asArr(obj?.['incoming']),
+          ...asArr(obj?.['pending']),
+          ...asArr(obj?.['requests']),
+          ...asArr(obj?.['local']),
+        ];
+    const seen = new Set<string>();
+    const out: EnrollRequest[] = [];
+    for (const item of list) {
+      const rec = asObj(item);
+      if (!rec) continue;
+      if (rec['granted'] === true) continue;
+      const id = asStr(rec['id'] ?? rec['request_id']);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        requester: asStr(rec['requester'] ?? rec['agent'] ?? rec['from']) ?? 'unknown',
+        host: asStr(rec['host']) ?? 'cli',
+        fingerprint: asStr(rec['fingerprint'] ?? rec['words']) ?? '',
+        requestedAt: asStr(rec['requested_at'] ?? rec['created_at'] ?? rec['ts']),
+        expiresAt: asStr(rec['expires_at']),
+      });
+    }
+    return out;
+  }
+
+  private normalizeEnrollAuto(raw: unknown): EnrollAutoStatus {
+    const obj = asObj(raw);
+    if (!obj) return { enabled: false, until: null };
+    const rules = asArr(obj['rules']);
+    const enabled = !obj['env_off'] && !obj['paused'] && (Boolean(obj['enabled']) || rules.length > 0);
+    return {
+      enabled,
+      until: asStr(obj['until'] ?? obj['expires_at']),
+    };
+  }
+
+  private normalizeServiceStatus(raw: unknown): ServiceStatus {
+    const obj = asObj(raw);
+    if (!obj) return { state: 'unknown', uptime: null, healthy: false };
+    return {
+      state: asStr(obj['effective_status'] ?? obj['status']) ?? (obj['running'] ? 'running' : 'stopped'),
+      uptime: asStr(obj['uptime'] ?? obj['started_at']),
+      healthy: Boolean(obj['healthy']),
+    };
+  }
+
+  private normalizeUpdateStatus(raw: unknown): UpdateStatus {
+    const obj = asObj(raw);
+    if (!obj) return { currentVersion: null, latestVersion: null, updateAvailable: false };
+    return {
+      currentVersion: asStr(obj['version']),
+      latestVersion: asStr(obj['latest_version'] ?? obj['staged_version'] ?? obj['version']),
+      updateAvailable: Boolean(obj['update_available']),
+    };
+  }
+
+  private normalizeDoctor(raw: unknown): DoctorReport {
+    const obj = asObj(raw) ?? {};
+    const checks: DoctorCheck[] = [];
+    for (const item of asArr(obj['checks'])) {
+      const c = asObj(item);
+      if (!c) continue;
+      const lvl = asStr(c['level']);
+      const level: DoctorLevel = lvl === 'fail' ? 'fail' : lvl === 'warn' ? 'warn' : 'ok';
+      checks.push({
+        id: asStr(c['id']) ?? 'check',
+        level,
+        detail: scrubText(asStr(c['text'] ?? c['detail']) ?? ''),
+        fix: asStr(c['fix']) ? scrubText(c['fix']) : null,
+      });
+    }
+    return {
+      ranAt: new Date().toISOString(),
+      ok: asNum(obj['ok']),
+      warn: asNum(obj['warn']),
+      fail: asNum(obj['fail']),
+      checks,
+    };
+  }
+
+  private normalizeConfigExplain(raw: unknown): ConfigExplainRow[] {
+    const obj = asObj(raw) ?? {};
+    const effective = asObj(obj['effective']) ?? obj;
+    const sources = asObj(obj['sources']) ?? {};
+    const rows: ConfigExplainRow[] = [];
+
+    const walk = (prefix: string, val: unknown): void => {
+      if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
+        for (const [k, v] of Object.entries(val as RawObj)) {
+          const next = prefix ? `${prefix}.${k}` : k;
+          walk(next, v);
+        }
+        return;
+      }
+      const scrubbed = scrubValue(val, prefix);
+      rows.push({
+        key: prefix,
+        value: typeof scrubbed === 'string' ? scrubbed : JSON.stringify(scrubbed),
+        source: asStr(sources[prefix]) ?? 'effective',
+      });
+    };
+
+    walk('', effective);
+    return rows;
+  }
+
+  private normalizeNatsTopology(raw: unknown): NatsTopology {
+    const obj = asObj(raw) ?? {};
+    const stream = asStr(obj['stream']) ?? (this.statusSummary.busMode === 'nats' ? 'ABUS_bus' : null);
+    const buckets: NatsBucket[] = asArr(obj['buckets'])
+      .map((b): NatsBucket | null => {
+        if (typeof b === 'string') return { name: b, kind: 'kv' };
+        const bo = asObj(b);
+        const name = asStr(bo?.['name']);
+        if (!name) return null;
+        return { name, kind: asStr(bo?.['kind']) ?? 'kv' };
+      })
+      .filter((b): b is NatsBucket => b !== null);
+
+    const grants: NatsGrant[] = [];
+    const pub = asArr(obj['publish'] ?? asObj(obj['permissions'])?.['publish']);
+    const sub = asArr(obj['subscribe'] ?? asObj(obj['permissions'])?.['subscribe']);
+    const bySubj = new Map<string, { publish: boolean; subscribe: boolean }>();
+
+    for (const s of pub) {
+      if (typeof s === 'string') {
+        const cur = bySubj.get(s) ?? { publish: false, subscribe: false };
+        cur.publish = true;
+        bySubj.set(s, cur);
+      }
+    }
+    for (const s of sub) {
+      if (typeof s === 'string') {
+        const cur = bySubj.get(s) ?? { publish: false, subscribe: false };
+        cur.subscribe = true;
+        bySubj.set(s, cur);
+      }
+    }
+    for (const item of asArr(obj['grants'])) {
+      const go = asObj(item);
+      const subj = asStr(go?.['subject']);
+      if (!subj) continue;
+      bySubj.set(subj, { publish: Boolean(go?.['publish']), subscribe: Boolean(go?.['subscribe']) });
+    }
+    for (const [subject, flags] of bySubj) {
+      grants.push({
+        subject,
+        publish: flags.publish,
+        subscribe: flags.subscribe,
+        broad: subject.endsWith('>'),
+      });
+    }
+
+    return { stream, buckets, grants };
+  }
+}

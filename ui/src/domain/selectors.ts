@@ -1,0 +1,344 @@
+import type {
+  AdapterState,
+  AppRoute,
+  EnvelopeRecord,
+  IdentityRecord,
+  NavTab,
+  OperatorAttribution,
+  PriorityClass,
+  RoomRecord,
+  SelectionTarget,
+  TraceScope,
+  UiSnapshot,
+} from './types';
+
+const CONTROL_MARKERS = new Set([
+  'BLOCKED',
+  'TIMEOUT',
+  'ROOM-ARCHIVED',
+  'PROTOCOL-BARRIER',
+  'ENROLL-REQUEST',
+  'ENROLL-GRANT',
+]);
+
+const ACTIONABLE_MARKERS = new Set([
+  'QUESTION',
+  'HANDOFF',
+  'INVITE',
+  'DO',
+  'ASK',
+  'TRIAGE-PROPOSAL',
+  'TRIAGE-DECISION',
+  'VERIFY-REQUEST',
+]);
+
+const VALID_TABS: readonly NavTab[] = [
+  'trace',
+  'peers',
+  'records',
+  'protocol',
+  'extensions',
+  'enrollment',
+  'health',
+];
+
+export function priorityOf(env: Pick<EnvelopeRecord, 'marker' | 'needs' | 'timedOut'>): PriorityClass {
+  if (env.timedOut || CONTROL_MARKERS.has(env.marker)) return 'control';
+  if (env.needs !== 'none' || ACTIONABLE_MARKERS.has(env.marker)) return 'actionable';
+  return 'info';
+}
+
+export function isLagging(sequenceHeld: number | null, headSequence: number): boolean {
+  if (headSequence <= 0) return false;
+  return sequenceHeld === null || sequenceHeld < headSequence;
+}
+
+export function unreadPriorityCount(envelopes: readonly EnvelopeRecord[]): number {
+  let count = 0;
+  for (const env of envelopes) {
+    if (!env.handled && priorityOf(env) !== 'info') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function unreadRoomCount(envelopes: readonly EnvelopeRecord[], roomName: string): number {
+  let count = 0;
+  for (const env of envelopes) {
+    if (env.room === roomName && !env.handled) count += 1;
+  }
+  return count;
+}
+
+export function totalExtensionDlq(snapshot: UiSnapshot | null): number {
+  if (!snapshot) return 0;
+  return snapshot.extensions.reduce((sum, ext) => sum + ext.dlqCount, 0);
+}
+
+export interface ActorDisplayInput {
+  readonly address: string;
+  readonly actorKind: 'operator' | 'agent';
+  readonly operator?: OperatorAttribution | null;
+  readonly alias?: string | null;
+  readonly agentName?: string | null;
+}
+
+export function baseActorLabel(input: ActorDisplayInput): string {
+  if (input.actorKind === 'operator' && input.operator?.handle) {
+    return `@${input.operator.handle}`;
+  }
+  const alias = input.alias?.trim();
+  if (alias && alias !== input.address) return alias;
+  const agent = input.agentName?.trim();
+  if (agent) return agent;
+  return alias || input.address;
+}
+
+/**
+ * G3: Build collision-aware display labels for any visible set of actors.
+ * Operators render as @handle; agents render as alias > agentName > address.
+ * A 4-char suffix from the address is appended ONLY when two visible actors
+ * share the same base label.
+ */
+export function buildActorDisplayMap(
+  actors: readonly ActorDisplayInput[],
+): ReadonlyMap<string, string> {
+  const uniqueByAddr = new Map<string, ActorDisplayInput>();
+  for (const a of actors) {
+    if (!uniqueByAddr.has(a.address)) uniqueByAddr.set(a.address, a);
+  }
+  const labelCounts = new Map<string, number>();
+  for (const a of uniqueByAddr.values()) {
+    const base = baseActorLabel(a);
+    labelCounts.set(base, (labelCounts.get(base) ?? 0) + 1);
+  }
+  const out = new Map<string, string>();
+  for (const [addr, a] of uniqueByAddr) {
+    const base = baseActorLabel(a);
+    const collided = (labelCounts.get(base) ?? 0) > 1;
+    if (collided && addr.length >= 4) {
+      out.set(addr, `${base} ${addr.slice(-4)}`);
+    } else {
+      out.set(addr, base);
+    }
+  }
+  return out;
+}
+
+export function formatPeerFacts(identity: IdentityRecord | null): string | null {
+  if (!identity) return null;
+  const who =
+    identity.actorKind === 'operator' && identity.operator
+      ? `operator @${identity.operator.handle}`
+      : identity.actorKind;
+  if (identity.active) {
+    const until = formatAbsoluteTime(identity.leaseUntil);
+    return until ? `${who}, lease active until ${until}` : `${who}, lease active`;
+  }
+  return `${who}, lease expired`;
+}
+
+export function directPeers(
+  envelopes: readonly EnvelopeRecord[],
+  identities: readonly IdentityRecord[] = [],
+): readonly { readonly peer: string; readonly label: string; readonly unread: number }[] {
+  const idByAddr = new Map(identities.map((i) => [i.address, i]));
+  const counts = new Map<string, { input: ActorDisplayInput; unread: number }>();
+
+  for (const env of envelopes) {
+    if (env.room) continue;
+    const addr = env.from;
+    const matched = idByAddr.get(addr);
+    const existing = counts.get(addr);
+    if (existing) {
+      existing.unread += env.handled ? 0 : 1;
+    } else {
+      counts.set(addr, {
+        input: {
+          address: addr,
+          actorKind: matched?.actorKind ?? env.actorKind,
+          operator: matched?.operator ?? env.operator,
+          alias: matched?.alias ?? env.fromAlias,
+          agentName: matched?.agentName ?? null,
+        },
+        unread: env.handled ? 0 : 1,
+      });
+    }
+  }
+
+  const inputs = [...counts.values()].map((v) => v.input);
+  const labels = buildActorDisplayMap(inputs);
+
+  return [...counts.entries()]
+    .map(([peer, info]) => ({
+      peer,
+      label: labels.get(peer) ?? peer,
+      unread: info.unread,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+export function filterEnvelopesByScope(
+  envelopes: readonly EnvelopeRecord[],
+  scope: TraceScope,
+  openRequestIds: readonly string[],
+  timeoutIds: readonly string[],
+): readonly EnvelopeRecord[] {
+  if (scope.kind === 'inbox') {
+    return envelopes;
+  }
+  if (scope.kind === 'requests') {
+    const set = new Set(openRequestIds);
+    return envelopes.filter((e) => set.has(e.id) || (e.needs === 'answer' && !e.handled));
+  }
+  if (scope.kind === 'timeouts') {
+    const set = new Set(timeoutIds);
+    return envelopes.filter((e) => e.timedOut || set.has(e.id));
+  }
+  if (scope.kind === 'room') {
+    return envelopes.filter((e) => e.room === scope.name);
+  }
+  return envelopes.filter((e) => !e.room && (e.from === scope.peer || e.fromAlias === scope.peer || e.to === scope.peer));
+}
+
+export function formatAbsoluteTime(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function canOperatorAck(
+  env: Pick<EnvelopeRecord, 'to' | 'room' | 'handled'>,
+  actingOperator: { readonly handle: string } | null,
+  selfIdentityAddress: string | null,
+): boolean {
+  if (env.handled || !actingOperator) return false;
+  if (env.room) return false;
+  const target = env.to.trim().toLowerCase();
+  const handle = actingOperator.handle.trim().toLowerCase();
+  if (!target) return false;
+  if (target === handle || target === `@${handle}` || target.startsWith(`${handle}-`)) return true;
+  if (selfIdentityAddress && target === selfIdentityAddress.toLowerCase()) return true;
+  return false;
+}
+
+export function middleTruncate(value: string, max = 18): string {
+  if (value.length <= max || max < 8) return value;
+  const keep = Math.floor((max - 1) / 2);
+  return `${value.slice(0, keep)}…${value.slice(value.length - keep)}`;
+}
+
+export function formatRoomPresence(room: RoomRecord): string {
+  const members = room.members.length;
+  const memberWord = members === 1 ? 'member' : 'members';
+  const opViewers = room.viewers.filter((v) => v.actorKind === 'operator').length;
+  if (opViewers > 0) {
+    const opWord = opViewers === 1 ? 'operator' : 'operators';
+    return `${members} ${memberWord}, ${opViewers} ${opWord} viewing`;
+  }
+  const allViewers = room.viewers.length;
+  if (allViewers > 0) {
+    const vWord = allViewers === 1 ? 'viewer' : 'viewers';
+    return `${members} ${memberWord}, ${allViewers} ${vWord}`;
+  }
+  return `${members} ${memberWord}`;
+}
+
+export function activePausedAdapters(adapters: readonly AdapterState[]): readonly AdapterState[] {
+  return adapters.filter((a) => a.paused);
+}
+
+export function parseSelectionParam(raw: string | null | undefined): SelectionTarget | null {
+  if (!raw) return null;
+  const idx = raw.indexOf(':');
+  if (idx <= 0 || idx >= raw.length - 1) return null;
+  const kind = raw.slice(0, idx);
+  const val = raw.slice(idx + 1);
+  if (kind === 'env') return { kind: 'env', id: val };
+  if (kind === 'room') return { kind: 'room', name: val };
+  if (kind === 'peer') return { kind: 'peer', address: val };
+  if (kind === 'record') return { kind: 'record', id: val };
+  if (kind === 'extension') return { kind: 'extension', name: val };
+  if (kind === 'enroll') return { kind: 'enroll', id: val };
+  return null;
+}
+
+export function serializeSelectionParam(sel: SelectionTarget | null): string | null {
+  if (!sel) return null;
+  switch (sel.kind) {
+    case 'env':
+      return `env:${sel.id}`;
+    case 'room':
+      return `room:${sel.name}`;
+    case 'peer':
+      return `peer:${sel.address}`;
+    case 'record':
+      return `record:${sel.id}`;
+    case 'extension':
+      return `extension:${sel.name}`;
+    case 'enroll':
+      return `enroll:${sel.id}`;
+  }
+}
+
+export function parseHashRoute(hash: string): AppRoute {
+  const cleaned = hash.replace(/^#\/?/, '');
+  const [pathPart = '', queryPart = ''] = cleaned.split('?');
+  const segments = pathPart.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+
+  const first = segments[0] ?? 'trace';
+  const tab: NavTab = (VALID_TABS as readonly string[]).includes(first) ? (first as NavTab) : 'trace';
+
+  let trace: TraceScope = { kind: 'inbox' };
+  if (tab === 'trace') {
+    const sub = segments[1];
+    const target = segments[2];
+    if (sub === 'room' && target) {
+      trace = { kind: 'room', name: target };
+    } else if (sub === 'direct' && target) {
+      trace = { kind: 'direct', peer: target };
+    } else if (sub === 'requests') {
+      trace = { kind: 'requests' };
+    } else if (sub === 'timeouts') {
+      trace = { kind: 'timeouts' };
+    }
+  }
+
+  const search = new URLSearchParams(queryPart);
+  const selection = parseSelectionParam(search.get('sel'));
+  const params: Record<string, string> = {};
+  for (const [k, v] of search.entries()) {
+    if (k !== 'sel' && v !== '') params[k] = v;
+  }
+
+  return { tab, trace, selection, params };
+}
+
+export function buildHashRoute(route: AppRoute): string {
+  let path = `#/${route.tab}`;
+  if (route.tab === 'trace') {
+    if (route.trace.kind === 'room') {
+      path = `#/trace/room/${encodeURIComponent(route.trace.name)}`;
+    } else if (route.trace.kind === 'direct') {
+      path = `#/trace/direct/${encodeURIComponent(route.trace.peer)}`;
+    } else if (route.trace.kind === 'requests') {
+      path = '#/trace/requests';
+    } else if (route.trace.kind === 'timeouts') {
+      path = '#/trace/timeouts';
+    }
+  }
+
+  const search = new URLSearchParams();
+  for (const [k, v] of Object.entries(route.params)) {
+    if (v !== '') search.set(k, v);
+  }
+  const selStr = serializeSelectionParam(route.selection);
+  if (selStr) search.set('sel', selStr);
+
+  const qs = search.toString();
+  return qs ? `${path}?${qs}` : path;
+}
