@@ -5,7 +5,7 @@ project_name: agent-bus
 before:
   hooks:
     - go mod verify
-    - node scripts/build-release-manifest.mjs --version "{{ .Version }}" --out dist/release-manifest.json
+    - node scripts/build-release-manifest.mjs --version "{{ .Version }}" --out /tmp/agent-bus-release/release-manifest.json
 
 builds:
   - id: agent-bus
@@ -26,9 +26,9 @@ builds:
       - -s -w
       - -X github.com/ryanhelms/agent-bus/internal/version.Version={{ .Version }}
       - -X github.com/ryanhelms/agent-bus/internal/version.Commit={{ .Commit }}
-      - -X github.com/ryanhelms/agent-bus/internal/version.Channel={{ .Env.AGENT_BUS_CHANNEL | default "stable" }}
-      - -X github.com/ryanhelms/agent-bus/internal/version.WireVersion={{ .Env.AGENT_BUS_WIRE_VERSION | default "1.4.0" }}
-      - -X github.com/ryanhelms/agent-bus/internal/version.MinPluginVersion={{ .Env.AGENT_BUS_MIN_PLUGIN_VERSION | default "2.0.0" }}
+      - -X github.com/ryanhelms/agent-bus/internal/version.Channel={{ if index .Env "AGENT_BUS_CHANNEL" }}{{ index .Env "AGENT_BUS_CHANNEL" }}{{ else }}stable{{ end }}
+      - -X github.com/ryanhelms/agent-bus/internal/version.WireVersion={{ if index .Env "AGENT_BUS_WIRE_VERSION" }}{{ index .Env "AGENT_BUS_WIRE_VERSION" }}{{ else }}1.4.0{{ end }}
+      - -X github.com/ryanhelms/agent-bus/internal/version.MinPluginVersion={{ if index .Env "AGENT_BUS_MIN_PLUGIN_VERSION" }}{{ index .Env "AGENT_BUS_MIN_PLUGIN_VERSION" }}{{ else }}2.0.0{{ end }}
 
 archives:
   - id: agent-bus
@@ -49,7 +49,7 @@ checksum:
   name_template: "checksums.txt"
   algorithm: sha256
   extra_files:
-    - glob: dist/release-manifest.json
+    - glob: /tmp/agent-bus-release/release-manifest.json
 
 signs:
   - id: ed25519
@@ -68,7 +68,7 @@ release:
     owner: ryanhelms
     name: agent-bus
   extra_files:
-    - glob: dist/release-manifest.json
+    - glob: /tmp/agent-bus-release/release-manifest.json
 
 dockers:
   - image_templates:

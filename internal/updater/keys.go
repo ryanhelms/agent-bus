@@ -16,7 +16,7 @@ import (
 // DefaultReleasePublicKeyPEM embeds the canonical release verification public key (SPKI PEM).
 // Operators/CI sign checksums.txt externally with the matching offline private signing key.
 const DefaultReleasePublicKeyPEM = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAoHVsj3o/EIqfdu4HbT0WbdU8yDYMkUOmtSnKWJ/cP6g=
+MCowBQYDK2VwAyEAt9sgr3jR63X+eQRyjKBRCo+WuJ00eKG3Ty1Tj1ZoE40=
 -----END PUBLIC KEY-----
 `
 

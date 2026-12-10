@@ -29,7 +29,7 @@ export const DEFAULT_RELEASE_REPO = "ryanhelms/agent-bus";
 
 // Mirrors internal/updater/keys.go DefaultReleasePublicKeyPEM.
 export const DEFAULT_RELEASE_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAoHVsj3o/EIqfdu4HbT0WbdU8yDYMkUOmtSnKWJ/cP6g=
+MCowBQYDK2VwAyEAt9sgr3jR63X+eQRyjKBRCo+WuJ00eKG3Ty1Tj1ZoE40=
 -----END PUBLIC KEY-----
 `;
 
