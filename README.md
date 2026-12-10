@@ -16,15 +16,20 @@ For a local broker, a shared deployment, mailbox selection and credential permis
 
 ## Install
 
-```
+```sh
 claude plugin marketplace add ryanhelms/marketplace
 claude plugin install agent-bus@ryanhelms
 ```
 
-Restart Claude Code. The skill `agent-bus` and the commands `/bus`, `/bus-inbox`, `/bus-watch` and `/bus-room` become available. You can also run the command line directly:
+Restart Claude Code (or start a new session). The thin v2 plugin automatically verifies and installs the signed Go `agent-bus` binary (Ed25519 + SHA-256 fail-closed), provisions embedded NATS JetStream with pure-Go TLS, verifies connectivity, and prints **`agent-bus is ready and connected`**. The `agent-bus` skill, MCP tools/resources (`agent-bus://protocol/active`, `agent-bus://inbox/unread`), and slash commands (`/bus`, `/bus-inbox`, `/bus-watch`, `/bus-room`, `/bus-setup`) become active automatically.
 
-```
-node scripts/agent-bus help   # from a checkout of this repository
+To inspect or reconfigure setup at any time:
+
+```sh
+agent-bus setup --mode auto
+agent-bus status --json
+agent-bus service status --json
+agent-bus update check
 ```
 
 ## Session identity and protocol

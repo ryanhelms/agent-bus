@@ -1,0 +1,829 @@
+package router
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ryanhelms/agent-bus/internal/adapters"
+	"github.com/ryanhelms/agent-bus/internal/envelope"
+	"github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/events"
+	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/interceptors"
+	"github.com/ryanhelms/agent-bus/internal/markers"
+	"github.com/ryanhelms/agent-bus/internal/protocol"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/state"
+)
+
+// SendRequest specifies an outbound message to validate, stamp, sign, deliver, and optionally record.
+type SendRequest struct {
+	From           string
+	To             string
+	Room           *string
+	Thread         string
+	Marker         string
+	Subject        string
+	Body           string
+	Refs           []string
+	ReplyTo        *string
+	Needs          string
+	TTL            *float64
+	ProtocolFields map[string]any
+	SubmissionID   string
+	Record         *bool
+	System         bool
+	Enroll         bool
+	EnrollAuto     bool
+	MachineFields  *envelope.MachineLineFields
+}
+
+// SendResult captures the committed envelope, per-route receipts, failed routes, and optional record status.
+type SendResult struct {
+	Envelope *envelope.Envelope       `json:"envelope"`
+	Receipts []*adapters.SendReceipt  `json:"receipts"`
+	Failed   []RouteFailure           `json:"failed,omitempty"`
+	Recorded map[string]any           `json:"recorded,omitempty"`
+}
+
+// RouteFailure captures a single route delivery failure inside a multi-route send.
+type RouteFailure struct {
+	Adapter string `json:"adapter"`
+	Code    string `json:"code"`
+	Error   string `json:"error"`
+}
+
+// ReceiveFilter selects inbox/room/thread messages and triage behavior.
+type ReceiveFilter struct {
+	Thread         string
+	Room           *string
+	Markers        []string
+	Needs          []string
+	InfoOnly       bool
+	IncludeHandled bool
+	Chronological  bool
+	Limit          int
+	DryRun         bool
+}
+
+// RejectedItem exposes filtered/rejected inbox metadata without exposing blocked payloads.
+type RejectedItem struct {
+	ID      string `json:"id"`
+	Cursor  string `json:"cursor"`
+	Adapter string `json:"adapter"`
+	Reason  string `json:"reason"`
+}
+
+// ReceiveResult is returned by Router.Receive / NextAnnouncements.
+type ReceiveResult struct {
+	Messages []InboxItem    `json:"messages"`
+	Rejected []RejectedItem `json:"rejected"`
+	Errors   []RouteFailure `json:"errors,omitempty"`
+}
+
+// Options wires the Router Facade and its collaborators.
+type Options struct {
+	RawConfig map[string]any
+	Adapters  map[string]adapters.Adapter
+	Routes    []string
+	Self      string
+	State     state.Store
+	Sink      state.RecordSinkSPI
+	Identity  *identity.Session
+	Protocol  *protocol.Runtime
+	Events    *events.BusEventBus
+	Version   string
+	Now       func() time.Time
+}
+
+// Router is the GoF Facade coordinating delivery, inbound triage, rooms, notifications, and security pipelines.
+type Router struct {
+	RawConfig        map[string]any
+	Adapters         map[string]adapters.Adapter
+	Routes           []string
+	Self             string
+	State            state.Store
+	Sink             state.RecordSinkSPI
+	Identity         *identity.Session
+	Protocol         *protocol.Runtime
+	Events           *events.BusEventBus
+	Version          string
+	Now              func() time.Time
+	Rooms            *RoomManager
+	Notifications    *NotificationCoordinator
+	OutboundPipeline *interceptors.Pipeline
+	InboundPipeline  *interceptors.Pipeline
+}
+
+// New constructs a configured Router facade and initializes its collaborator coordinators.
+func New(opts Options) *Router {
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	evBus := opts.Events
+	if evBus == nil {
+		evBus = events.NewBus()
+	}
+	routes := slices.Clone(opts.Routes)
+	if len(routes) == 0 && len(opts.Adapters) > 0 {
+		for k := range opts.Adapters {
+			routes = append(routes, k)
+		}
+	}
+	r := &Router{
+		RawConfig: opts.RawConfig,
+		Adapters:  opts.Adapters,
+		Routes:    routes,
+		Self:      opts.Self,
+		State:     opts.State,
+		Sink:      opts.Sink,
+		Identity:  opts.Identity,
+		Protocol:  opts.Protocol,
+		Events:    evBus,
+		Version:   opts.Version,
+		Now:       nowFn,
+	}
+	if r.RawConfig == nil {
+		r.RawConfig = map[string]any{}
+	}
+	r.Rooms = &RoomManager{router: r}
+	r.Notifications = &NotificationCoordinator{router: r}
+	r.OutboundPipeline = r.buildOutboundPipeline()
+	r.InboundPipeline = r.buildInboundPipeline()
+	return r
+}
+
+func (r *Router) emit(eventType, source string, data map[string]any) {
+	if r.Events == nil {
+		return
+	}
+	var actor *string
+	if r.Self != "" {
+		a := r.Self
+		actor = &a
+	}
+	_, _ = r.Events.Emit(events.CreateInput{
+		Type:   eventType,
+		Source: source,
+		Actor:  actor,
+		TS:     r.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+		Data:   data,
+	})
+}
+
+func (r *Router) resolveTarget(target string) string {
+	reg, _ := r.RawConfig["registry"].(map[string]any)
+	if reg != nil {
+		if roles, _ := reg["roles"].(map[string]any); roles != nil {
+			if mapped, ok := roles[target].(string); ok && mapped != "" {
+				return mapped
+			}
+		}
+	}
+	return target
+}
+
+func (r *Router) matchesAgentOrRoleList(agent string, list []string) bool {
+	if agent == "" || len(list) == 0 {
+		return false
+	}
+	for _, entry := range list {
+		if entry == "*" || entry == agent || r.resolveTarget(entry) == agent {
+			return true
+		}
+	}
+	return false
+}
+
+// IsApprover reports whether Self is authorized in `registry.approvers`.
+func (r *Router) IsApprover() bool {
+	return r.IsApproverFor(r.Self)
+}
+
+// IsApproverFor reports whether agent is listed in `registry.approvers`.
+func (r *Router) IsApproverFor(agent string) bool {
+	reg, _ := r.RawConfig["registry"].(map[string]any)
+	if reg == nil {
+		return false
+	}
+	return r.matchesAgentOrRoleList(agent, strSlice(reg["approvers"]))
+}
+
+func (r *Router) maySend(agent, marker string) bool {
+	reg, _ := r.RawConfig["registry"].(map[string]any)
+	if reg == nil {
+		return true
+	}
+	agents, _ := reg["agents"].(map[string]any)
+	if len(agents) == 0 {
+		return true
+	}
+	entry, ok := agents[agent].(map[string]any)
+	if !ok {
+		// Also accept fallback principal lookup when registry only has principal keys
+		return false
+	}
+	ms := entry["may_send"]
+	if ms == "*" {
+		return true
+	}
+	if arr := strSlice(ms); len(arr) > 0 {
+		return slices.Contains(arr, "*") || slices.Contains(arr, marker)
+	}
+	return ms == nil
+}
+
+func (r *Router) hoursFor(agent string) *HoursSpec {
+	reg, _ := r.RawConfig["registry"].(map[string]any)
+	if reg == nil {
+		return nil
+	}
+	agents, _ := reg["agents"].(map[string]any)
+	entry, _ := agents[agent].(map[string]any)
+	if entry == nil {
+		return nil
+	}
+	hm, _ := entry["hours"].(map[string]any)
+	if hm == nil {
+		return nil
+	}
+	spec := &HoursSpec{}
+	spec.TZ, _ = hm["tz"].(string)
+	spec.Start, _ = hm["start"].(string)
+	spec.End, _ = hm["end"].(string)
+	if daysRaw, ok := hm["days"].([]any); ok {
+		for _, d := range daysRaw {
+			if n, ok := numInt(d); ok {
+				spec.Days = append(spec.Days, n)
+			}
+		}
+	} else if daysInt, ok := hm["days"].([]int); ok {
+		spec.Days = slices.Clone(daysInt)
+	}
+	return spec
+}
+
+func (r *Router) buildOutboundPipeline() *interceptors.Pipeline {
+	return interceptors.NewPipeline("router-outbound", interceptors.RouterOutboundSlots, map[string]interceptors.Handler{
+		"core_validate": func(ctx context.Context, st map[string]any, next interceptors.Next) (map[string]any, error) {
+			env := st["envelope"].(*envelope.Envelope)
+			allowed := strSlice(r.RawConfig["markers"])
+			var opts []envelope.Option
+			if len(allowed) > 0 {
+				opts = append(opts, envelope.WithAllowedMarkers(allowed))
+			}
+			if lim, _ := r.RawConfig["limits"].(map[string]any); lim != nil {
+				if mb, ok := numInt(lim["max_body_bytes"]); ok && mb > 0 {
+					opts = append(opts, envelope.WithMaxBody(mb))
+				}
+			}
+			if err := envelope.Validate(env, opts...); err != nil {
+				return nil, err
+			}
+			return next()
+		},
+		"core_secret_scan": func(ctx context.Context, st map[string]any, next interceptors.Next) (map[string]any, error) {
+			env := st["envelope"].(*envelope.Envelope)
+			if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body}); len(hits) > 0 {
+				r.emit("message.secret_blocked", "router", map[string]any{"rule": hits[0].Rule, "id": env.ID})
+				return nil, errors.New("secret_detected", "message blocked: secret pattern "+hits[0].Rule)
+			}
+			return next()
+		},
+		"core_protocol": func(ctx context.Context, st map[string]any, next interceptors.Next) (map[string]any, error) {
+			if r.Protocol != nil {
+				env := st["envelope"].(*envelope.Envelope)
+				prepared, err := r.Protocol.Prepare(ctx, env)
+				if err != nil {
+					return nil, err
+				}
+				st["envelope"] = prepared
+			}
+			return next()
+		},
+	})
+}
+
+func (r *Router) buildInboundPipeline() *interceptors.Pipeline {
+	return interceptors.NewPipeline("router-inbound", interceptors.RouterInboundSlots, map[string]interceptors.Handler{
+		"core_validate": func(ctx context.Context, st map[string]any, next interceptors.Next) (map[string]any, error) {
+			msg := st["message"].(InboxItem)
+			if msg.Envelope == nil || envelope.Validate(msg.Envelope) != nil {
+				return map[string]any{"rejected": true, "reason": "invalid_envelope"}, nil
+			}
+			if hits := secrets.ScanFields(map[string]any{"subject": msg.Envelope.Subject, "body": msg.Envelope.Body}); len(hits) > 0 {
+				return map[string]any{"rejected": true, "reason": "secret_detected"}, nil
+			}
+			if msg.Envelope.To != r.Self && msg.Envelope.Room == nil {
+				return map[string]any{"rejected": true, "reason": "not_for_me"}, nil
+			}
+			intake := (msg.Envelope.Marker == "ENROLL-REQUEST" && r.IsApprover())
+			if !intake && msg.Envelope.Marker == "ENROLL-GRANT" && r.State != nil {
+				if pend, err := r.State.HasEnrollPending(ctx, r.Self); err == nil && pend {
+					intake = true
+				}
+			}
+			if !intake && !markers.Contains(markers.ControlMarkers, msg.Envelope.Marker) && !markers.Contains(markers.EnrollMarkers, msg.Envelope.Marker) {
+				if !r.maySend(msg.Envelope.From, msg.Envelope.Marker) {
+					return map[string]any{"rejected": true, "reason": "not_allowed"}, nil
+				}
+			} else if !intake && msg.Envelope.Marker == "ENROLL-GRANT" && !r.IsApproverFor(msg.Envelope.From) {
+				return map[string]any{"rejected": true, "reason": "not_approver"}, nil
+			}
+			return next()
+		},
+		"core_auth": func(ctx context.Context, st map[string]any, next interceptors.Next) (map[string]any, error) {
+			msg := st["message"].(InboxItem)
+			if r.Identity != nil && msg.Envelope.SessionAuth != nil {
+				if !r.Identity.VerifyEnvelope(msg.Envelope) {
+					return map[string]any{"rejected": true, "reason": "bad_signature"}, nil
+				}
+			}
+			return next()
+		},
+		"core_protocol": func(ctx context.Context, st map[string]any, next interceptors.Next) (map[string]any, error) {
+			msg := st["message"].(InboxItem)
+			if r.Protocol != nil {
+				if _, err := r.Protocol.Accept(ctx, msg.Envelope); err != nil {
+					code := "protocol_rule"
+					if be, ok := errors.AsBusError(err); ok {
+						code = be.Code
+					}
+					return map[string]any{"rejected": true, "reason": code}, nil
+				}
+			}
+			return next()
+		},
+	})
+}
+
+// Send validates, prepares, signs, fan-outs to all configured routes with WAL outbox recovery,
+// and optionally enqueues to RecordSink.
+func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error) {
+	sender := req.From
+	if sender == "" {
+		sender = r.Self
+	}
+	if sender != r.Self {
+		return nil, errors.New("identity", fmt.Sprintf("router is bound to %s, not %s", r.Self, sender))
+	}
+	to := r.resolveTarget(req.To)
+	if !req.Enroll && !r.maySend(sender, req.Marker) {
+		return nil, errors.New("not_allowed", fmt.Sprintf("%s may not send %s", sender, req.Marker))
+	}
+	if req.Enroll && !req.EnrollAuto && req.Marker == "ENROLL-GRANT" && !r.IsApproverFor(sender) {
+		return nil, errors.New("not_approver", fmt.Sprintf("%s is not an approver", sender))
+	}
+
+	body := req.Body
+	if req.MachineFields != nil {
+		var err error
+		body, err = envelope.WithMachineLine(body, sender, req.Marker, req.MachineFields)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var roomPtr *string
+	if req.Room != nil && *req.Room != "" {
+		rm := *req.Room
+		roomPtr = &rm
+	} else if envelope.RoomRe.MatchString(to) && r.Adapters != nil {
+		// Check if recipient matches an active room name
+		if rm, _ := r.State.GetRoom(ctx, to); rm != nil {
+			roomPtr = &to
+		}
+	}
+
+	var env *envelope.Envelope
+	var err error
+	var verPtr *string
+	if r.Version != "" {
+		vp := r.Version
+		verPtr = &vp
+	}
+	var protoRef *envelope.ProtocolRef
+	if r.Protocol != nil && req.ProtocolFields != nil {
+		pr, pErr := r.Protocol.PrecheckRef(ctx)
+		if pErr != nil {
+			return nil, pErr
+		}
+		protoRef = pr
+	}
+	env, err = envelope.CreateEnvelope(envelope.CreateInput{
+		From:           sender,
+		To:             to,
+		Room:           roomPtr,
+		Thread:         req.Thread,
+		Marker:         req.Marker,
+		Subject:        req.Subject,
+		Body:           body,
+		Refs:           req.Refs,
+		ReplyTo:        req.ReplyTo,
+		Needs:          req.Needs,
+		TS:             r.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+		TTL:            req.TTL,
+		V:              verPtr,
+		Protocol:       protoRef,
+		ProtocolFields: req.ProtocolFields,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	pipeOut, err := r.OutboundPipeline.Execute(ctx, map[string]any{"envelope": env, "req": req}, func(ctx context.Context, st map[string]any) (map[string]any, error) {
+		return map[string]any{"ok": true, "envelope": st["envelope"]}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if vetoed, _ := pipeOut["veto"].(bool); vetoed {
+		reason, _ := pipeOut["reason"].(string)
+		return nil, errors.New("policy_denied", fmt.Sprintf("send vetoed: %s", reason))
+	}
+	if upEnv, ok := pipeOut["envelope"].(*envelope.Envelope); ok && upEnv != nil {
+		env = upEnv
+	}
+
+	// Determine target fan-out recipients for room broadcasts
+	recipients := []string{to}
+	if env.Room != nil {
+		members, mErr := r.Rooms.Members(ctx, *env.Room)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if !req.System {
+			isMem := false
+			for _, m := range members {
+				if m.Address == sender && m.Status == "member" {
+					isMem = true
+					break
+				}
+			}
+			if !isMem {
+				return nil, errors.New("not_member", fmt.Sprintf("%s is not a member of %s", sender, *env.Room))
+			}
+		}
+		if to == *env.Room {
+			recipients = []string{}
+			for _, m := range members {
+				if m.Status == "member" && m.Address != sender {
+					recipients = append(recipients, m.Address)
+				}
+			}
+		}
+	}
+
+	if r.Identity != nil {
+		signed, sErr := r.Identity.SignEnvelope(env)
+		if sErr != nil {
+			return nil, sErr
+		}
+		env = signed
+	}
+
+	routeNames := r.effectiveRoutes()
+	for _, rn := range routeNames {
+		if paused, _ := r.State.IsPaused(ctx, rn); paused {
+			return nil, errors.New("paused", fmt.Sprintf("route %s is paused", rn))
+		}
+	}
+
+	subKey := req.SubmissionID
+	if subKey == "" {
+		subKey = env.ID
+	}
+	inputDigest := map[string]any{
+		"from":    req.From,
+		"to":      to,
+		"room":    env.Room,
+		"marker":  env.Marker,
+		"subject": env.Subject,
+		"body":    req.Body,
+	}
+
+	var receipts []*adapters.SendReceipt
+	var failures []RouteFailure
+	envMap := map[string]any{"id": env.ID, "from": env.From, "to": env.To, "marker": env.Marker, "envelope": env}
+
+	if r.State != nil {
+		ob := r.State.Outbox(r.Self)
+		rec, obErr := ob.Submit(ctx, subKey, inputDigest, envMap, routeNames, func(route string, stored map[string]any) (map[string]any, error) {
+			ad := r.Adapters[route]
+			if ad == nil {
+				return nil, errors.New("bad_config", "missing adapter "+route)
+			}
+			// On idempotent retry after restart, reuse original committed envelope if present
+			sendEnv := env
+			if prevEnvRaw, ok := stored["envelope"].(map[string]any); ok {
+				if pe, ok := prevEnvRaw["envelope"].(*envelope.Envelope); ok && pe != nil {
+					sendEnv = pe
+				}
+			}
+			rcp, sErr := ad.Send(ctx, sendEnv, adapters.SendOptions{Recipients: recipients, System: req.System})
+			if sErr != nil {
+				code := errors.Classify(sErr).Code
+				if be, ok := errors.AsBusError(sErr); ok {
+					code = be.Code
+				}
+				failures = append(failures, RouteFailure{Adapter: route, Code: code, Error: sErr.Error()})
+				return nil, sErr
+			}
+			receipts = append(receipts, rcp)
+			return map[string]any{"ok": true, "id": rcp.ID, "ref": rcp.Ref}, nil
+		})
+		_ = rec
+		if obErr != nil && len(receipts) == 0 && len(failures) == 1 && errors.HasCode(obErr, "network") {
+			// Still record authorized ticket locally for outage retry!
+			_ = r.maybeRecord(ctx, env, req.Record)
+			return nil, obErr
+		}
+		if obErr != nil && !errors.HasCode(obErr, "submission_conflict") && len(failures) == 0 {
+			return nil, obErr
+		}
+	} else {
+		for _, rn := range routeNames {
+			ad := r.Adapters[rn]
+			if ad == nil {
+				continue
+			}
+			rcp, sErr := ad.Send(ctx, env, adapters.SendOptions{Recipients: recipients, System: req.System})
+			if sErr != nil {
+				failures = append(failures, RouteFailure{Adapter: rn, Code: errors.Classify(sErr).Code, Error: sErr.Error()})
+				continue
+			}
+			receipts = append(receipts, rcp)
+		}
+	}
+
+	recorded := r.maybeRecord(ctx, env, req.Record)
+	if env.Room != nil {
+		_ = r.State.TouchRoom(ctx, *env.Room, r.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+	}
+	r.emit("message.sent", "router", map[string]any{"id": env.ID, "to": env.To, "marker": env.Marker})
+
+	return &SendResult{
+		Envelope: env,
+		Receipts: receipts,
+		Failed:   failures,
+		Recorded: recorded,
+	}, nil
+}
+
+// RetrySubmission retries only failed/outstanding routes on a prior WAL outbox entry.
+func (r *Router) RetrySubmission(ctx context.Context, subKey string) (*SendResult, error) {
+	ob := r.State.Outbox(r.Self)
+	stored, err := ob.Get(ctx, subKey)
+	if err != nil {
+		return nil, err
+	}
+	if stored == nil {
+		return nil, errors.New("not_found", fmt.Sprintf("submission %s not found", subKey))
+	}
+	envObj, _ := stored["envelope"].(map[string]any)
+	env, _ := envObj["envelope"].(*envelope.Envelope)
+	if env == nil {
+		return nil, errors.New("not_found", "stored envelope unavailable for retry")
+	}
+	routes := strSlice(stored["routes"])
+	if len(routes) == 0 {
+		routes = r.effectiveRoutes()
+	}
+
+	var receipts []*adapters.SendReceipt
+	var failures []RouteFailure
+	_, _ = ob.Submit(ctx, subKey, stored["input"], envObj, routes, func(route string, _ map[string]any) (map[string]any, error) {
+		ad := r.Adapters[route]
+		if ad == nil {
+			return nil, errors.New("bad_config", "missing adapter "+route)
+		}
+		rcp, sErr := ad.Send(ctx, env, adapters.SendOptions{Recipients: []string{env.To}})
+		if sErr != nil {
+			failures = append(failures, RouteFailure{Adapter: route, Code: errors.Classify(sErr).Code, Error: sErr.Error()})
+			return nil, sErr
+		}
+		receipts = append(receipts, rcp)
+		return map[string]any{"ok": true, "id": rcp.ID, "ref": rcp.Ref}, nil
+	})
+	return &SendResult{Envelope: env, Receipts: receipts, Failed: failures}, nil
+}
+
+func (r *Router) maybeRecord(ctx context.Context, env *envelope.Envelope, force *bool) map[string]any {
+	if r.Sink == nil || markers.Contains(markers.NeverRecordMarkers, env.Marker) {
+		return nil
+	}
+	recordMarkers := strSlice(r.RawConfig["markers"]) // fallback default record markers
+	if recCfg, _ := r.RawConfig["record"].(map[string]any); recCfg != nil {
+		if rm := strSlice(recCfg["markers"]); len(rm) > 0 {
+			recordMarkers = rm
+		}
+	}
+	if len(recordMarkers) == 0 {
+		recordMarkers = markers.DefaultRecordMarkers
+	}
+	should := false
+	if force != nil {
+		should = *force
+	} else {
+		should = slices.Contains(recordMarkers, env.Marker)
+	}
+	if !should {
+		return nil
+	}
+	res, _ := r.Sink.Write(ctx, env)
+	return res
+}
+
+func (r *Router) effectiveRoutes() []string {
+	if len(r.Routes) > 0 {
+		return r.Routes
+	}
+	out := make([]string, 0, len(r.Adapters))
+	for k := range r.Adapters {
+		out = append(out, k)
+	}
+	return out
+}
+
+// Receive reads inbound messages across configured routes, validates/authenticates via InboundPipeline,
+// caches permanent rejections, deduplicates handled IDs, and orders via Priority or Chronological strategy.
+func (r *Router) Receive(ctx context.Context, filter ReceiveFilter) (*ReceiveResult, error) {
+	strat := InboxStrategy(PriorityInboxStrategy{})
+	if filter.Chronological {
+		strat = ChronologicalInboxStrategy{}
+	}
+
+	out := &ReceiveResult{
+		Messages: []InboxItem{},
+		Rejected: []RejectedItem{},
+	}
+	seenIDs := map[string]struct{}{}
+
+	for _, adName := range r.effectiveRoutes() {
+		ad := r.Adapters[adName]
+		if ad == nil {
+			continue
+		}
+		if paused, _ := r.State.IsPaused(ctx, adName); paused {
+			continue
+		}
+		floor, _ := r.State.Floor(ctx, r.Self, adName)
+		since := floor
+		if filter.IncludeHandled {
+			since = ""
+		}
+
+		hist, err := ad.History(ctx, adapters.HistoryFilter{
+			Address: r.Self,
+			Box:     "inbox",
+			Thread:  filter.Thread,
+			Room:    filter.Room,
+			Since:   since,
+		})
+		if err != nil {
+			code := errors.Classify(err).Code
+			if be, ok := errors.AsBusError(err); ok {
+				code = be.Code
+			}
+			out.Errors = append(out.Errors, RouteFailure{Adapter: adName, Code: code, Error: err.Error()})
+			continue
+		}
+
+		deferFloor := false
+		maxSafeCursor := floor
+		for _, rawMsg := range hist {
+			// Check cached permanent rejection first
+			if rawMsg.Envelope != nil {
+				if how, _ := r.State.HandledHow(ctx, r.Self, rawMsg.Envelope.ID); strings.HasPrefix(how, "rejected:") {
+					if filter.IncludeHandled {
+						out.Rejected = append(out.Rejected, RejectedItem{
+							ID:      rawMsg.Envelope.ID,
+							Cursor:  rawMsg.Cursor,
+							Adapter: adName,
+							Reason:  strings.TrimPrefix(how, "rejected:"),
+						})
+					}
+					maxSafeCursor = rawMsg.Cursor
+					continue
+				}
+			}
+
+			// Verify transient room membership lookup if envelope references a room
+			if rawMsg.Envelope != nil && rawMsg.Envelope.Room != nil {
+				if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
+					if _, mErr := rc.Members(ctx, *rawMsg.Envelope.Room); mErr != nil {
+						if errors.HasCode(mErr, "network") {
+							out.Errors = append(out.Errors, RouteFailure{Adapter: adName, Code: "network", Error: mErr.Error()})
+							deferFloor = true
+							continue
+						}
+					}
+				}
+			}
+
+			kind := rawMsg.Kind
+			if kind == "" {
+				kind = "agent"
+			}
+			item := InboxItem{
+				Adapter:  adName,
+				Cursor:   rawMsg.Cursor,
+				Kind:     kind,
+				Envelope: rawMsg.Envelope,
+			}
+
+			res, pErr := r.InboundPipeline.Execute(ctx, map[string]any{"message": item}, func(_ context.Context, _ map[string]any) (map[string]any, error) {
+				return map[string]any{"accepted": true}, nil
+			})
+			if pErr != nil {
+				reason := errors.Classify(pErr).Code
+				out.Rejected = append(out.Rejected, RejectedItem{ID: rawMsg.Envelope.ID, Cursor: rawMsg.Cursor, Adapter: adName, Reason: reason})
+				continue
+			}
+			if rej, _ := res["rejected"].(bool); rej {
+				reason, _ := res["reason"].(string)
+				if reason == "no_room" || reason == "not_member" || reason == "unknown_sender" {
+					deferFloor = true
+				} else if !filter.DryRun && rawMsg.Envelope != nil {
+					_, _ = r.State.MarkHandled(ctx, r.Self, rawMsg.Envelope.ID, "rejected:"+reason)
+					_, _ = r.State.Rejection(ctx, r.Self, adName, rawMsg.Cursor, reason)
+				}
+				if filter.IncludeHandled || !strings.HasPrefix(reason, "not_") {
+					out.Rejected = append(out.Rejected, RejectedItem{ID: rawMsg.Envelope.ID, Cursor: rawMsg.Cursor, Adapter: adName, Reason: reason})
+				} else if filter.IncludeHandled {
+					out.Rejected = append(out.Rejected, RejectedItem{ID: rawMsg.Envelope.ID, Cursor: rawMsg.Cursor, Adapter: adName, Reason: reason})
+				}
+				maxSafeCursor = rawMsg.Cursor
+				continue
+			}
+
+			item.Handled, _ = r.State.IsHandled(ctx, r.Self, rawMsg.Envelope.ID)
+			if item.Handled && !filter.IncludeHandled {
+				if !deferFloor {
+					maxSafeCursor = rawMsg.Cursor
+				}
+				continue
+			}
+			item.Held = r.Notifications.isHeldByQuietHours(item)
+			if !strat.Matches(item, InboxFilter{Markers: filter.Markers, Needs: filter.Needs, InfoOnly: filter.InfoOnly}) {
+				continue
+			}
+			if _, dup := seenIDs[item.Envelope.ID]; dup {
+				continue
+			}
+			seenIDs[item.Envelope.ID] = struct{}{}
+			out.Messages = append(out.Messages, item)
+			if !deferFloor && item.Handled {
+				maxSafeCursor = rawMsg.Cursor
+			}
+		}
+		if !deferFloor && !filter.DryRun && maxSafeCursor != "" && maxSafeCursor != floor {
+			_ = r.State.AdvanceFloor(ctx, r.Self, adName, floor, maxSafeCursor)
+		}
+	}
+
+	out.Messages = strat.Order(out.Messages)
+	if filter.Limit > 0 && len(out.Messages) > filter.Limit {
+		out.Messages = out.Messages[:filter.Limit]
+	}
+	return out, nil
+}
+
+// MarkHandled records message IDs as processed so subsequent unread polls skip them.
+func (r *Router) MarkHandled(ctx context.Context, items []InboxItem, how ...string) error {
+	h := "ack"
+	if len(how) > 0 && how[0] != "" {
+		h = how[0]
+	}
+	for _, it := range items {
+		if it.Envelope == nil {
+			continue
+		}
+		if _, err := r.State.MarkHandled(ctx, r.Self, it.Envelope.ID, h); err != nil {
+			return err
+		}
+		if it.Adapter != "" && it.Cursor != "" {
+			_ = r.State.AdvanceFloor(ctx, r.Self, it.Adapter, "", it.Cursor)
+		}
+	}
+	return nil
+}
+
+// NextAnnouncements delegates to NotificationCoordinator.
+func (r *Router) NextAnnouncements(ctx context.Context, filter ReceiveFilter) (*ReceiveResult, error) {
+	return r.Notifications.NextAnnouncements(ctx, filter)
+}
+
+// SendReceipts delegates to NotificationCoordinator.
+func (r *Router) SendReceipts(ctx context.Context, items []InboxItem) (map[string]any, error) {
+	return r.Notifications.SendReceipts(ctx, items)
+}
+
+// Timeouts delegates to NotificationCoordinator.
+func (r *Router) Timeouts(ctx context.Context, post bool) (*TimeoutsResult, error) {
+	return r.Notifications.Timeouts(ctx, post)
+}

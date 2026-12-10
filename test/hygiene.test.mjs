@@ -75,6 +75,7 @@ describe('plugin hygiene', () => {
     const NETWORK = new Set([
       path.join('lib', 'adapters', 'slack.mjs'),
       path.join('lib', 'adapters', 'slack-socket.mjs'),
+      path.join('lib', 'net', 'http-client.mjs'),
       path.join('lib', 'vendor', 'nats-sdk.mjs'),
     ]);
     const isRuntimeSource = (file) => {

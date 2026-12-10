@@ -9,7 +9,7 @@ import {DEFAULTS} from '../lib/config.mjs';
 import {createContext} from '../lib/context.mjs';
 import {ensureIdentity,listIdentitySessions,publicIdentity,importIdentityBinding,verifyBusOperation} from '../lib/identity.mjs';
 import {identityCommand} from '../lib/identity-command.mjs';
-import {launchIdentity,mcpHostEnvironment,identityEnvironment,HARNESS_ADAPTERS,resolveHarnessAdapter} from '../lib/identity-host.mjs';
+import {launchIdentity,mcpHostEnvironment,identityEnvironment,HARNESS_ADAPTERS,normalizedHost,resolveHarnessAdapter} from '../lib/identity-host.mjs';
 import {identityDirectory} from '../lib/identity-directory.mjs';
 import {parseText,toText,createEnvelope} from '../lib/envelope.mjs';
 
@@ -533,4 +533,18 @@ test('advisory session metadata persists, filters, validates bounds/secrets, and
   assert.equal(alice.ownerOf(imposter.address),null);
   assert.equal(alice.lookup(imposter.address),null);
   assert.deepEqual(await listIdentitySessions({config:closedCfg,cwd:w.cwd,env:{HOME:path.join(w.base,'home')},now}),[]);
+});
+
+test('normalizedHost resolves aliases dynamically from HARNESS_ADAPTERS', () => {
+  for (const adapter of Object.values(HARNESS_ADAPTERS)) {
+    assert.equal(normalizedHost(adapter.id), adapter.id);
+    for (const alias of adapter.aliases) {
+      assert.equal(normalizedHost(alias), adapter.id);
+      assert.equal(resolveHarnessAdapter(alias)?.id, adapter.id);
+    }
+  }
+  assert.equal(normalizedHost('claude-code'), 'claude');
+  assert.equal(normalizedHost('custom-harness'), 'custom-harness');
+  assert.equal(normalizedHost('Invalid Host!'), null);
+  assert.equal(normalizedHost(null), null);
 });

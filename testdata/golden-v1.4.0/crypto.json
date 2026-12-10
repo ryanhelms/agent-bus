@@ -1,0 +1,282 @@
+{
+  "v": 1,
+  "ed25519_keys": {
+    "device": {
+      "seed_hex": "2074fade9e3675c2ddd8acffeddb5275f612e46fcafdf24830fb97e2501836bc",
+      "pkcs8_der_b64": "MC4CAQAwBQYDK2VwBCIEICB0+t6eNnXC3dis/+3bUnX2EuRvyv3ySDD7l+JQGDa8",
+      "spki_der_b64": "MCowBQYDK2VwAyEAg5j8zC1HrdwJ3t2h3KXunGKPA9GQg4X4cJlbT3wZEkE=",
+      "spki_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAg5j8zC1HrdwJ3t2h3KXunGKPA9GQg4X4cJlbT3wZEkE=\n-----END PUBLIC KEY-----\n",
+      "public_hex": "8398fccc2d47addc09dedda1dca5ee9c628f03d1908385f870995b4f7c191241"
+    },
+    "session": {
+      "seed_hex": "7ba1828ccf9b7862017a560bf31a31fc32c605ac6962e5f26f24892da7f5e075",
+      "pkcs8_der_b64": "MC4CAQAwBQYDK2VwBCIEIHuhgozPm3hiAXpWC/MaMfwyxgWsaWLl8m8kiS2n9eB1",
+      "spki_der_b64": "MCowBQYDK2VwAyEAellUi6okjeNjTcVc0JazurPVxRTfpe8sWKEdYeu6bME=",
+      "spki_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAellUi6okjeNjTcVc0JazurPVxRTfpe8sWKEdYeu6bME=\n-----END PUBLIC KEY-----\n",
+      "public_hex": "7a59548baa248de3634dc55cd096b3bab3d5c514dfa5ef2c58a11d61ebba6cc1",
+      "session_id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd"
+    },
+    "approver": {
+      "seed_hex": "63551d699cea8d5ecc435f9cc8746239d382586a1d06ded79341400b90eb5013",
+      "pkcs8_der_b64": "MC4CAQAwBQYDK2VwBCIEIGNVHWmc6o1ezENfnMh0YjnTglhqHQbe15NBQAuQ61AT",
+      "spki_der_b64": "MCowBQYDK2VwAyEAG4tqaJLprmzQN2TsUqVPpXDvCbzwjGxTwS/Y95jaIu4=",
+      "public_hex": "1b8b6a6892e9ae6cd03764ec52a54fa570ef09bcf08c6c53c12fd8f798da22ee"
+    }
+  },
+  "raw_domain_signature": {
+    "domain": "agent-bus-raw-test-v1",
+    "payload_b64": "cmF3LWJpbmFyeS0ALf8tcGF5bG9hZA==",
+    "sig_b64": "pfjJhApe1/YiUTNXAsIS8s3ItDzeSw3nyrCqWD1ik2BksdGYfdF72OvYmeC3bxH6bGOflDbvaPaRRZgoDXY3DA=="
+  },
+  "identity_cert": {
+    "domain": "agent-bus-cert-v1",
+    "cert": {
+      "device": "MCowBQYDK2VwAyEAg5j8zC1HrdwJ3t2h3KXunGKPA9GQg4X4cJlbT3wZEkE=",
+      "session": "MCowBQYDK2VwAyEAellUi6okjeNjTcVc0JazurPVxRTfpe8sWKEdYeu6bME=",
+      "principal": "agent-alpha"
+    },
+    "endorsement": "peAokOnAAdu2BkSy6QoszUeZTl6+jJxXTDml6Ud1oxpY5ZG4Er6PB7fUDleZKxY4oxPXlNB31d5ecaT5dLI2AA=="
+  },
+  "directory_row": {
+    "domain": "agent-bus-dir-row-v1",
+    "row": {
+      "cert": {
+        "device": "MCowBQYDK2VwAyEAg5j8zC1HrdwJ3t2h3KXunGKPA9GQg4X4cJlbT3wZEkE=",
+        "session": "MCowBQYDK2VwAyEAellUi6okjeNjTcVc0JazurPVxRTfpe8sWKEdYeu6bME=",
+        "principal": "agent-alpha"
+      },
+      "endorsement": "peAokOnAAdu2BkSy6QoszUeZTl6+jJxXTDml6Ud1oxpY5ZG4Er6PB7fUDleZKxY4oxPXlNB31d5ecaT5dLI2AA==",
+      "data": {
+        "id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd",
+        "address": "agent-alpha-claude-da20aaa2d7",
+        "alias": "agent-alpha-claude",
+        "source": "repository",
+        "host": "claude",
+        "repository": "agent-bus",
+        "mailbox": "agent-alpha",
+        "policy": "name",
+        "needs_name": false,
+        "legacy": false,
+        "metadata": {
+          "role": "architect",
+          "harness": "claude"
+        },
+        "lease": {
+          "owner": "aba01487e032b631aad811fe0c4512ae5d3d47d1fa1263749feba5da852765e6",
+          "until": 1796950860000
+        }
+      },
+      "sig": "uM0/2wevZ41CIQBndYGexUuVLYaiPy+tql2OFKWn7Ak2KiBtXrUYcaz4h+Iw9c2LbKbX38GG728AACa5SfPdBQ=="
+    }
+  },
+  "envelopes": {
+    "domain": "agent-bus-envelope-v1",
+    "minimal": {
+      "id": "09bad82c-b984-417c-846a-c5866bd1234e",
+      "room": null,
+      "thread": "PROJ-101",
+      "from": "agent-alpha",
+      "to": "agent-beta",
+      "marker": "HANDOFF",
+      "subject": "PROJ-101 Golden vector minimal",
+      "body": "Minimal envelope without v, protocol, or protocol_fields & literal <tag>",
+      "refs": [
+        "https://example.test/ref?a=1&b=2"
+      ],
+      "reply_to": null,
+      "needs": "ack",
+      "ts": "2026-12-10T01:00:00.000Z",
+      "ttl": 1800,
+      "via": [
+        "nats"
+      ],
+      "session_auth": {
+        "id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd",
+        "sig": "HUCcAJt0x2MHhAET5xlfi2ECZVFiYOsp5ryoL/CWmTXI/rdscrnpsn9XY93ChVudx14/fqF7s8YbTEg94dTgCw=="
+      }
+    },
+    "stamped": {
+      "id": "3f9b8d8c-378c-4869-8d83-5638375f0fd7",
+      "room": "work-proj-101",
+      "thread": "PROJ-101",
+      "from": "agent-alpha",
+      "to": "work-proj-101",
+      "marker": "HANDOFF",
+      "subject": "PROJ-101 Signed stamped envelope",
+      "body": "agent-alpha: HANDOFF key=PROJ-101 state=queued\n\nPlease review & verify.",
+      "refs": [
+        "https://example.test/commit/abc123"
+      ],
+      "reply_to": null,
+      "needs": "ack",
+      "ts": "2026-12-10T02:01:00.000Z",
+      "ttl": 3600,
+      "via": [
+        "nats"
+      ],
+      "v": "0123456789ab",
+      "protocol": {
+        "id": "team-review",
+        "sequence": 1,
+        "revision": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+        "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40"
+      },
+      "protocol_fields": {
+        "reviewer": "agent-beta",
+        "risk_level": "medium",
+        "passes": 3,
+        "verified": true
+      },
+      "session_auth": {
+        "id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd",
+        "sig": "iY6twjkdtQHCoJpiMGHq9hXzmAa7IxLqriBv+s+acFGgIyWvR2AoipSWkJiXb5NNpEbNVZRkRc22QTfSwGMLDA=="
+      }
+    }
+  },
+  "session_op": {
+    "domain": "agent-bus-session-op-v1",
+    "actor": "agent-alpha",
+    "endpoint": "agent-alpha",
+    "action": "send",
+    "data": {
+      "input": {
+        "envelope": {
+          "id": "3f9b8d8c-378c-4869-8d83-5638375f0fd7",
+          "room": "work-proj-101",
+          "thread": "PROJ-101",
+          "from": "agent-alpha",
+          "to": "work-proj-101",
+          "marker": "HANDOFF",
+          "subject": "PROJ-101 Signed stamped envelope",
+          "body": "agent-alpha: HANDOFF key=PROJ-101 state=queued\n\nPlease review & verify.",
+          "refs": [
+            "https://example.test/commit/abc123"
+          ],
+          "reply_to": null,
+          "needs": "ack",
+          "ts": "2026-12-10T02:01:00.000Z",
+          "ttl": 3600,
+          "via": [
+            "nats"
+          ],
+          "v": "0123456789ab",
+          "protocol": {
+            "id": "team-review",
+            "sequence": 1,
+            "revision": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+            "digest": "9e7d5e235c8efbbcfc8685444dbbb823fc7177217ee42725a4527e0a4c987d40"
+          },
+          "protocol_fields": {
+            "reviewer": "agent-beta",
+            "risk_level": "medium",
+            "passes": 3,
+            "verified": true
+          },
+          "session_auth": {
+            "id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd",
+            "sig": "iY6twjkdtQHCoJpiMGHq9hXzmAa7IxLqriBv+s+acFGgIyWvR2AoipSWkJiXb5NNpEbNVZRkRc22QTfSwGMLDA=="
+          }
+        },
+        "recipients": [
+          "agent-beta"
+        ],
+        "system": false
+      },
+      "reply": "bus.reply.6167656e742d616c706861.00112233445566778899aabbccddeeff",
+      "response_key": "XAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    "proof": {
+      "id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd",
+      "lease": "aba01487e032b631aad811fe0c4512ae5d3d47d1fa1263749feba5da852765e6",
+      "at": 1796954465000,
+      "sig": "38sw0nCWYocQnMdt/yRjlVKP8cAYjvhN679WVVHXTUJrdI/QjJhutPensmKFzLdRJcZC6YbXJ3IeSBfJfL7CDQ=="
+    }
+  },
+  "ack_claim": {
+    "domain": "agent-bus-ack-claim-v1",
+    "key": "ack-d33cf9684cf9fa8dbd9d7baddfb741e4283e49c8ca949c8244844cfa679edcfb",
+    "value": {
+      "v": 1,
+      "claim": "cb6056ae-15f9-4f22-81b4-0365cbe9aaf5",
+      "until": 1796954585000,
+      "done": false,
+      "ack_id": "1f27e176-51e4-4932-8947-07d03078d462",
+      "ack_ts": "2026-12-10T02:01:05.000Z"
+    },
+    "proof": {
+      "id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd",
+      "sig": "S1RyhtCuvE440mvuT5vmPQG87PtYSquG07aVp7yCwpKhU2nyMbWkCK6KH6+5Ju6I5RSzwSq2WCSOp2x3SAhuBg=="
+    }
+  },
+  "protocol_receipt": {
+    "domain": "agent-bus-protocol-receipt-v1",
+    "data": {
+      "session": "agent-alpha-claude-da20aaa2d7",
+      "agent": "agent-alpha",
+      "revision": "16c18b73c72c3e11e738698c1d6a090ed8f59a29e73a5bfbdb73e638f5830af5",
+      "sequence": 1,
+      "status": "delivered",
+      "detail": null,
+      "at": "2026-12-10T02:01:05.000Z"
+    },
+    "proof": {
+      "id": "da20aaa2d7f591aa27e8bc40c9a765de0c1777d7e6a96a683f3a1e8d9365d4cd",
+      "sig": "2k5GApMGFYmVpFgF/1AN5NXS7zDhP+sb9F3JW1gVr+xdp97hKBtEgl8VnWafduUpZMrgPBZPJGcHgUMY32+nBA=="
+    }
+  },
+  "enroll_grant": {
+    "hkdf_label": "agent-bus enroll v1",
+    "sign_label": "agent-bus-enroll-grant-v2",
+    "requester_scalar_hex": "44b34fbae4e269aca453d8530cad560eba6b10547218582df9abbddb2825adbc",
+    "requester_pkcs8_der_b64": "MC4CAQAwBQYDK2VuBCIEIESzT7rk4mmspFPYUwytVg66axBUchhYLfmrvdsoJa28",
+    "requester_public_hex": "1a8135da90b18c09923a12b2a16814159fdb15e8c16ed63fe46805df88067828",
+    "ephemeral_scalar_hex": "9c9dd0ccdc3b96fba8885649bc88553842818f625f028eedd72c62fafc7bda4a",
+    "ephemeral_public_hex": "40b08a1576c8ffe6c6d3b0866b498982177c2339c4702254b7e2ea830b542e59",
+    "fingerprint_hash": "4c1472da19ce90780102966ef56c4b0a1626024391c533a479c2adfaf519b362",
+    "fingerprint_words": "ferry-boat-ivory-valley-brick-summit-mirror-kayak",
+    "normalized_words_sample": "ferry-boat-ivory-valley-brick-summit-mirror-kayak",
+    "derived_aes_key_hex": "12a3dcdf55ae60dbb09b568eb25b2e40ee7ce9d14f73e83dd51d5b703239764d",
+    "header": "{\"v\":2,\"grant_id\":\"bdea73c2-3fe8-413f-8a01-3ef85eb65cee\",\"request_id\":\"e154e9cb-4b6d-417e-8813-7b6cd827004e\",\"agent\":\"agent-beta\",\"approver\":\"operator\",\"approver_key\":\"1b8b6a6892e9ae6cd03764ec52a54fa570ef09bcf08c6c53c12fd8f798da22ee\",\"fingerprint\":\"4c1472da19ce90780102966ef56c4b0a1626024391c533a479c2adfaf519b362\",\"issued_at\":\"2026-12-10T03:00:00.000Z\",\"expires_at\":\"2026-12-10T03:15:00.000Z\",\"adapters\":[\"nats\"]}",
+    "plain_b64": "eyJ2IjoxLCJhZ2VudCI6ImFnZW50LWJldGEiLCJyb2xlIjoiYmFja2VuZCIsImFwcHJvdmVyIjoib3BlcmF0b3IiLCJhZGFwdGVycyI6eyJuYXRzIjp7InR5cGUiOiJuYXRzIiwiY3JlZGVudGlhbHMiOnsiQUdFTlRfQlVTX05BVFNfVVNFUiI6ImFnZW50LWJldGEiLCJBR0VOVF9CVVNfTkFUU19QQVNTV09SRCI6ImdvbGRlbi10ZXN0LXB3LXZhbHVlLTEifSwiY29uZmlnIjp7InNlcnZlcnMiOlsidGxzOi8vMTI3LjAuMC4xOjQyMjIiXSwibmFtZXNwYWNlIjoiYnVzIn19fSwicmVnaXN0cnkiOnsiYWdlbnRzIjp7ImFnZW50LWJldGEiOnsibWF5X3NlbmQiOlsiQUNLIiwiUFJPR1JFU1MiLCJRVUVTVElPTiIsIkFOU1dFUiIsIkVWSURFTkNFIl19LCJvcGVyYXRvciI6eyJtYXlfc2VuZCI6IioiLCJraW5kIjoicGVyc29uIn19fX0=",
+    "sealed": {
+      "epk": "40b08a1576c8ffe6c6d3b0866b498982177c2339c4702254b7e2ea830b542e59",
+      "nonce": "151a1383800e614efd4a8977",
+      "ct": "44ca263c6261d00f8e16c460babf287c4e34fbf0b648775c72adc412f6a32b6d496d67b8affc42d844246ae1a39ffbf52941df4641be024aa7ddc52e65e18eda8954dc81fe34d22dcf7b9167a57d42b9d45eb497985e167200c3035d0a6ff7ce63c5d25082d25d899c43937555aff77c464754a0d00d7d6f7bf91b7a3c6e094b0a0d41431d954575b1d9c14e333c1f107d7dbfa751c7bb7f8f372857f830393d211f526fd678674d8ac4c8870cde79c53f47bb88cc8cd302946afe80ca1056a41436736c4d9a1e1b7c867580f00a91c882396cef4617b82b21b70e152a43552370adb0378beaeb45467ce7a85003ea93c0ff1ef963b68281bc0dea90341a15ac93feebc919b6f9c852c7129f43ffdce268023d448f60e71abe0c25a7ceadba03a0f126a0ca5d48e5897ecc2d18274129a6ba5127e8558fd4b11b566f2b5a9aed6b0379e03ccbf8bd6f28fed37d6cd8001a9b99ce274fad11f98bad48d75e81103b4a0bc8acc633b87d2bd05631249c905815f0fbce1847519323d69115e135c3fcfbe3563ef7929aa980a1607a78755afe7ee476e3866572ad65cf3480",
+      "tag": "5d4e90bd6f663b66558e137bcd95e462"
+    },
+    "sig": "80e1f8fab4968364bdfbd6b102a151e6c9607e78f60dfb89f95bca06ad897bc5cfb58d91db1e51b434db64f9c81a2893ceb3b476f3b16198c45d459130e6d00d",
+    "grant_payload": {
+      "v": 2,
+      "h": "{\"v\":2,\"grant_id\":\"bdea73c2-3fe8-413f-8a01-3ef85eb65cee\",\"request_id\":\"e154e9cb-4b6d-417e-8813-7b6cd827004e\",\"agent\":\"agent-beta\",\"approver\":\"operator\",\"approver_key\":\"1b8b6a6892e9ae6cd03764ec52a54fa570ef09bcf08c6c53c12fd8f798da22ee\",\"fingerprint\":\"4c1472da19ce90780102966ef56c4b0a1626024391c533a479c2adfaf519b362\",\"issued_at\":\"2026-12-10T03:00:00.000Z\",\"expires_at\":\"2026-12-10T03:15:00.000Z\",\"adapters\":[\"nats\"]}",
+      "epk": "40b08a1576c8ffe6c6d3b0866b498982177c2339c4702254b7e2ea830b542e59",
+      "nonce": "151a1383800e614efd4a8977",
+      "ct": "44ca263c6261d00f8e16c460babf287c4e34fbf0b648775c72adc412f6a32b6d496d67b8affc42d844246ae1a39ffbf52941df4641be024aa7ddc52e65e18eda8954dc81fe34d22dcf7b9167a57d42b9d45eb497985e167200c3035d0a6ff7ce63c5d25082d25d899c43937555aff77c464754a0d00d7d6f7bf91b7a3c6e094b0a0d41431d954575b1d9c14e333c1f107d7dbfa751c7bb7f8f372857f830393d211f526fd678674d8ac4c8870cde79c53f47bb88cc8cd302946afe80ca1056a41436736c4d9a1e1b7c867580f00a91c882396cef4617b82b21b70e152a43552370adb0378beaeb45467ce7a85003ea93c0ff1ef963b68281bc0dea90341a15ac93feebc919b6f9c852c7129f43ffdce268023d448f60e71abe0c25a7ceadba03a0f126a0ca5d48e5897ecc2d18274129a6ba5127e8558fd4b11b566f2b5a9aed6b0379e03ccbf8bd6f28fed37d6cd8001a9b99ce274fad11f98bad48d75e81103b4a0bc8acc633b87d2bd05631249c905815f0fbce1847519323d69115e135c3fcfbe3563ef7929aa980a1607a78755afe7ee476e3866572ad65cf3480",
+      "tag": "5d4e90bd6f663b66558e137bcd95e462",
+      "sig": "80e1f8fab4968364bdfbd6b102a151e6c9607e78f60dfb89f95bca06ad897bc5cfb58d91db1e51b434db64f9c81a2893ceb3b476f3b16198c45d459130e6d00d"
+    },
+    "request_blob_line": "agent-bus-enroll-request/2 {\"id\":\"e154e9cb-4b6d-417e-8813-7b6cd827004e\",\"agent\":\"agent-beta\",\"public_key\":\"1a8135da90b18c09923a12b2a16814159fdb15e8c16ed63fe46805df88067828\",\"fingerprint\":\"ferry-boat-ivory-valley-brick-summit-mirror-kayak\",\"to\":\"operator\",\"adapters\":[\"nats\"],\"at\":\"2026-12-10T02:59:00.000Z\"}",
+    "request_parsed": {
+      "id": "e154e9cb-4b6d-417e-8813-7b6cd827004e",
+      "agent": "agent-beta",
+      "public_key": "1a8135da90b18c09923a12b2a16814159fdb15e8c16ed63fe46805df88067828",
+      "fingerprint": "ferry-boat-ivory-valley-brick-summit-mirror-kayak",
+      "to": "operator",
+      "adapters": [
+        "nats"
+      ],
+      "at": "2026-12-10T02:59:00.000Z"
+    },
+    "grant_blob_line": "agent-bus-enroll-grant/2 {\"v\":2,\"h\":\"{\\\"v\\\":2,\\\"grant_id\\\":\\\"bdea73c2-3fe8-413f-8a01-3ef85eb65cee\\\",\\\"request_id\\\":\\\"e154e9cb-4b6d-417e-8813-7b6cd827004e\\\",\\\"agent\\\":\\\"agent-beta\\\",\\\"approver\\\":\\\"operator\\\",\\\"approver_key\\\":\\\"1b8b6a6892e9ae6cd03764ec52a54fa570ef09bcf08c6c53c12fd8f798da22ee\\\",\\\"fingerprint\\\":\\\"4c1472da19ce90780102966ef56c4b0a1626024391c533a479c2adfaf519b362\\\",\\\"issued_at\\\":\\\"2026-12-10T03:00:00.000Z\\\",\\\"expires_at\\\":\\\"2026-12-10T03:15:00.000Z\\\",\\\"adapters\\\":[\\\"nats\\\"]}\",\"epk\":\"40b08a1576c8ffe6c6d3b0866b498982177c2339c4702254b7e2ea830b542e59\",\"nonce\":\"151a1383800e614efd4a8977\",\"ct\":\"44ca263c6261d00f8e16c460babf287c4e34fbf0b648775c72adc412f6a32b6d496d67b8affc42d844246ae1a39ffbf52941df4641be024aa7ddc52e65e18eda8954dc81fe34d22dcf7b9167a57d42b9d45eb497985e167200c3035d0a6ff7ce63c5d25082d25d899c43937555aff77c464754a0d00d7d6f7bf91b7a3c6e094b0a0d41431d954575b1d9c14e333c1f107d7dbfa751c7bb7f8f372857f830393d211f526fd678674d8ac4c8870cde79c53f47bb88cc8cd302946afe80ca1056a41436736c4d9a1e1b7c867580f00a91c882396cef4617b82b21b70e152a43552370adb0378beaeb45467ce7a85003ea93c0ff1ef963b68281bc0dea90341a15ac93feebc919b6f9c852c7129f43ffdce268023d448f60e71abe0c25a7ceadba03a0f126a0ca5d48e5897ecc2d18274129a6ba5127e8558fd4b11b566f2b5a9aed6b0379e03ccbf8bd6f28fed37d6cd8001a9b99ce274fad11f98bad48d75e81103b4a0bc8acc633b87d2bd05631249c905815f0fbce1847519323d69115e135c3fcfbe3563ef7929aa980a1607a78755afe7ee476e3866572ad65cf3480\",\"tag\":\"5d4e90bd6f663b66558e137bcd95e462\",\"sig\":\"80e1f8fab4968364bdfbd6b102a151e6c9607e78f60dfb89f95bca06ad897bc5cfb58d91db1e51b434db64f9c81a2893ceb3b476f3b16198c45d459130e6d00d\"}",
+    "noisy_grant_text": "Here is the grant:\n```\n> “agent-bus-enroll-grant/2 {\"v\":2,\"h\":\"{\\\"v\\\":2,\\\"grant_id\\\":\\\"bdea73c2-3fe8-413f-8a01-3ef85eb65cee\\\",\\\"request_id\\\":\\\"e154e9cb-4b6d-417e-8813-7b6cd827004e\\\",\\\"agent\\\":\\\"agent-beta\\\",\\\"approver\\\":\\\"operator\\\",\\\"approver_key\\\":\\\"1b8b6a6892e9ae6cd03764ec52a54fa570ef09bcf08c6c53c12fd8f798da22ee\\\",\\\"fingerprint\\\":\\\"4c1472da19ce90780102966ef56c4b0a1626024391c533a479c2adfaf519b362\\\",\\\"issued_at\\\":\\\"2026-12-10T03:00:00.000Z\\\",\\\"expires_at\\\":\\\"2026-12-10T03:15:00.000Z\\\",\\\"adapters\\\":[\\\"nats\\\"]}\",\"epk\":\"40b08a1576c8ffe6c6d3b0866b498982177c2339c4702254b7e2ea830b542e59\",\"nonce\":\"151a1383800e614efd4a8977\",\"ct\":\"44ca263c6261d00f8e16c460babf287c4e34fbf0b648775c72adc412f6a32b6d496d67b8affc42d844246ae1a39ffbf52941df4641be024aa7ddc52e65e18eda8954dc81fe34d22dcf7b9167a57d42b9d45eb497985e167200c3035d0a6ff7ce63c5d25082d25d899c43937555aff77c464754a0d00d7d6f7bf91b7a3c6e094b0a0d41431d954575b1d9c14e333c1f107d7dbfa751c7bb7f8f372857f830393d211f526fd678674d8ac4c8870cde79c53f47bb88cc8cd302946afe80ca1056a41436736c4d9a1e1b7c867580f00a91c882396cef4617b82b21b70e152a43552370adb0378beaeb45467ce7a85003ea93c0ff1ef963b68281bc0dea90341a15ac93feebc919b6f9c852c7129f43ffdce268023d448f60e71abe0c25a7ceadba03a0f126a0ca5d48e5897ecc2d18274129a6ba5127e8558fd4b11b566f2b5a9aed6b0379e03ccbf8bd6f28fed37d6cd8001a9b99ce274fad11f98bad48d75e81103b4a0bc8acc633b87d2bd05631249c905815f0fbce1847519323d69115e135c3fcfbe3563ef7929aa980a1607a78755afe7ee476e3866572ad65cf3480\",\"tag\":\"5d4e90bd6f663b66558e137bcd95e462\",\"sig\":\"80e1f8fab4968364bdfbd6b102a151e6c9607e78f60dfb89f95bca06ad897bc5cfb58d91db1e51b434db64f9c81a2893ceb3b476f3b16198c45d459130e6d00d\"}”\n```",
+    "max_blob_bytes_default": 3000
+  },
+  "nkeys_curve": {
+    "sender_seed_b64": "U1hBSlZKNU1DMlFJV1JaVEVQWkI2NFdWQ0RZVExTWE02QUY1S0VTSVhKUDNPTUhDSEZPV1pUVTZDWQ==",
+    "sender_public": "XBN3NMJXPDDEEAX3N2VNDNO3WO7YK4YWQXTGA6GHF55SIH4WI6MG3LIU",
+    "recipient_seed_b64": "U1hBSUdaS05ZNkNRQVhMSE1TS1VITlk0MlA2Q0tVS0VIQVVJV0M2VFBHREg3Tk9SUFRGQldVTzU0UQ==",
+    "recipient_public": "XB4TXMYOSEFV47FQYAYLUPT3AD3OA67OJ5ELDOSXDTMEFOVPLTCGEIEE",
+    "nonce_hex": "d60b19ffacdc806d6364a991895577262fe55f3d7692ed57",
+    "plain_utf8": "{\"v\":1,\"result\":{\"ok\":true,\"seq\":7}}",
+    "sealed_b64": "eGt2MdYLGf+s3IBtY2SpkYlVdyYv5V89dpLtVwBpCbJ4fkBKO26nDZ++n8PIL70ZCuKk/cgLC4Iys6woXkYJx+YTMHiWXz1sICF41TDOdD0="
+  }
+}

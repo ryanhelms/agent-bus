@@ -15,6 +15,6 @@ jobs:
   vendor:
     uses: ryanhelms/marketplace/.github/workflows/vendor.yml@9fe34985fc03345b906134aeea5c3c092cfb95e2
     with:
-      plugin-path: .
+      plugin-path: plugins/agent-bus
     secrets:
       app-private-key: ${{ secrets.APP_PRIVATE_KEY }}

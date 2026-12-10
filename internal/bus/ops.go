@@ -1,0 +1,654 @@
+package bus
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/ryanhelms/agent-bus/internal/adapters"
+	"github.com/ryanhelms/agent-bus/internal/config"
+	"github.com/ryanhelms/agent-bus/internal/envelope"
+	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/events"
+	"github.com/ryanhelms/agent-bus/internal/extensions"
+	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/natsutil"
+	"github.com/ryanhelms/agent-bus/internal/protocol"
+	"github.com/ryanhelms/agent-bus/internal/router"
+)
+
+// SendOptions parameterizes Send.
+type SendOptions struct {
+	To             string
+	Marker         string
+	Subject        string
+	Body           string
+	Thread         string
+	Room           string
+	Needs          string
+	ReplyTo        string
+	Refs           []string
+	TTLSeconds     *float64
+	Record         bool
+	SubmissionID   string
+	ProtocolFields map[string]any
+	MachineFields  *envelope.MachineLineFields
+}
+
+// Send dispatches a message through Context.Router and formats a golden-compatible result map.
+func (c *Context) Send(ctx context.Context, opts SendOptions) (map[string]any, error) {
+	if c.Router == nil {
+		return nil, buserr.New("bad_config", "router not initialized")
+	}
+	var roomPtr *string
+	if opts.Room != "" {
+		rm := opts.Room
+		roomPtr = &rm
+	}
+	var repPtr *string
+	if opts.ReplyTo != "" {
+		rp := opts.ReplyTo
+		repPtr = &rp
+	}
+	var recPtr *bool
+	if opts.Record {
+		b := true
+		recPtr = &b
+	}
+	res, err := c.Router.Send(ctx, router.SendRequest{
+		To:             opts.To,
+		Room:           roomPtr,
+		Thread:         opts.Thread,
+		Marker:         strings.ToUpper(opts.Marker),
+		Subject:        opts.Subject,
+		Body:           opts.Body,
+		Refs:           opts.Refs,
+		ReplyTo:        repPtr,
+		Needs:          opts.Needs,
+		TTL:            opts.TTLSeconds,
+		Record:         recPtr,
+		SubmissionID:   opts.SubmissionID,
+		ProtocolFields: opts.ProtocolFields,
+		MachineFields:  opts.MachineFields,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return FormatSendResult(res, opts.SubmissionID), nil
+}
+
+// FormatSendResult converts router.SendResult into canonical JSON response shape matching Node v1.4.0.
+func FormatSendResult(res *router.SendResult, submissionID string) map[string]any {
+	deliv := make([]map[string]any, 0, len(res.Receipts))
+	for _, r := range res.Receipts {
+		deliv = append(deliv, map[string]any{
+			"adapter": r.Adapter,
+			"receipt": r,
+		})
+	}
+	failed := res.Failed
+	if failed == nil {
+		failed = []router.RouteFailure{}
+	}
+	out := map[string]any{
+		"envelope":      res.Envelope,
+		"delivered":     deliv,
+		"skipped":       []any{},
+		"failed":        failed,
+		"missing":       []any{},
+		"record":        res.Recorded,
+		"notices":       []any{},
+		"auto_archived": []any{},
+	}
+	if submissionID != "" {
+		out["submission_id"] = submissionID
+	}
+	return out
+}
+
+// InboxOptions parameterizes Inbox.
+type InboxOptions struct {
+	Thread         string
+	Room           string
+	Markers        []string
+	Needs          []string
+	InfoOnly       bool
+	MetadataOnly   bool
+	IncludeHandled bool
+	Peek           bool
+	Chronological  bool
+	Limit          int
+}
+
+// Inbox reads and classifies messages without code duplication between CLI and MCP.
+func (c *Context) Inbox(ctx context.Context, opts InboxOptions) (*router.ReceiveResult, []map[string]any, error) {
+	if c.Router == nil {
+		return nil, nil, buserr.New("bad_config", "router not initialized")
+	}
+	var roomPtr *string
+	if opts.Room != "" {
+		rm := opts.Room
+		roomPtr = &rm
+	}
+	rcv, err := c.Router.Receive(ctx, router.ReceiveFilter{
+		Thread:         opts.Thread,
+		Room:           roomPtr,
+		Markers:        opts.Markers,
+		Needs:          opts.Needs,
+		InfoOnly:       opts.InfoOnly,
+		IncludeHandled: opts.IncludeHandled,
+		Chronological:  opts.Chronological,
+		Limit:          opts.Limit,
+		DryRun:         opts.Peek,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if opts.MetadataOnly {
+		return rcv, router.WaitMetadata(rcv.Messages), nil
+	}
+	rows := make([]map[string]any, 0, len(rcv.Messages))
+	for _, m := range rcv.Messages {
+		if m.Envelope == nil {
+			continue
+		}
+		b, _ := json.Marshal(m.Envelope)
+		var row map[string]any
+		_ = json.Unmarshal(b, &row)
+		kind := m.Kind
+		if kind == "" {
+			kind = "agent"
+		}
+		row["adapter"] = m.Adapter
+		row["cursor"] = m.Cursor
+		row["held"] = m.Held
+		row["handled"] = m.Handled
+		row["kind"] = kind
+		rows = append(rows, row)
+	}
+	return rcv, rows, nil
+}
+
+// ReplyOptions parameterizes Reply.
+type ReplyOptions struct {
+	ID           string
+	Body         string
+	Marker       string
+	Needs        string
+	Keep         bool
+	SubmissionID string
+	NoReply      bool
+	TTLSeconds   *float64
+	Refs         []string
+}
+
+// Reply answers an inbound message by ID or unique prefix, marks handled via WithAckClaims if configured, and flushes ACKs.
+func (c *Context) Reply(ctx context.Context, opts ReplyOptions) (map[string]any, error) {
+	if c.Router == nil {
+		return nil, buserr.New("bad_config", "router not initialized")
+	}
+	rcv, err := c.Router.Receive(ctx, router.ReceiveFilter{IncludeHandled: true, DryRun: true})
+	if err != nil {
+		return nil, err
+	}
+	var hits []router.InboxItem
+	for _, m := range rcv.Messages {
+		if m.Envelope != nil && (m.Envelope.ID == opts.ID || strings.HasPrefix(m.Envelope.ID, opts.ID)) {
+			hits = append(hits, m)
+		}
+	}
+	if len(hits) != 1 {
+		return nil, buserr.New("usage", fmt.Sprintf("%s matches %d messages in your inbox", opts.ID, len(hits)))
+	}
+	orig := hits[0]
+	e := orig.Envelope
+	inRoom := e.Room != nil && e.To == *e.Room
+	target := e.From
+	var roomPtr *string
+	if inRoom {
+		target = *e.Room
+		rm := *e.Room
+		roomPtr = &rm
+	}
+	marker := "ANSWER"
+	if opts.Marker != "" {
+		marker = strings.ToUpper(opts.Marker)
+	}
+	open := !orig.Handled && !opts.Keep
+
+	var out map[string]any
+	work := func(held []*envelope.Envelope) error {
+		if open && len(held) == 0 {
+			return buserr.New("claimed_elsewhere", "Another session of this agent is handling this message. Nothing was sent.")
+		}
+		res, sErr := c.Router.Send(ctx, router.SendRequest{
+			SubmissionID: opts.SubmissionID,
+			To:           target,
+			Room:         roomPtr,
+			Marker:       marker,
+			Subject:      e.Subject,
+			Body:         opts.Body,
+			Thread:       e.Thread,
+			ReplyTo:      &e.ID,
+			Needs:        opts.Needs,
+			TTL:          opts.TTLSeconds,
+			Refs:         opts.Refs,
+		})
+		if sErr != nil {
+			return sErr
+		}
+		whole := len(res.Failed) == 0
+		acked := []string{}
+		var ackSent, ackFailed []map[string]any
+		if whole && len(held) > 0 {
+			if e.Needs == "ack" && !opts.NoReply {
+				_ = QueueAck(ctx, c.Router, e)
+				ackSent, ackFailed, _ = FlushAcks(ctx, c.Router)
+			}
+			_ = c.Router.MarkHandled(ctx, []router.InboxItem{orig}, "accepted")
+			acked = append(acked, e.ID)
+		}
+		out = FormatSendResult(res, opts.SubmissionID)
+		if ackSent == nil {
+			ackSent = []map[string]any{}
+		}
+		if ackFailed == nil {
+			ackFailed = []map[string]any{}
+		}
+		out["acked"] = acked
+		out["ack_sent"] = ackSent
+		out["ack_failed"] = ackFailed
+		return nil
+	}
+
+	if open && c.Identity != nil {
+		if err := c.Identity.WithAckClaims(ctx, []*envelope.Envelope{e}, work); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := work([]*envelope.Envelope{e}); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// AckOptions parameterizes Ack.
+type AckOptions struct {
+	IDs      []string
+	All      bool
+	InfoOnly bool
+	Markers  []string
+	Needs    []string
+	Thread   string
+	Room     string
+	NoReply  bool
+}
+
+// Ack marks matching unhandled messages as handled and sends requested ACK replies.
+func (c *Context) Ack(ctx context.Context, opts AckOptions) (map[string]any, error) {
+	if c.Router == nil {
+		return nil, buserr.New("bad_config", "router not initialized")
+	}
+	selective := len(opts.Markers) > 0 || len(opts.Needs) > 0 || opts.InfoOnly || opts.Thread != "" || opts.Room != ""
+	if len(opts.IDs) == 0 && !opts.All && !selective {
+		return nil, buserr.New("usage", "ack requires a message ID, --all, or a selective filter (--marker, --needs, --info-only)")
+	}
+	if len(opts.IDs) > 0 && (opts.All || selective) {
+		return nil, buserr.New("usage", "cannot combine message IDs with --all or selective filters")
+	}
+
+	var roomPtr *string
+	if opts.Room != "" {
+		rm := opts.Room
+		roomPtr = &rm
+	}
+	filter := router.ReceiveFilter{DryRun: true}
+	if len(opts.IDs) == 0 {
+		filter = router.ReceiveFilter{
+			Thread:   opts.Thread,
+			Room:     roomPtr,
+			Markers:  opts.Markers,
+			Needs:    opts.Needs,
+			InfoOnly: opts.InfoOnly,
+			DryRun:   true,
+		}
+	}
+	rcv, err := c.Router.Receive(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	chosen := rcv.Messages
+	if len(opts.IDs) > 0 {
+		chosen = make([]router.InboxItem, 0, len(opts.IDs))
+		for _, id := range opts.IDs {
+			var hits []router.InboxItem
+			for _, m := range rcv.Messages {
+				if m.Envelope != nil && (m.Envelope.ID == id || strings.HasPrefix(m.Envelope.ID, id)) {
+					hits = append(hits, m)
+				}
+			}
+			if len(hits) != 1 {
+				return nil, buserr.New("usage", fmt.Sprintf("%s matches %d unhandled messages", id, len(hits)))
+			}
+			chosen = append(chosen, hits[0])
+		}
+	}
+
+	envs := make([]*envelope.Envelope, 0, len(chosen))
+	byID := make(map[string]router.InboxItem, len(chosen))
+	for _, m := range chosen {
+		if m.Envelope != nil {
+			envs = append(envs, m.Envelope)
+			byID[m.Envelope.ID] = m
+		}
+	}
+	var acked []string
+	var ackFailed []map[string]any
+	work := func(held []*envelope.Envelope) error {
+		heldItems := make([]router.InboxItem, 0, len(held))
+		for _, e := range held {
+			if it, ok := byID[e.ID]; ok {
+				heldItems = append(heldItems, it)
+			}
+			if !opts.NoReply && e.Needs == "ack" {
+				_ = QueueAck(ctx, c.Router, e)
+			}
+			acked = append(acked, e.ID)
+		}
+		if len(held) > 0 && !opts.NoReply {
+			_, ackFailed, _ = FlushAcks(ctx, c.Router)
+		}
+		return c.Router.MarkHandled(ctx, heldItems, "accepted")
+	}
+
+	if c.Identity != nil && len(envs) > 0 {
+		if err := c.Identity.WithAckClaims(ctx, envs, work); err != nil {
+			return nil, err
+		}
+	} else if err := work(envs); err != nil {
+		return nil, err
+	}
+	if acked == nil {
+		acked = []string{}
+	}
+	if ackFailed == nil {
+		ackFailed = []map[string]any{}
+	}
+	return map[string]any{"acked": acked, "failed": ackFailed}, nil
+}
+
+// Threads summarizes inbound+outbox message threads and unhandled counts.
+func (c *Context) Threads(ctx context.Context) ([]map[string]any, error) {
+	if c.Router == nil {
+		return nil, buserr.New("bad_config", "router not initialized")
+	}
+	rcv, err := c.Router.Receive(ctx, router.ReceiveFilter{IncludeHandled: true, DryRun: true})
+	if err != nil {
+		return nil, err
+	}
+	type tRow struct {
+		Room      string
+		Thread    string
+		Messages  int
+		Unhandled int
+		LastTS    string
+		Last      string
+	}
+	rows := map[string]*tRow{}
+	add := func(e *envelope.Envelope, handled, sent bool) {
+		if e == nil {
+			return
+		}
+		rm := "-"
+		if e.Room != nil && *e.Room != "" {
+			rm = *e.Room
+		}
+		key := rm + "/" + e.Thread
+		r := rows[key]
+		if r == nil {
+			r = &tRow{Room: rm, Thread: e.Thread}
+			rows[key] = r
+		}
+		r.Messages++
+		if !sent && !handled {
+			r.Unhandled++
+		}
+		if e.TS >= r.LastTS {
+			r.LastTS = e.TS
+			r.Last = e.From + ": " + e.Marker
+		}
+	}
+	for _, m := range rcv.Messages {
+		add(m.Envelope, m.Handled, false)
+	}
+	for _, ad := range c.Adapters {
+		if ad == nil {
+			continue
+		}
+		if paused, _ := c.State.IsPaused(ctx, ad.Name()); paused {
+			continue
+		}
+		hist, _ := ad.History(ctx, adapters.HistoryFilter{Address: c.AddressFor(c.Endpoint, ad), Box: "outbox"})
+		for _, item := range hist {
+			add(item.Envelope, true, true)
+		}
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, map[string]any{
+			"room":      r.Room,
+			"thread":    r.Thread,
+			"messages":  r.Messages,
+			"unhandled": r.Unhandled,
+			"last_ts":   r.LastTS,
+			"last":      r.Last,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i]["last_ts"].(string) > out[j]["last_ts"].(string)
+	})
+	return out, nil
+}
+
+// CreateExtensionHost wires an ExtensionHost over the configured NATS backbone and File/Memory ExtensionStore.
+func CreateExtensionHost(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, nameFilter string) (*extensions.ExtensionHost, error) {
+	extCfg, _ := cfg.Raw["extensions"].(map[string]any)
+	if nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
+		return nil, buserr.New("not_found", "unknown extension "+nameFilter)
+	}
+	var src extensions.EventSource
+	adMap, _ := cfg.Raw["adapters"].(map[string]any)
+	for name, rawAd := range adMap {
+		m, _ := rawAd.(map[string]any)
+		if m == nil {
+			continue
+		}
+		tp, _ := m["type"].(string)
+		if tp == "" {
+			tp = name
+		}
+		if tp == "nats" {
+			cc := natsutil.ClientConfigFromMap(m)
+			src = extensions.NewNatsEventSource(extensions.NatsEventSourceOptions{
+				Name:     name,
+				Config:   cc,
+				Env:      env,
+				Agent:    cfg.Agent(),
+				Identity: sess,
+			})
+			break
+		}
+	}
+	if src == nil {
+		src = extensions.NewMemoryEventSource("local")
+	}
+
+	store := extensions.NewFileExtensionStore(filepath.Join(cfg.Root(), "state"), false)
+	host := extensions.NewExtensionHost(extensions.HostOptions{
+		EventSource:          src,
+		Store:                store,
+		Identity:             sess,
+		Protocol:             proto,
+		Events:               evBus,
+		AttachRuntimeOnStart: true,
+	})
+
+	admins := resolveRoomAdmins(cfg.Raw)
+	var names []string
+	for n := range extCfg {
+		if nameFilter == "" || n == nameFilter {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		rawCfg, _ := extCfg[n].(map[string]any)
+		ext, err := extensions.CreateExtension(n, rawCfg, extensions.FactoryDeps{
+			Agent:  cfg.Agent(),
+			Admins: admins,
+			Env:    env,
+		})
+		if err != nil {
+			_ = host.Close(ctx)
+			return nil, err
+		}
+		if err := host.Register(ext); err != nil {
+			_ = host.Close(ctx)
+			return nil, err
+		}
+	}
+	return host, nil
+}
+
+// ParseTTLDuration parses seconds or `<n>[smhd]` durations cleanly.
+func ParseTTLDuration(raw string) (*float64, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	mult := 1.0
+	numStr := raw
+	last := raw[len(raw)-1]
+	switch last {
+	case 's':
+		numStr = raw[:len(raw)-1]
+	case 'm':
+		mult = 60
+		numStr = raw[:len(raw)-1]
+	case 'h':
+		mult = 3600
+		numStr = raw[:len(raw)-1]
+	case 'd':
+		mult = 86400
+		numStr = raw[:len(raw)-1]
+	}
+	n, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || n < 0 {
+		return nil, buserr.New("usage", fmt.Sprintf(`--ttl "%s": use seconds or a number with s, m, h or d`, raw))
+	}
+	val := n * mult
+	return &val, nil
+}
+
+// ArchiveSubject closes every open room matching subject across adapters.
+func (c *Context) ArchiveSubject(ctx context.Context, subject string) ([]map[string]any, error) {
+	rooms, err := c.Router.Rooms.ListRooms(ctx, router.ListRoomsOptions{State: "open"})
+	if err != nil {
+		return nil, err
+	}
+	var out []map[string]any
+	for _, rm := range rooms {
+		if rm["subject"] == subject {
+			name, _ := rm["name"].(string)
+			_, err := c.Router.Rooms.Archive(ctx, name)
+			if err != nil {
+				out = append(out, map[string]any{"room": name, "ok": false, "error": err.Error()})
+			} else {
+				out = append(out, map[string]any{"room": name, "ok": true})
+			}
+		}
+	}
+	if out == nil {
+		out = []map[string]any{}
+	}
+	return out, nil
+}
+
+// SyncRooms reconciles local room state across configured RoomCapable adapters.
+func (c *Context) SyncRooms(ctx context.Context, singleRoom string) (map[string]any, error) {
+	var merged []string
+	var errs []map[string]any
+	for _, ad := range c.Adapters {
+		rc, ok := ad.(adapters.RoomCapable)
+		if !ok {
+			continue
+		}
+		var list []adapters.Room
+		if singleRoom != "" {
+			r, err := rc.VisibleRoom(ctx, singleRoom)
+			if err != nil {
+				errs = append(errs, map[string]any{"adapter": ad.Name(), "error": err.Error()})
+				continue
+			}
+			if r != nil {
+				list = append(list, *r)
+			}
+		} else {
+			l, err := rc.ListRooms(ctx)
+			if err != nil {
+				errs = append(errs, map[string]any{"adapter": ad.Name(), "error": err.Error()})
+				continue
+			}
+			list = l
+		}
+		for _, r := range list {
+			raw := map[string]any{
+				"name":       r.Name,
+				"purpose":    r.Purpose,
+				"subject":    r.Subject,
+				"private":    r.Private,
+				"owner":      r.Owner,
+				"state":      r.State,
+				"created_at": r.CreatedAt,
+				"refs":       r.Refs,
+			}
+			if err := c.State.PutRoom(ctx, raw); err == nil && !slices.Contains(merged, r.Name) {
+				merged = append(merged, r.Name)
+			}
+		}
+	}
+	if merged == nil {
+		merged = []string{}
+	}
+	if errs == nil {
+		errs = []map[string]any{}
+	}
+	return map[string]any{"merged": merged, "errors": errs}, nil
+}
+
+// RoomCreatePayload mirrors Node `room_create` output shape cleanly.
+func RoomCreatePayload(res *adapters.CreateRoomResult, _ bool) map[string]any {
+	return map[string]any{
+		"room":     res.Room,
+		"created":  res.Created,
+		"adapters": map[string]any{},
+		"skipped":  []any{},
+	}
+}
+
+func sha256StringHex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func init() {
+	_ = os.DevNull
+}

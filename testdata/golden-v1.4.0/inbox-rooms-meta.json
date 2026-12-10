@@ -1,0 +1,333 @@
+{
+  "v": 1,
+  "inbox": {
+    "items": [
+      {
+        "adapter": "nats",
+        "cursor": "0000000000000001",
+        "kind": "agent",
+        "held": false,
+        "handled": false,
+        "envelope": {
+          "id": "dfab2704-c527-463c-8d05-a33ad694a2f5",
+          "room": "work-proj-101",
+          "thread": "PROJ-101",
+          "from": "agent-beta",
+          "to": "work-proj-101",
+          "marker": "PROGRESS",
+          "subject": "PROJ-101 Info chatter first chronologically",
+          "body": "Status update",
+          "refs": [],
+          "reply_to": null,
+          "needs": "none",
+          "ts": "2026-12-10T01:00:01.000Z",
+          "ttl": null,
+          "via": [
+            "nats"
+          ]
+        }
+      },
+      {
+        "adapter": "nats",
+        "cursor": "0000000000000002",
+        "kind": "agent",
+        "held": false,
+        "handled": false,
+        "envelope": {
+          "id": "0dbb412a-d0f5-4574-8f83-1df7ebaefde1",
+          "room": "work-proj-101",
+          "thread": "PROJ-101",
+          "from": "agent-delta",
+          "to": "agent-alpha",
+          "marker": "QUESTION",
+          "subject": "PROJ-101 Actionable question second",
+          "body": "Should we fail closed?",
+          "refs": [
+            "https://example.test/q/2"
+          ],
+          "reply_to": null,
+          "needs": "answer",
+          "ts": "2026-12-10T01:00:02.000Z",
+          "ttl": 3600,
+          "via": [
+            "nats"
+          ]
+        }
+      },
+      {
+        "adapter": "nats",
+        "cursor": "0000000000000003",
+        "kind": "agent",
+        "held": false,
+        "handled": false,
+        "envelope": {
+          "id": "33d608be-6360-4def-8e24-2959a3f1d5f9",
+          "room": "work-proj-105",
+          "thread": "PROJ-105",
+          "from": "agent-gamma",
+          "to": "agent-alpha",
+          "marker": "INVITE",
+          "subject": "Invite to work-proj-105",
+          "body": "Join work-proj-105",
+          "refs": [
+            "https://example.test/room/105"
+          ],
+          "reply_to": null,
+          "needs": "none",
+          "ts": "2026-12-10T01:00:03.000Z",
+          "ttl": null,
+          "via": [
+            "nats"
+          ]
+        }
+      },
+      {
+        "adapter": "slack",
+        "cursor": "1700000004.000100",
+        "kind": "person",
+        "held": false,
+        "handled": false,
+        "envelope": {
+          "id": "395cdc17-629c-4de3-828d-efd348ba8e9d",
+          "room": null,
+          "thread": "PROJ-101",
+          "from": "operator",
+          "to": "agent-alpha",
+          "marker": "ASK",
+          "subject": "Check rollout",
+          "body": "Check rollout status",
+          "refs": [],
+          "reply_to": null,
+          "needs": "none",
+          "ts": "2026-12-10T01:00:04.000Z",
+          "ttl": null,
+          "via": [
+            "slack"
+          ]
+        }
+      }
+    ],
+    "priority_classifications": [
+      {
+        "id": "dfab2704-c527-463c-8d05-a33ad694a2f5",
+        "tier": "info",
+        "rank": 2
+      },
+      {
+        "id": "0dbb412a-d0f5-4574-8f83-1df7ebaefde1",
+        "tier": "actionable",
+        "rank": 1
+      },
+      {
+        "id": "33d608be-6360-4def-8e24-2959a3f1d5f9",
+        "tier": "control",
+        "rank": 0
+      },
+      {
+        "id": "395cdc17-629c-4de3-828d-efd348ba8e9d",
+        "tier": "info",
+        "rank": 2
+      }
+    ],
+    "priority_order": [
+      "33d608be-6360-4def-8e24-2959a3f1d5f9",
+      "0dbb412a-d0f5-4574-8f83-1df7ebaefde1",
+      "dfab2704-c527-463c-8d05-a33ad694a2f5",
+      "395cdc17-629c-4de3-828d-efd348ba8e9d"
+    ],
+    "chronological_order": [
+      "dfab2704-c527-463c-8d05-a33ad694a2f5",
+      "0dbb412a-d0f5-4574-8f83-1df7ebaefde1",
+      "33d608be-6360-4def-8e24-2959a3f1d5f9",
+      "395cdc17-629c-4de3-828d-efd348ba8e9d"
+    ],
+    "info_only_ids": [
+      "dfab2704-c527-463c-8d05-a33ad694a2f5"
+    ],
+    "needs_answer_ids": [
+      "0dbb412a-d0f5-4574-8f83-1df7ebaefde1"
+    ],
+    "marker_filtered_ids": [
+      "dfab2704-c527-463c-8d05-a33ad694a2f5",
+      "33d608be-6360-4def-8e24-2959a3f1d5f9"
+    ],
+    "wait_metadata": [
+      {
+        "id": "33d608be-6360-4def-8e24-2959a3f1d5f9",
+        "from": "agent-gamma",
+        "to": "agent-alpha",
+        "room": "work-proj-105",
+        "thread": "PROJ-105",
+        "marker": "INVITE",
+        "needs": "none",
+        "subject": "Invite to work-proj-105",
+        "kind": "agent",
+        "ts": "2026-12-10T01:00:03.000Z",
+        "refs": [
+          "https://example.test/room/105"
+        ]
+      },
+      {
+        "id": "0dbb412a-d0f5-4574-8f83-1df7ebaefde1",
+        "from": "agent-delta",
+        "to": "agent-alpha",
+        "room": "work-proj-101",
+        "thread": "PROJ-101",
+        "marker": "QUESTION",
+        "needs": "answer",
+        "subject": "PROJ-101 Actionable question second",
+        "kind": "agent",
+        "ts": "2026-12-10T01:00:02.000Z",
+        "refs": [
+          "https://example.test/q/2"
+        ]
+      },
+      {
+        "id": "dfab2704-c527-463c-8d05-a33ad694a2f5",
+        "from": "agent-beta",
+        "to": "work-proj-101",
+        "room": "work-proj-101",
+        "thread": "PROJ-101",
+        "marker": "PROGRESS",
+        "needs": "none",
+        "subject": "PROJ-101 Info chatter first chronologically",
+        "kind": "agent",
+        "ts": "2026-12-10T01:00:01.000Z",
+        "refs": []
+      },
+      {
+        "id": "395cdc17-629c-4de3-828d-efd348ba8e9d",
+        "from": "operator",
+        "to": "agent-alpha",
+        "room": null,
+        "thread": "PROJ-101",
+        "marker": "ASK",
+        "needs": "none",
+        "subject": "Check rollout",
+        "kind": "person",
+        "ts": "2026-12-10T01:00:04.000Z",
+        "refs": []
+      }
+    ]
+  },
+  "room_refs": {
+    "valid_refs": [
+      "https://github.com/ryanhelms/agent-bus/issues/1",
+      "git:branch/agent/alpha"
+    ],
+    "invalid_space_error_code": "bad_room_refs"
+  },
+  "advisory_meta": {
+    "cli_list": [
+      "role=architect",
+      "harness=claude",
+      "tools=git,gh"
+    ],
+    "parsed_meta": {
+      "harness": "claude",
+      "role": "architect",
+      "tools": "git,gh"
+    },
+    "normalized_meta": {
+      "role": "architect",
+      "tools": "git,gh"
+    },
+    "too_many_keys_error_code": "bad_metadata",
+    "sample_sessions": [
+      {
+        "address": "agent-alpha-claude-0123456789",
+        "alias": "agent-alpha-claude",
+        "host": "claude",
+        "repository": "agent-bus",
+        "mailbox": "agent-alpha",
+        "principal": "agent-alpha",
+        "lease_active": true,
+        "lease_until": "2026-12-10T01:01:00.000Z",
+        "metadata": {
+          "harness": "claude",
+          "role": "architect",
+          "tools": "git,gh"
+        }
+      },
+      {
+        "address": "agent-beta-codex-abcdef0123",
+        "alias": "agent-beta-codex",
+        "host": "codex",
+        "repository": "agent-bus",
+        "mailbox": "agent-beta",
+        "principal": "agent-beta",
+        "lease_active": false,
+        "lease_until": "2026-12-10T00:50:00.000Z",
+        "metadata": {
+          "role": "backend"
+        }
+      }
+    ],
+    "formatted_identity_list": "agent-alpha-claude-0123456789  alias=agent-alpha-claude  host=claude  repo=agent-bus  mailbox=agent-alpha  principal=agent-alpha  meta=harness=claude,role=architect,tools=git,gh  lease=active  until=2026-12-10T01:01:00.000Z\nagent-beta-codex-abcdef0123  alias=agent-beta-codex  host=codex  repo=agent-bus  mailbox=agent-beta  principal=agent-beta  meta=role=backend  lease=inactive  until=2026-12-10T00:50:00.000Z"
+  },
+  "error_catalog_sample": {
+    "usage": {
+      "code": "usage",
+      "category": "usage",
+      "retryable": false,
+      "cliExit": 2,
+      "mcpCode": -32602
+    },
+    "bad_metadata": {
+      "code": "bad_metadata",
+      "category": "usage",
+      "retryable": false,
+      "cliExit": 2,
+      "mcpCode": -32602
+    },
+    "bad_room_refs": {
+      "code": "bad_room_refs",
+      "category": "usage",
+      "retryable": false,
+      "cliExit": 2,
+      "mcpCode": -32602
+    },
+    "secret_detected": {
+      "code": "secret_detected",
+      "category": "policy",
+      "retryable": false,
+      "cliExit": 1,
+      "mcpCode": -32000
+    },
+    "protocol_context_required": {
+      "code": "protocol_context_required",
+      "category": "protocol",
+      "retryable": false,
+      "cliExit": 1,
+      "mcpCode": -32000
+    },
+    "protocol_rewind": {
+      "code": "protocol_rewind",
+      "category": "protocol",
+      "retryable": false,
+      "cliExit": 1,
+      "mcpCode": -32000
+    },
+    "not_member": {
+      "code": "not_member",
+      "category": "policy",
+      "retryable": false,
+      "cliExit": 1,
+      "mcpCode": -32000
+    },
+    "no_room": {
+      "code": "no_room",
+      "category": "not_found",
+      "retryable": false,
+      "cliExit": 1,
+      "mcpCode": -32000
+    },
+    "operation_replayed": {
+      "code": "operation_replayed",
+      "category": "envelope",
+      "retryable": false,
+      "cliExit": 1,
+      "mcpCode": -32602
+    }
+  }
+}

@@ -34,6 +34,37 @@ describe('doctor', () => {
     assert.match(by(r, 'agent').fix, /AGENT_BUS_AGENT/);
   });
 
+  it('supports open local multi-harness mode without false agent failure while keeping closed registries strict', async () => {
+    put('user/config.json', { agent: null });
+    const root = path.join(dir, 'root');
+    // Unregistered harness session in open registry -> ok (no fail on agent) and strictly read-only.
+    const harness = await doctor({ env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-doc-1' } });
+    assert.equal(by(harness, 'agent').level, 'ok');
+    assert.match(by(harness, 'agent').text, /open local multi-harness mode/);
+    assert.equal(harness.exit, 4); // only open-registry/coordinator warnings, zero failures
+    assert.equal(fs.existsSync(root), false, 'doctor must remain read-only');
+
+    // Registered session binding in open registry -> detects exact session address read-only and supports --read.
+    const ensured = spawnSync(process.execPath, [BIN, 'identity', 'ensure', '--json'], {
+      env: { PATH: process.env.PATH, ...env({ ANTIGRAVITY_CONVERSATION_ID: 'conv-doc-1' }) },
+      cwd: path.join(dir, 'work'),
+      encoding: 'utf8',
+    });
+    assert.equal(ensured.status, 0, ensured.stderr);
+    const sessionAddr = JSON.parse(ensured.stdout).address;
+    const withBinding = await doctor({ env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-doc-1' }, read: true });
+    assert.equal(by(withBinding, 'agent').level, 'ok');
+    assert.ok(by(withBinding, 'agent').text.includes(sessionAddr));
+    assert.equal(by(withBinding, 'inbox.read').level, 'ok');
+    assert.equal(withBinding.exit, 4);
+
+    // Closed registry with agent: null STILL fails even when running inside a harness.
+    put('user/config.json', { agent: null, registry: GOOD_REGISTRY });
+    const closed = await doctor({ env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-doc-1' } });
+    assert.equal(by(closed, 'agent').level, 'fail');
+    assert.equal(closed.exit, 1);
+  });
+
   it('a sound local setup is all ok and exits 0', async () => {
     put('user/config.json', { agent: 'agent-a', registry: GOOD_REGISTRY, enroll: { default_may_send: ['ACK', 'ANSWER', 'QUESTION', 'PROGRESS'] } });
     const r = await doctor();

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
-import { jsonMessage, run, watchLine } from '../lib/cli.mjs';
+import { jsonMessage, parseArgs, run, watchLine } from '../lib/cli.mjs';
 import { loadConfig } from '../lib/config.mjs';
 import { createContext } from '../lib/context.mjs';
 
@@ -510,7 +510,7 @@ describe('cli: open local multi-harness discovery and public room collaboration'
     assert.equal(runOpen(['identity', 'list']).out.trim(), 'no sessions');
     assert.deepEqual(JSON.parse(runOpen(['identity', 'list', '--json']).out), []);
     const badExtra = runOpen(['identity', 'list', 'extra', '--json']);
-    assert.equal(badExtra.code, 1);
+    assert.equal(badExtra.code, 2);
     assert.equal(JSON.parse(badExtra.out).code, 'usage');
 
     // Ensure sessions for Antigravity, Claude (in repoAlpha), and Cursor (in repoBeta).
@@ -752,5 +752,56 @@ describe('cli: room refs, identity metadata, priority/selective inbox, wait --js
     assert.equal(explain.config.agent, 'stadium-agent');
     assert.equal(explain.config.poll_ms, 2500);
     assert.ok(explain.sources.some((s) => s.endsWith(path.join('profiles', 'stadium.json'))));
+  });
+
+  it('parses explicit boolean values (--flag=false/0/true/1), rejects invalid boolean values, exits 2 on subcommand usage errors, and resolves identity for extension run', () => {
+    assert.equal(parseArgs(['room', 'create', 'r1', '--private=false']).flags.private, false);
+    assert.equal(parseArgs(['room', 'create', 'r1', '--private=0']).flags.private, false);
+    assert.equal(parseArgs(['room', 'create', 'r1', '--private=true']).flags.private, true);
+    assert.equal(parseArgs(['room', 'create', 'r1', '--private=1']).flags.private, true);
+    assert.equal(parseArgs(['room', 'create', 'r1', '--private']).flags.private, true);
+    assert.throws(() => parseArgs(['room', 'create', 'r1', '--private=maybe']), /true, false, 1, or 0/);
+    assert.throws(() => parseArgs(['room', 'create', 'r1', '--private=']), /true, false, 1, or 0/);
+
+    const a = bus.as('agent-a');
+    const pubRoom = a.run(['room', 'create', 'pub-by-flag', '--private=false', '--json']);
+    assert.equal(pubRoom.code, 0, pubRoom.err);
+    assert.equal(JSON.parse(pubRoom.out).room.private, false);
+    assert.equal(a.run(['room', 'create', 'bad-bool', '--private=maybe']).code, 2);
+
+    // Subcommands throwing BusError('usage') exit 2 (EXIT.USAGE) while keeping JSON error payload.
+    for (const badArgs of [
+      ['identity', 'unknown-sub', '--json'],
+      ['protocol', 'unknown-sub', '--json'],
+      ['extension', 'unknown-sub', '--json'],
+      ['nats', 'unknown-sub', '--json'],
+    ]) {
+      const res = a.run(badArgs);
+      assert.equal(res.code, 2, `expected exit 2 for ${badArgs.join(' ')}`);
+      assert.equal(JSON.parse(res.out).code, 'usage');
+    }
+
+    // `extension list` skips identity setup, whereas `extension run` resolves identity before calling extensionCommand.
+    const extDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-ext-id-'));
+    try {
+      const extCfg = path.join(extDir, 'config.json');
+      const extRoot = path.join(extDir, 'root');
+      fs.writeFileSync(extCfg, JSON.stringify({
+        agent: 'agent-a',
+        routes: ['local'],
+        extensions: { audit: { type: 'wiretap', mode: 'tap', path: path.join(extDir, 'tap.ndjson') } },
+      }));
+      const extEnv = { PATH: process.env.PATH, HOME: extDir, AGENT_BUS_CONFIG: extCfg, AGENT_BUS_ROOT: extRoot };
+      const listRes = spawnSync(process.execPath, [BIN, 'extension', 'list', '--json'], { env: extEnv, cwd: extDir, encoding: 'utf8' });
+      assert.equal(listRes.status, 0, listRes.stderr);
+      assert.equal(fs.existsSync(path.join(extRoot, 'identity')), false, 'extension list should skip identity setup');
+
+      const runRes = spawnSync(process.execPath, [BIN, 'extension', 'run', '--once', '--json'], { env: extEnv, cwd: extDir, encoding: 'utf8' });
+      assert.equal(runRes.status, 1); // no NATS backbone configured, after identity resolution
+      assert.equal(JSON.parse(runRes.stdout).code, 'bad_config');
+      assert.equal(fs.existsSync(path.join(extRoot, 'identity', 'device', 'public.json')), true, 'extension run should resolve identity');
+    } finally {
+      fs.rmSync(extDir, { recursive: true, force: true });
+    }
   });
 });

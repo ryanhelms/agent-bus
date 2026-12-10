@@ -11,7 +11,7 @@ import {mk} from './helpers/conformance.mjs';
 import {DEFAULTS} from '../lib/config.mjs';
 import {identityDirectory} from '../lib/identity-directory.mjs';
 import {createMailbox,mailboxBuckets} from '../lib/mailbox.mjs';
-import {clientSettings,inboxPrefixFor,passwordVariable,renderBrokerConfig,checkSpec} from '../lib/nats-broker-config.mjs';
+import {clientSettings,inboxPrefixFor,loginGrants,passwordVariable,renderBrokerConfig,checkSpec} from '../lib/nats-broker-config.mjs';
 import {openJetStream} from '../lib/nats-client.mjs';
 import {NatsProtocolStore} from '../lib/protocol-storage.mjs';
 import {binary,freePort,startBrokerOnConfig} from './helpers/nats-server.mjs';
@@ -58,6 +58,49 @@ test('a spec with a duplicate login, a reserved login, two publishers or a relat
   assert.throws(()=>checkSpec({...base,people:[{login:'foo-bar',agents:['a']},{login:'foo_bar',agents:['b']}]}),/collides/);
   assert.throws(()=>checkSpec({...base,port:0}),/port/);
   assert.throws(()=>checkSpec({...base,port:70000}),/port/);
+});
+
+test('supports extension role logins (tap and bridge) in loginGrants, renderBrokerConfig, and clientSettings', () => {
+  const extSpec = {
+    ...spec('/tmp/x'),
+    people: [
+      ...spec('/tmp/x').people,
+      { login: 'tap-audit', role: 'extension' },
+    ],
+    extensions: [
+      { login: 'slack-bridge', bridge: true, agents: ['bob'] },
+      { login: 'wild-bridge', bridge: true },
+    ],
+  };
+  const grants = loginGrants(extSpec);
+  assert.deepEqual(grants['tap-audit'].publish.allow, ['$JS.API.STREAM.INFO.ABUS_bus', '$JS.API.STREAM.MSG.GET.ABUS_bus']);
+  assert.deepEqual(grants['tap-audit'].subscribe.allow, ['_INBOX.tap_audit.>', 'bus.events']);
+
+  const bobTok = Buffer.from('bob').toString('hex');
+  assert.ok(grants['slack-bridge'].publish.allow.includes('$JS.API.STREAM.INFO.ABUS_bus'));
+  assert.ok(grants['slack-bridge'].publish.allow.includes(`bus.rpc.${bobTok}`));
+  assert.ok(grants['slack-bridge'].subscribe.allow.includes(`bus.reply.${bobTok}.*`));
+  assert.ok(grants['slack-bridge'].publish.allow.includes('$KV.AGENT_BUS_IDENTITIES.>'));
+  assert.ok(grants['slack-bridge'].subscribe.allow.includes('$KV.AGENT_BUS_PROTOCOL.versions.*'));
+  assert.equal(grants['slack-bridge'].publish.allow.includes('bus.events'), false);
+  assert.equal(grants['slack-bridge'].publish.allow.includes('$KV.AGENT_BUS_PROTOCOL.>'), false);
+
+  assert.ok(grants['wild-bridge'].publish.allow.includes('bus.rpc.*'));
+  assert.ok(grants['wild-bridge'].subscribe.allow.includes('bus.reply.>'));
+
+  const rendered = renderBrokerConfig(extSpec);
+  for (const login of ['tap-audit', 'slack-bridge', 'wild-bridge']) {
+    assert.match(rendered, new RegExp(`user: "${login}", ` + 'password: \\$' + passwordVariable(login)));
+  }
+  const settings = clientSettings(extSpec);
+  assert.deepEqual(settings['tap-audit'], { role: 'extension', bridge: false, inbox_prefix: '_INBOX.tap_audit' });
+  assert.deepEqual(settings['slack-bridge'], { role: 'extension', bridge: true, inbox_prefix: '_INBOX.slack_bridge', agents: { bob: bobTok } });
+
+  // Validation rejects invalid extension specs
+  assert.throws(() => checkSpec({ ...spec('/tmp/x'), extensions: [{ login: 'bad-pub', publisher: true }] }), /publish the protocol/);
+  assert.throws(() => checkSpec({ ...spec('/tmp/x'), extensions: [{ login: 'alice' }] }), /listed twice/);
+  assert.throws(() => checkSpec({ ...spec('/tmp/x'), extensions: [{ login: 'bad-ns', namespaces: ['missing'] }] }), /subset/);
+  assert.throws(() => checkSpec({ ...spec('/tmp/x'), people: [{ login: 'x', role: 'unknown', agents: ['a'] }] }), /unknown role/);
 });
 
 test('the generated broker serves two people and the authority over TLS, each on its own grants',{skip:!binary,timeout:90000},async t=>{

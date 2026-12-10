@@ -1,0 +1,251 @@
+package bus
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+
+	"github.com/ryanhelms/agent-bus/internal/config"
+	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/extensions"
+	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/natsutil"
+	"github.com/ryanhelms/agent-bus/internal/router"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/state"
+	"github.com/ryanhelms/agent-bus/internal/version"
+)
+
+// BackboneSummary inspects configured routes/adapters and describes the canonical transport backbone.
+func BackboneSummary(cfg *config.Config) map[string]any {
+	adMap, _ := cfg.Raw["adapters"].(map[string]any)
+	routes := cfg.Routes()
+	for name, rawAd := range adMap {
+		m, _ := rawAd.(map[string]any)
+		if m == nil {
+			continue
+		}
+		tp, _ := m["type"].(string)
+		if tp == "" {
+			tp = name
+		}
+		if tp == "nats" {
+			cc := natsutil.ClientConfigFromMap(m)
+			paths, _ := natsutil.Subjects(cc.Namespace)
+			srvs := cc.Servers
+			if len(srvs) == 0 {
+				srvs = []string{"nats://127.0.0.1:4222"}
+			}
+			return secrets.RedactDeep(map[string]any{
+				"type":           "nats",
+				"adapter":        name,
+				"namespace":      paths.Namespace,
+				"stream":         paths.Stream,
+				"servers":        srvs,
+				"primary_routes": routes,
+			}).(map[string]any)
+		}
+	}
+	var primary any = nil
+	first := "local"
+	if len(routes) > 0 {
+		primary = routes[0]
+		first = routes[0]
+	}
+	return secrets.RedactDeep(map[string]any{
+		"type":           first,
+		"adapter":        primary,
+		"namespace":      nil,
+		"stream":         nil,
+		"servers":        nil,
+		"primary_routes": routes,
+	}).(map[string]any)
+}
+
+// ExtensionSummary returns configured extension metadata, checkpoints, pause flags, and DLQ counts.
+func ExtensionSummary(ctx context.Context, cfg *config.Config, stateDir string, env map[string]string, nameFilter string) (map[string]any, error) {
+	extCfg, _ := cfg.Raw["extensions"].(map[string]any)
+	if nameFilter != "" {
+		if extCfg == nil || extCfg[nameFilter] == nil {
+			return nil, buserr.New("not_found", "unknown extension "+nameFilter)
+		}
+	}
+	store := extensions.NewFileExtensionStore(stateDir, true)
+	defer func() { _ = store.Close() }()
+
+	names := make([]string, 0, len(extCfg))
+	for n := range extCfg {
+		if nameFilter == "" || n == nameFilter {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+
+	admins := resolveRoomAdmins(cfg.Raw)
+	out := make(map[string]any, len(names))
+	for _, n := range names {
+		rawCfg, _ := extCfg[n].(map[string]any)
+		ext, err := extensions.CreateExtension(n, rawCfg, extensions.FactoryDeps{
+			Agent:  cfg.Agent(),
+			Admins: admins,
+			Env:    env,
+		})
+		if err != nil {
+			return nil, err
+		}
+		cp, _ := store.GetCheckpoint(ctx, n)
+		paused, _ := store.IsPaused(ctx, n)
+		dlq, _ := store.ListDeadLetters(ctx, n, 0)
+		out[n] = secrets.RedactDeep(map[string]any{
+			"type":         ext.Type(),
+			"mode":         ext.Mode(),
+			"enabled":      ext.Enabled(),
+			"paused":       paused,
+			"capabilities": ext.Capabilities(),
+			"rooms":        ext.RoomFilters(),
+			"markers":      ext.MarkerFilters(),
+			"checkpoint":   cp,
+			"dlq_count":    len(dlq),
+		})
+	}
+	return out, nil
+}
+
+// BuildStatus produces the full secret-scrubbed status map shared by CLI `status` and MCP `agent-bus://status`.
+func BuildStatus(ctx context.Context, bc *Context) (map[string]any, error) {
+	recMap := map[string]any{}
+	if bc.Sink != nil {
+		for _, st := range []string{"pending", "claimed", "done", "failed"} {
+			list, err := bc.Sink.List(ctx, st)
+			if err != nil {
+				recMap = map[string]any{"unavailable": true}
+				break
+			}
+			recMap[st] = len(list)
+		}
+	}
+	adInfo := make(map[string]any, len(bc.Adapters))
+	for name, ad := range bc.Adapters {
+		paused, _ := bc.State.IsPaused(ctx, name)
+		adInfo[name] = map[string]any{
+			"paused":       paused,
+			"capabilities": ad.Capabilities(),
+		}
+	}
+	regMode := "open (no agents registered: every sender allowed)"
+	var agentNames []string
+	if reg, _ := bc.Config.Raw["registry"].(map[string]any); reg != nil {
+		if agMap, _ := reg["agents"].(map[string]any); len(agMap) > 0 {
+			regMode = "closed (allowlist enforced)"
+			for a := range agMap {
+				agentNames = append(agentNames, a)
+			}
+			sort.Strings(agentNames)
+		}
+	}
+	if agentNames == nil {
+		agentNames = []string{}
+	}
+
+	openRooms := 0
+	archRooms := 0
+	if rooms, err := bc.Router.Rooms.ListRooms(ctx, router.ListRoomsOptions{}); err == nil {
+		for _, rm := range rooms {
+			if stStr, _ := rm["state"].(string); stStr == "archived" {
+				archRooms++
+			} else {
+				openRooms++
+			}
+		}
+	}
+	extSummary, _ := ExtensionSummary(ctx, bc.Config, filepath.Join(bc.Config.Root(), "state"), bc.Env, "")
+
+	info := map[string]any{
+		"profile":      nullIfBlank(bc.Config.Profile),
+		"agent":        bc.Agent,
+		"version":      bc.Version,
+		"wire_version": version.WireVersion,
+		"config_files": bc.Config.Sources,
+		"root":         bc.Config.Root(),
+		"backbone":     BackboneSummary(bc.Config),
+		"extensions":   extSummary,
+		"routes":       bc.Config.Routes(),
+		"route_source": "config",
+		"adapters":     adInfo,
+		"registry": map[string]any{
+			"mode":   regMode,
+			"agents": agentNames,
+		},
+		"records": recMap,
+		"rooms": map[string]any{
+			"open":     openRooms,
+			"archived": archRooms,
+		},
+		"service": ReadServiceDescriptor(bc.Config.Root()),
+	}
+	if bc.Identity != nil {
+		info["identity"] = identity.PublicIdentity(bc.Identity)
+	}
+	return secrets.RedactDeep(info).(map[string]any), nil
+}
+
+// ReadServiceDescriptor reads `<root>/service.json` written by `agent-bus service run`.
+func ReadServiceDescriptor(root string) map[string]any {
+	p := filepath.Join(root, "service.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return map[string]any{
+			"installed": false,
+			"running":   false,
+			"path":      p,
+		}
+	}
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil || m == nil {
+		return map[string]any{"installed": false, "running": false, "path": p}
+	}
+	m["path"] = p
+	return secrets.RedactDeep(m).(map[string]any)
+}
+
+// ReadUpdateDescriptor reads `<userConfigDir>/update-state.json` + policy from config.
+func ReadUpdateDescriptor(cfg *config.Config, env map[string]string) map[string]any {
+	pol := cfg.UpdatePolicy()
+	cfgPath := config.DefaultConfigPath(env, "")
+	statePath := filepath.Join(filepath.Dir(cfgPath), "update-state.json")
+	out := map[string]any{
+		"version":            version.Version,
+		"wire_version":       version.WireVersion,
+		"channel":            pol.Channel,
+		"policy":             pol.Policy,
+		"check_interval_h":   pol.CheckIntervalHours,
+		"repo":               pol.Repo,
+		"state_path":         statePath,
+		"update_available":   false,
+		"staged_version":     nil,
+		"last_checked_at":    nil,
+	}
+	if b, err := os.ReadFile(statePath); err == nil {
+		var saved map[string]any
+		if json.Unmarshal(b, &saved) == nil {
+			for k, v := range saved {
+				out[k] = v
+			}
+		}
+	}
+	return secrets.RedactDeep(out).(map[string]any)
+}
+
+func nullIfBlank(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// EnsureStateDir guarantees `<root>/state` is available and mode 0700.
+func EnsureStateDir(root string) state.Store {
+	return state.NewFileState(filepath.Join(root, "state"))
+}

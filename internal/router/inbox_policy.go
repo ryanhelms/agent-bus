@@ -1,0 +1,147 @@
+package router
+
+import (
+	"slices"
+	"sort"
+
+	"github.com/ryanhelms/agent-bus/internal/envelope"
+)
+
+const (
+	TierControl    = "control"
+	TierActionable = "actionable"
+	TierInfo       = "info"
+)
+
+// ControlPriorityMarkers are always prioritized first before actionable/informational traffic.
+var ControlPriorityMarkers = []string{
+	"INVITE",
+	"JOIN",
+	"LEAVE",
+	"ROOM-CREATED",
+	"ROOM-ARCHIVED",
+	"ENROLL-REQUEST",
+	"ENROLL-GRANT",
+	"ENROLL-APPROVED",
+	"PROTOCOL CHANGE",
+}
+
+// Classification describes an inbox item's priority tier and numeric rank.
+type Classification struct {
+	Tier string `json:"tier"`
+	Rank int    `json:"rank"`
+}
+
+// InboxItem pairs a delivered envelope with transport cursor and router triage flags.
+type InboxItem struct {
+	Adapter string             `json:"adapter"`
+	Cursor  string             `json:"cursor"`
+	Kind    string             `json:"kind"` // agent | person
+	Held    bool               `json:"held"`
+	Handled bool               `json:"handled"`
+	Envelope *envelope.Envelope `json:"envelope"`
+}
+
+// InboxFilter controls selective retrieval and ordering in Receive / InboxStrategy.
+type InboxFilter struct {
+	Markers  []string
+	Needs    []string
+	InfoOnly bool
+}
+
+// InboxStrategy abstracts selective triage and inbox ordering (`Priority` vs `Chronological`).
+type InboxStrategy interface {
+	PreservesTransportOrder() bool
+	Classify(item InboxItem) Classification
+	Matches(item InboxItem, filter InboxFilter) bool
+	Order(items []InboxItem) []InboxItem
+}
+
+// PriorityInboxStrategy orders Control (0) -> Actionable (1) -> Info (2), preserving transport order within each tier.
+type PriorityInboxStrategy struct{}
+
+func (PriorityInboxStrategy) PreservesTransportOrder() bool { return false }
+
+func (PriorityInboxStrategy) Classify(item InboxItem) Classification {
+	if item.Envelope != nil {
+		if slices.Contains(ControlPriorityMarkers, item.Envelope.Marker) {
+			return Classification{Tier: TierControl, Rank: 0}
+		}
+		if item.Envelope.Needs == "ack" || item.Envelope.Needs == "answer" {
+			return Classification{Tier: TierActionable, Rank: 1}
+		}
+	}
+	return Classification{Tier: TierInfo, Rank: 2}
+}
+
+func (p PriorityInboxStrategy) Matches(item InboxItem, filter InboxFilter) bool {
+	if item.Envelope == nil {
+		return false
+	}
+	if len(filter.Markers) > 0 && !slices.Contains(filter.Markers, item.Envelope.Marker) {
+		return false
+	}
+	if len(filter.Needs) > 0 && !slices.Contains(filter.Needs, item.Envelope.Needs) {
+		return false
+	}
+	if filter.InfoOnly && (p.Classify(item).Tier != TierInfo || item.Kind == "person") {
+		return false
+	}
+	return true
+}
+
+func (p PriorityInboxStrategy) Order(items []InboxItem) []InboxItem {
+	out := slices.Clone(items)
+	sort.SliceStable(out, func(i, j int) bool {
+		return p.Classify(out[i]).Rank < p.Classify(out[j]).Rank
+	})
+	return out
+}
+
+// ChronologicalInboxStrategy preserves adapter arrival order while sharing tier classification & filtering.
+type ChronologicalInboxStrategy struct {
+	PriorityInboxStrategy
+}
+
+func (ChronologicalInboxStrategy) PreservesTransportOrder() bool { return true }
+
+func (ChronologicalInboxStrategy) Order(items []InboxItem) []InboxItem {
+	return slices.Clone(items)
+}
+
+// WaitMetadata projects safe wake/triage summary metadata for `wait` without exposing full bodies unnecessarily.
+func WaitMetadata(items []InboxItem) []map[string]any {
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		e := it.Envelope
+		if e == nil {
+			continue
+		}
+		var roomVal any
+		if e.Room != nil {
+			roomVal = *e.Room
+		}
+		kind := it.Kind
+		if kind == "" {
+			kind = "agent"
+		}
+		refs := e.Refs
+		if refs == nil {
+			refs = []string{}
+		}
+		out = append(out, map[string]any{
+			"id":      e.ID,
+			"from":    e.From,
+			"to":      e.To,
+			"room":    roomVal,
+			"thread":  e.Thread,
+			"marker":  e.Marker,
+			"needs":   e.Needs,
+			"subject": e.Subject,
+			"kind":    kind,
+			"ts":      e.TS,
+			"refs":    refs,
+		})
+	}
+	return out
+}

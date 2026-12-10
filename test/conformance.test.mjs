@@ -1,7 +1,11 @@
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { describe, it } from 'node:test';
 import { conformanceSuite, routerConformance, AGENTS } from './helpers/conformance.mjs';
+import { checkCapabilities } from '../lib/adapters/base.mjs';
+import { ADAPTER_TYPES, createAdapter } from '../lib/adapters/index.mjs';
 import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
 import { LocalAdapter } from '../lib/adapters/local.mjs';
 import { VaultAdapter } from './helpers/enroll-adapters.mjs';
@@ -29,3 +33,26 @@ for (const [label, factory] of Object.entries(makers)) {
   conformanceSuite(label, factory);
   routerConformance(label, factory);
 }
+
+describe('adapter registry hardening', () => {
+  it('freezes ADAPTER_TYPES, rejects prototype property lookups, and validates capabilities', () => {
+    assert.equal(Object.isFrozen(ADAPTER_TYPES), true);
+    for (const badType of ['constructor', 'toString', 'valueOf', '__proto__', 'unknown-adapter']) {
+      assert.throws(
+        () => createAdapter('bad', { type: badType }, { agent: 'agent-a', root: os.tmpdir(), admins: [] }),
+        (err) => err.code === 'bad_config',
+        `expected bad_config for type=${badType}`,
+      );
+    }
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bus-ad-reg-'));
+    try {
+      const local = createAdapter('local', { type: 'local' }, { agent: 'agent-a', root: tmp, admins: [] });
+      assert.equal(local.name, 'local');
+      assert.equal(checkCapabilities(local.capabilities()).rooms, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    assert.throws(() => checkCapabilities(null), (err) => err.code === 'bad_adapter');
+    assert.throws(() => checkCapabilities({ rooms: true }), (err) => err.code === 'bad_adapter');
+  });
+});

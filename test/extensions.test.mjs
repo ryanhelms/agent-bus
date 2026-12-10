@@ -10,7 +10,7 @@ import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
 import { SlackAdapter } from '../lib/adapters/slack.mjs';
 import { loadConfig } from '../lib/config.mjs';
 import { createEnvelope } from '../lib/envelope.mjs';
-import { BackboneExtension, checkExtension, checkExtensionCapabilities, stampVia } from '../lib/extensions/base.mjs';
+import { BackboneExtension, checkExtension, checkExtensionCapabilities, scrubEvent, stampVia } from '../lib/extensions/base.mjs';
 import { extensionConformance } from '../lib/extensions/conformance.mjs';
 import { FakeExtension } from '../lib/extensions/fake.mjs';
 import {
@@ -230,7 +230,7 @@ describe('extensions: base contract & fixed factory table', () => {
   });
 
   it('uses fixed EXTENSION_TYPES registry table without dynamic code loading', () => {
-    assert.deepEqual(Object.keys(EXTENSION_TYPES).sort(), ['fake', 'slack', 'wiretap']);
+    assert.deepEqual(Object.keys(EXTENSION_TYPES).sort(), ['fake', 'slack', 'subprocess', 'webhook', 'wiretap']);
     const fake = createExtension('fake-one', { type: 'fake', mode: 'replicate' });
     assert.equal(fake.name, 'fake-one');
     assert.equal(fake.type, 'fake');
@@ -432,6 +432,97 @@ describe('extensions: ExtensionHost Chain of Responsibility, fault isolation & d
     await host.close();
     assert.equal(tap.records.length, 1);
     assert.equal(tap.records[0].envelope.id, env.id);
+  });
+
+  it('gates update events on caps.rooms, gates unknown event kinds to tap-only, scrubs room refs/changes, and keeps ALL pause path consistent', async () => {
+    const source = makeSource('nats');
+    const seenByNoRooms = [];
+    class NoRoomsReplicator extends BackboneExtension {
+      capabilities() {
+        return { replicate: true, ingest: false, rooms: false, tap: false, ui_enhance: false };
+      }
+      async onEvent(event) {
+        seenByNoRooms.push(event);
+      }
+    }
+    const noRooms = new NoRoomsReplicator({ name: 'no-rooms', mode: 'replicate' });
+    const replicator = new FakeExtension({ name: 'rep', mode: 'replicate' });
+    const tap = new WiretapExtension({ name: 'tap', mode: 'tap' });
+
+    const tokenCreate = ['sk-', 'ant-', 'CreateRoomRefSecret1234567890'].join('');
+    const tokenUpdate = ['gh', 'p_', 'u'.repeat(36)].join('');
+    const createEvt = {
+      kind: 'create',
+      room: { name: 'work-sec', purpose: `p ${tokenCreate}`, subject: `s-${tokenCreate}`, refs: [`ref:${tokenCreate}`, 'ref:clean'] },
+    };
+    const updateEvt = {
+      kind: 'update',
+      name: 'work-sec',
+      changes: { purpose: `u ${tokenUpdate}`, subject: `sub-${tokenUpdate}`, refs: [`ref:${tokenUpdate}`, 'ref:ok'] },
+    };
+    const scrubbedCreate = scrubEvent(createEvt);
+    assert.equal(JSON.stringify(scrubbedCreate).includes(tokenCreate), false);
+    assert.match(scrubbedCreate.room.refs[0], /\[redacted:/);
+    assert.equal(scrubbedCreate.room.refs[1], 'ref:clean');
+    // Non-mutating check
+    assert.equal(createEvt.room.refs[0], `ref:${tokenCreate}`);
+
+    const scrubbedUpdate = scrubEvent(updateEvt);
+    assert.equal(JSON.stringify(scrubbedUpdate).includes(tokenUpdate), false);
+    assert.match(scrubbedUpdate.changes.purpose, /\[redacted:/);
+    assert.match(scrubbedUpdate.changes.subject, /\[redacted:/);
+    assert.match(scrubbedUpdate.changes.refs[0], /\[redacted:/);
+    assert.equal(scrubbedUpdate.changes.refs[1], 'ref:ok');
+
+    const host = new ExtensionHost({
+      extensions: [noRooms, replicator, tap],
+      eventSource: source,
+      stateDir: tmpDir,
+      pollMs: 0,
+    });
+    await host.start();
+    try {
+      source.push(createEvt);
+      source.push(updateEvt);
+      source.push({ kind: 'custom_telemetry', data: { metric: 1 } });
+      await host.syncOnce();
+
+      // noRooms has caps.rooms = false and mode = replicate -> skips create, update, and unknown custom_telemetry
+      assert.equal(seenByNoRooms.length, 0);
+      const st = await host.status();
+      assert.equal(st.extensions['no-rooms'].stats.skipped_filter, 3);
+      assert.equal(st.extensions['no-rooms'].checkpoint.seq, 3);
+
+      // replicator has caps.rooms = true and caps.tap = false -> receives scrubbed create + update, skips unknown custom_telemetry
+      assert.deepEqual(replicator.events.map((e) => e.kind), ['create', 'update']);
+      assert.equal(JSON.stringify(replicator.events).includes(tokenCreate), false);
+      assert.equal(JSON.stringify(replicator.events).includes(tokenUpdate), false);
+      assert.equal(st.extensions.rep.stats.skipped_filter, 1);
+
+      // tap receives all 3 events, scrubbed
+      assert.deepEqual(tap.records.map((r) => r.kind), ['create', 'update', 'custom_telemetry']);
+      assert.equal(JSON.stringify(tap.records).includes(tokenCreate), false);
+      assert.equal(JSON.stringify(tap.records).includes(tokenUpdate), false);
+
+      // FileExtensionStore ALL pause file lives under <stateDir>/extensions/paused/ALL while still honoring <stateDir>/paused/ALL
+      const store = new FileExtensionStore(tmpDir);
+      await store.setPaused('ALL', true);
+      assert.equal(fs.existsSync(path.join(tmpDir, 'extensions', 'paused', 'ALL')), true);
+      assert.equal(fs.existsSync(path.join(tmpDir, 'paused', 'ALL')), false);
+      assert.equal(await store.isPaused('rep'), true);
+      assert.equal(await store.isPaused('ALL'), true);
+
+      await store.setPaused('ALL', false);
+      assert.equal(fs.existsSync(path.join(tmpDir, 'extensions', 'paused', 'ALL')), false);
+      assert.equal(await store.isPaused('rep'), false);
+
+      fs.mkdirSync(path.join(tmpDir, 'paused'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, 'paused', 'ALL'), 'global\n');
+      assert.equal(await store.isPaused('rep'), true);
+      assert.equal(await store.isPaused('ALL'), true);
+    } finally {
+      await host.close();
+    }
   });
 });
 

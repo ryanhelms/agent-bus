@@ -210,6 +210,39 @@ it('previews and applies retention without dropping unread mail, unresolved reco
   assert.equal(reader.sink.list()[0].id,queued.id);
 });
 
+it('compacts expired rejection markers stored via state.rejection while preserving recent ones', async () => {
+  const receiveAdapter = local('reader');
+  const now = new Date('2026-12-08T09:00:00Z');
+  const reader = makeRouter([receiveAdapter], { now: () => now });
+  const ctx = { router: reader, sink: reader.sink, adapters: reader.adapters };
+
+  reader.state.rejection('reader', receiveAdapter.name, '0000000000000001', 'not_allowed');
+  reader.state.rejection('reader', receiveAdapter.name, '0000000000000002', 'not_allowed');
+  assert.equal(reader.state.rejection('reader', receiveAdapter.name, '0000000000000001'), 'not_allowed');
+  assert.equal(reader.state.rejection('reader', receiveAdapter.name, '0000000000000002'), 'not_allowed');
+
+  const rejDir = path.join(reader.state.dir, 'rejections', 'reader', receiveAdapter.name);
+  const files = fs.readdirSync(rejDir).sort();
+  assert.equal(files.length, 2);
+
+  // Determine which hash corresponds to cursor 1 vs cursor 2 by matching SHA-256 or reading/testing both.
+  const { createHash } = await import('node:crypto');
+  const oldKey = createHash('sha256').update('0000000000000001').digest('hex');
+  const freshKey = createHash('sha256').update('0000000000000002').digest('hex');
+  const oldTime = new Date('2026-01-01T00:00:00Z');
+  fs.utimesSync(path.join(rejDir, oldKey), oldTime, oldTime);
+  fs.utimesSync(path.join(rejDir, freshKey), now, now);
+
+  const preview = await compact(ctx, { days: 30, replayDays: 30 });
+  assert.equal(preview.by_kind.rejections, 1);
+  assert.equal(reader.state.rejection('reader', receiveAdapter.name, '0000000000000001'), 'not_allowed');
+
+  const report = await compact(ctx, { days: 30, replayDays: 30, apply: true });
+  assert.equal(report.by_kind.rejections, 1);
+  assert.equal(reader.state.rejection('reader', receiveAdapter.name, '0000000000000001'), undefined);
+  assert.equal(reader.state.rejection('reader', receiveAdapter.name, '0000000000000002'), 'not_allowed');
+});
+
 it('does not repeatedly drain a healthy idle inbox and still wakes exactly for scheduled delivery', async () => {
   const {watchInbox}=await import('../lib/watch.mjs');
   const peer=local('reader'), reader=makeRouter([peer]);

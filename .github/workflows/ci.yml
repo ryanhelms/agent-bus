@@ -16,6 +16,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Install nats-server for NATS integration tests
         run: |
           NATS_VER=v2.15.3
@@ -27,7 +31,14 @@ jobs:
           nats-server --version
       - name: The MCP manifest matches the runtime
         run: node scripts/build-mcp-manifest.mjs --check
-      - name: Run full test suite (including NATS)
+      - name: Golden conformance vectors are up to date
+        run: node scripts/export-golden-vectors.mjs --check
+      - name: Run full Node test suite (including NATS and v2 plugin tests)
         run: AGENT_BUS_NATS_SERVER=$(which nats-server) npm test
+      - name: Run full Go test suite with race detector
+        run: AGENT_BUS_NATS_SERVER=$(which nats-server) go test -race -count=1 ./...
       - run: npm install -g @anthropic-ai/claude-code@2.1.339
-      - run: claude plugin validate --strict .
+      - name: Validate legacy root and v2 thin marketplace plugins
+        run: |
+          claude plugin validate --strict .
+          claude plugin validate --strict plugins/agent-bus

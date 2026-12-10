@@ -1,13 +1,31 @@
 {
   "name": "agent-bus",
   "private": true,
+  "version": "1.4.0",
   "type": "module",
   "description": "agent-bus: agent messaging over local files, Slack or NATS JetStream",
+  "main": "./lib/index.mjs",
+  "types": "./types/agent-bus.d.ts",
+  "bin": {
+    "agent-bus": "./scripts/agent-bus"
+  },
+  "exports": {
+    ".": {
+      "types": "./types/agent-bus.d.ts",
+      "import": "./lib/index.mjs"
+    },
+    "./adapters": "./lib/adapters/public.mjs",
+    "./extensions": "./lib/extensions/public.mjs",
+    "./protocol": "./lib/protocol/public.mjs",
+    "./testing": "./lib/testing/index.mjs"
+  },
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
-  },
-  "version": "1.4.0"
+    "test": "node --test test/*.test.mjs",
+    "test:nats": "AGENT_BUS_NATS_SERVER=$(which nats-server) node --test test/*.test.mjs",
+    "check:manifest": "node scripts/build-mcp-manifest.mjs --check",
+    "check:hygiene": "node --test test/hygiene.test.mjs test/errors.test.mjs"
+  }
 }

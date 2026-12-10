@@ -10,7 +10,7 @@ import {createMailbox,mailboxBuckets} from '../lib/mailbox.mjs';
 import {openJetStream} from '../lib/nats-client.mjs';
 import {DEFAULTS} from '../lib/config.mjs';
 import {identityDirectory} from '../lib/identity-directory.mjs';
-import {mailboxGrants,directoryGrants,authorityGrants,protocolPublisherGrants,protocolReaderGrants} from '../lib/nats-grants.mjs';
+import {mailboxGrants,directoryGrants,authorityGrants,extensionGrants,messagingGrants,protocolPublisherGrants,protocolReaderGrants} from '../lib/nats-grants.mjs';
 import {NatsProtocolStore} from '../lib/protocol-storage.mjs';
 import {binary,natsFixture,startJetStreamServer} from './helpers/nats-server.mjs';
 
@@ -150,4 +150,56 @@ test('the authority\'s grants cover its nonce stream and nothing beyond its own 
   await assert.rejects(authority.js.publish(namespace+'.nonces.one',new Uint8Array(),{expect:{streamName:stream,lastSubjectSequence:0}}),e=>/wrong last sequence/i.test(e.message),'the second use of a nonce is refused by the stream, not the grants');
   await assert.rejects(authority.jsm.streams.add({name:'ABUS_other',subjects:['other.events']}),/Permissions Violation/);
   await assert.rejects(authority.jsm.streams.delete(stream),/Permissions Violation/);
+});
+
+test('extensionGrants enforces read-only tap vs bridge RPC permissions on a real broker', { skip: !binary, timeout: 30000 }, async (t) => {
+  const ns = 'extbridge';
+  const pw = { ops: login(), authority: login(), tap: login(), bridge: login(), alice: login() };
+  const broker = await startJetStreamServer({
+    users: [
+      account('ops', pw.ops),
+      account('authority', pw.authority, authorityGrants({ namespace: ns })),
+      account('tapext', pw.tap, extensionGrants({ namespace: ns, inboxPrefix: '_INBOX.tapext' })),
+      account('bridgeext', pw.bridge, extensionGrants({ namespace: ns, inboxPrefix: '_INBOX.bridgeext', bridge: true, agents: ['bob'] })),
+      account('alice', pw.alice, messagingGrants({ namespace: ns, agent: 'alice' })),
+    ],
+  });
+  const baseCfg = { servers: broker.servers, namespace: ns, user_env: 'U', password_env: 'P', poll_ms: 50, rpc_timeout_ms: 2500 };
+  const { provisionNatsStreams, serveNatsAuthority } = await import('../lib/adapters/nats-authority.mjs');
+  const { NatsAdapter } = await import('../lib/adapters/nats.mjs');
+  await provisionNatsStreams({ config: { ...baseCfg, provision: true }, env: { U: 'ops', P: pw.ops } });
+
+  const controller = new AbortController();
+  let ready;
+  const started = new Promise((r) => { ready = r; });
+  const running = serveNatsAuthority({
+    config: { ...baseCfg, provision: false, inbox_prefix: '_INBOX.authority' },
+    env: { U: 'authority', P: pw.authority },
+    signal: controller.signal,
+    onReady: ready,
+  });
+  await started;
+
+  const alice = new NatsAdapter({ agent: 'alice', config: baseCfg, env: { U: 'alice', P: pw.alice } });
+  const bridgedBob = new NatsAdapter({ agent: 'bob', config: { ...baseCfg, inbox_prefix: '_INBOX.bridgeext' }, env: { U: 'bridgeext', P: pw.bridge } });
+  const tapConn = await openJetStream({ ...baseCfg, inbox_prefix: '_INBOX.tapext' }, { env: { U: 'tapext', P: pw.tap } });
+  const bridgeConn = await openJetStream({ ...baseCfg, inbox_prefix: '_INBOX.bridgeext' }, { env: { U: 'bridgeext', P: pw.bridge } });
+  t.after(async () => {
+    await Promise.allSettled([alice.close(), bridgedBob.close(), tapConn.close(), bridgeConn.close()]);
+    controller.abort();
+    await running.catch(() => {});
+    await broker.stop();
+  });
+
+  // Bridge login can submit messages via authority RPC for its granted agent 'bob' and read the event stream.
+  const msg = mk({ from: 'bob', to: 'alice', body: 'bridged over extensionGrants' });
+  await bridgedBob.send(msg);
+  assert.deepEqual((await alice.history()).map((m) => m.envelope.id), [msg.id]);
+  assert.equal((await tapConn.jsm.streams.info('ABUS_' + ns)).state.messages, 1);
+  assert.equal((await bridgeConn.jsm.streams.info('ABUS_' + ns)).state.messages, 1);
+
+  // Neither tap nor bridge login can directly publish onto the raw event journal or create streams.
+  await assert.rejects(tapConn.js.publish(`${ns}.events`, new Uint8Array()), /Permissions Violation/);
+  await assert.rejects(bridgeConn.js.publish(`${ns}.events`, new Uint8Array()), /Permissions Violation/);
+  await assert.rejects(tapConn.jsm.streams.add({ name: 'ABUS_evil', subjects: ['evil.events'] }), /Permissions Violation/);
 });

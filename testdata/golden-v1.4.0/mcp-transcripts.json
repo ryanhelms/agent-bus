@@ -1,0 +1,1605 @@
+{
+  "v": 1,
+  "tool_names": [
+    "identity_ensure",
+    "identity_list",
+    "identity_lookup",
+    "identity_rename",
+    "identity_join",
+    "identity_takeover",
+    "protocol_show",
+    "protocol_reload",
+    "protocol_versions",
+    "protocol_export",
+    "protocol_init",
+    "protocol_status",
+    "protocol_compile",
+    "protocol_validate",
+    "protocol_publish",
+    "protocol_switch",
+    "protocol_rollback",
+    "protocol_resume",
+    "status",
+    "inbox",
+    "reply",
+    "send",
+    "ack",
+    "requests",
+    "threads",
+    "timeouts",
+    "doctor",
+    "room_list",
+    "room_create",
+    "room_show",
+    "room_update",
+    "room_invite",
+    "room_join",
+    "room_members",
+    "room_leave",
+    "room_archive",
+    "room_sync",
+    "extension_list",
+    "extension_status",
+    "extension_pause",
+    "extension_resume"
+  ],
+  "resource_uris": [
+    "agent-bus://protocol/active",
+    "agent-bus://inbox/unread"
+  ],
+  "resource_templates": [
+    "agent-bus://status",
+    "agent-bus://rooms/{name}",
+    "agent-bus://threads/{thread}",
+    "agent-bus://extensions/{name}"
+  ],
+  "transcript": [
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "claude-code",
+            "version": "1.0.0"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {
+            "tools": {},
+            "resources": {
+              "subscribe": true
+            },
+            "logging": {}
+          },
+          "serverInfo": {
+            "name": "agent-bus",
+            "version": "1.4.0"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "ping",
+        "params": {}
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {}
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/list",
+        "params": {}
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "tools": [
+            {
+              "name": "identity_ensure",
+              "description": "Register or resume this host session and return its stable mailbox address. Optional metadata is strictly advisory display data and grants zero permissions.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "metadata": {
+                    "type": "object",
+                    "maxProperties": 8,
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "clear_meta": {
+                    "type": "boolean"
+                  }
+                },
+                "required": []
+              }
+            },
+            {
+              "name": "identity_list",
+              "description": "List visible peer session mailboxes, optionally filtered by repository slug, host, active lease or advisory metadata.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "repo": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "host": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "maxProperties": 8,
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  }
+                },
+                "required": []
+              }
+            },
+            {
+              "name": "identity_lookup",
+              "description": "Resolve one authorized address or alias. Ambiguous aliases require a full address.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "name": "identity_rename",
+              "description": "Change this session’s display alias while retaining its established address and mailbox.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "name": "identity_join",
+              "description": "Explicitly join an authorized shared mailbox.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "name": "identity_takeover",
+              "description": "Transfer the writable lease to this connection for the session whose binding it holds.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+              }
+            },
+            {
+              "name": "protocol_show",
+              "description": "Read the active verified revision, enforceable rules and written instructions into this session.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+              }
+            },
+            {
+              "name": "protocol_reload",
+              "description": "Reload the current protocol into this session and record delivery of its written instructions.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+              }
+            },
+            {
+              "name": "protocol_versions",
+              "description": "List the signed protocol history, newest activation first.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+              }
+            },
+            {
+              "name": "protocol_export",
+              "description": "Render the active revision as markdown for a backup copy using a registered protocol source (default: confluence). Returns the markdown; nothing is written.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+                    "description": "Protocol source type (default: confluence)."
+                  }
+                },
+                "required": []
+              }
+            },
+            {
+              "name": "protocol_init",
+              "description": "Initialize the local publisher signing keys and return their paths and public fingerprint.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+              }
+            },
+            {
+              "name": "protocol_status",
+              "description": "Show the active and staged revisions. Include signed session receipts when agents is true.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "agents": {
+                    "type": "boolean",
+                    "description": "Include per-session delivery receipts and coverage."
+                  }
+                },
+                "required": []
+              }
+            },
+            {
+              "name": "protocol_compile",
+              "description": "Build and validate a bundle from markdown content this session has already read (supports registered protocol sources such as confluence or markdown). Returns the bundle for protocol_publish. Nothing is published.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+                    "description": "Protocol source type (default: confluence)."
+                  },
+                  "url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "Source document URL or reference."
+                  },
+                  "page_version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Source document version number."
+                  },
+                  "title": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Protocol document title."
+                  },
+                  "markdown": {
+                    "type": "string",
+                    "maxLength": 262144,
+                    "description": "Protocol document markdown body."
+                  },
+                  "page_id": {
+                    "type": "string",
+                    "pattern": "^[0-9]{1,24}$",
+                    "description": "Optional numeric page identifier."
+                  },
+                  "bundle_id": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                    "description": "Optional explicit protocol bundle id."
+                  }
+                },
+                "required": [
+                  "title",
+                  "markdown"
+                ]
+              }
+            },
+            {
+              "name": "protocol_validate",
+              "description": "Validate a proposed bundle without publishing it.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "bundle": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "bundle"
+                ]
+              }
+            },
+            {
+              "name": "protocol_publish",
+              "description": "Validate, sign and publish a bundle if the active revision matches expected_revision.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "bundle": {
+                    "type": "object"
+                  },
+                  "expected_revision": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  }
+                },
+                "required": [
+                  "bundle",
+                  "expected_revision"
+                ]
+              }
+            },
+            {
+              "name": "protocol_switch",
+              "description": "Switch every agent that follows this protocol to the named routes (adapters each machine already has configured), or return to each machine's own routes with clear. Needs the publisher key.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "routes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+                    },
+                    "maxItems": 8
+                  },
+                  "clear": {
+                    "type": "boolean"
+                  }
+                },
+                "required": []
+              }
+            },
+            {
+              "name": "protocol_rollback",
+              "description": "Reactivate an earlier verified bundle as a new signed revision.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "revision": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "expected_revision": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  }
+                },
+                "required": [
+                  "revision",
+                  "expected_revision"
+                ]
+              }
+            },
+            {
+              "name": "protocol_resume",
+              "description": "Complete an interrupted signed publication after the messaging authorities recover.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "expected_revision": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  }
+                },
+                "required": [
+                  "expected_revision"
+                ]
+              }
+            },
+            {
+              "name": "status",
+              "description": "Show the active Agent Bus identity, routes, queue and workspace configuration.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+              },
+              "annotations": {
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "inbox",
+              "description": "Read authorized messages for the configured agent (control/actionable messages prioritized ahead of informational chatter). An answer to a message you sent is closed once read; set peek to leave it open.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "thread": {
+                    "type": "string",
+                    "description": "Filter messages by thread identifier."
+                  },
+                  "room": {
+                    "type": "string",
+                    "description": "Filter messages by room name."
+                  },
+                  "markers": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "description": "Filter messages by one or more uppercase marker names."
+                  },
+                  "needs": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "ack",
+                      "answer"
+                    ],
+                    "description": "Filter messages by requested response type."
+                  },
+                  "info_only": {
+                    "type": "boolean",
+                    "description": "Return only informational messages."
+                  },
+                  "metadata_only": {
+                    "type": "boolean",
+                    "description": "Return metadata-only rows omitting message bodies."
+                  },
+                  "all": {
+                    "type": "boolean",
+                    "description": "Include already handled messages."
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum number of messages to return."
+                  },
+                  "peek": {
+                    "type": "boolean",
+                    "description": "Inspect messages without auto-closing replies to your own sends."
+                  }
+                },
+                "required": []
+              }
+            },
+            {
+              "name": "reply",
+              "description": "Answer one message by its ID: same sender, thread and subject, marker ANSWER unless you give one. The original is marked handled unless keep is set.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Message ID (or unique prefix) to answer."
+                  },
+                  "body": {
+                    "type": "string",
+                    "description": "Reply message body text."
+                  },
+                  "marker": {
+                    "type": "string",
+                    "description": "Optional uppercase marker (defaults to ANSWER)."
+                  },
+                  "needs": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "ack",
+                      "answer"
+                    ],
+                    "description": "Optional response expectation for the reply."
+                  },
+                  "keep": {
+                    "type": "boolean",
+                    "description": "Leave the original message unhandled after replying."
+                  },
+                  "submission_id": {
+                    "type": "string",
+                    "description": "Optional idempotency key for safe retries."
+                  }
+                },
+                "required": [
+                  "id",
+                  "body"
+                ]
+              }
+            },
+            {
+              "name": "send",
+              "description": "Send through the configured routes. To answer a message, prefer reply. A submission ID is optional: give one, and reuse it, to make a retry of the same message safe.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "to": {
+                    "type": "string",
+                    "description": "Recipient agent id, role name, or room name."
+                  },
+                  "marker": {
+                    "type": "string",
+                    "description": "Uppercase message marker (e.g. PROGRESS, QUESTION, HANDOFF)."
+                  },
+                  "subject": {
+                    "type": "string",
+                    "description": "Message subject line."
+                  },
+                  "body": {
+                    "type": "string",
+                    "description": "Optional message body text."
+                  },
+                  "fields": {
+                    "type": "object",
+                    "description": "Optional structured protocol_fields object."
+                  },
+                  "submission_id": {
+                    "type": "string",
+                    "description": "Optional idempotency key reused across retries."
+                  },
+                  "thread": {
+                    "type": "string",
+                    "description": "Optional explicit thread identifier."
+                  },
+                  "room": {
+                    "type": "string",
+                    "description": "Optional room name when targeting a room."
+                  },
+                  "needs": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "ack",
+                      "answer"
+                    ],
+                    "description": "Whether sender requests ack, answer, or none."
+                  },
+                  "reply_to": {
+                    "type": "string",
+                    "description": "Optional message ID this send responds to."
+                  },
+                  "refs": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048
+                    },
+                    "description": "Optional opaque Claim Check reference URIs."
+                  },
+                  "ttl": {
+                    "type": "string",
+                    "description": "Optional message TTL duration (e.g. 30m, 2h, 300).",
+                    "pattern": "^\\d+[smhd]?$"
+                  },
+                  "record": {
+                    "type": "boolean",
+                    "description": "Queue a record for external tracker mirroring."
+                  }
+                },
+                "required": [
+                  "to",
+                  "marker",
+                  "subject"
+                ]
+              }
+            },
+            {
+              "name": "ack",
+              "description": "Acknowledge one message by ID, all unhandled messages, or a selective subset (--marker, --needs, --info-only).",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Specific unhandled message ID (or unique prefix) to acknowledge."
+                  },
+                  "all": {
+                    "type": "boolean",
+                    "description": "Acknowledge all unhandled messages."
+                  },
+                  "info_only": {
+                    "type": "boolean",
+                    "description": "Acknowledge only informational messages."
+                  },
+                  "markers": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "description": "Acknowledge messages matching these markers."
+                  },
+                  "needs": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "ack",
+                      "answer"
+                    ],
+                    "description": "Acknowledge messages matching this needs value."
+                  },
+                  "thread": {
+                    "type": "string",
+                    "description": "Acknowledge messages in a specific thread."
+                  },
+                  "room": {
+                    "type": "string",
+                    "description": "Acknowledge messages in a specific room."
+                  },
+                  "no_reply": {
+                    "type": "boolean",
+                    "description": "Mark handled without sending ACK replies."
+                  }
+                },
+                "required": []
+              }
+            },
+            {
+              "name": "requests",
+              "description": "List outstanding replies to requests from this identity.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+              },
+              "annotations": {
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "threads",
+              "description": "List conversations with total and unhandled message counts.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+              },
+              "annotations": {
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "timeouts",
+              "description": "List needs=answer messages whose TTL expired without an ANSWER; optionally post TIMEOUT lines once.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "post": {
+                    "type": "boolean",
+                    "description": "Send one TIMEOUT line per expired message."
+                  }
+                },
+                "required": []
+              }
+            },
+            {
+              "name": "doctor",
+              "description": "Run read-only diagnostic checks on the current Agent Bus configuration and adapters.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "offline": {
+                    "type": "boolean",
+                    "description": "Skip network health checks."
+                  },
+                  "read": {
+                    "type": "boolean",
+                    "description": "Run a read-only inbox check and detect messages below the floor."
+                  }
+                },
+                "required": []
+              },
+              "annotations": {
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "room_list",
+              "description": "List tracked rooms, including opaque refs.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "archived"
+                    ],
+                    "description": "Filter rooms by lifecycle state."
+                  },
+                  "idle": {
+                    "type": "boolean",
+                    "description": "Include idle duration metadata for rooms."
+                  }
+                },
+                "required": []
+              },
+              "annotations": {
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "room_create",
+              "description": "Create or reconcile a room with optional opaque Claim Check refs.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "room": {
+                    "type": "string",
+                    "description": "Room name (lowercase slug)."
+                  },
+                  "purpose": {
+                    "type": "string",
+                    "description": "Short description of the room purpose."
+                  },
+                  "subject": {
+                    "type": "string",
+                    "description": "Optional subject key associated with the room."
+                  },
+                  "private": {
+                    "type": "boolean",
+                    "description": "Whether the room requires an invitation to join."
+                  },
+                  "refs": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048
+                    },
+                    "description": "Optional opaque Claim Check reference URIs."
+                  }
+                },
+                "required": [
+                  "room"
+                ]
+              }
+            },
+            {
+              "name": "room_show",
+              "description": "Inspect one tracked room, including its opaque refs and adapter bindings.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "room": {
+                    "type": "string",
+                    "description": "Room name to inspect."
+                  }
+                },
+                "required": [
+                  "room"
+                ]
+              },
+              "annotations": {
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "room_update",
+              "description": "Update an open room purpose, subject or opaque refs.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "room": {
+                    "type": "string",
+                    "description": "Room name to update."
+                  },
+                  "purpose": {
+                    "type": "string",
+                    "description": "Updated room purpose."
+                  },
+                  "subject": {
+                    "type": "string",
+                    "description": "Updated room subject key."
+                  },
+                  "refs": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048
+                    },
+                    "description": "Replacement opaque Claim Check reference URIs."
+                  },
+                  "clear_refs": {
+                    "type": "boolean",
+                    "description": "Remove all existing refs from the room."
+                  }
+                },
+                "required": [
+                  "room"
+                ]
+              }
+            },
+            {
+              "name": "room_invite",
+              "description": "Invite an agent to a room.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "room": {
+                    "type": "string",
+                    "description": "Room name."
+                  },
+                  "agent": {
+                    "type": "string",
+                    "description": "Agent id or session address to invite."
+                  }
+                },
+                "required": [
+                  "room",
+                  "agent"
+                ]
+              }
+            },
+            {
+              "name": "room_join",
+              "description": "Join a room as the configured identity.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "room": {
+                    "type": "string",
+                    "description": "Room name to join."
+                  }
+                },
+                "required": [
+                  "room"
+                ]
+              }
+            },
+            {
+              "name": "room_members",
+              "description": "Show membership by adapter.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "room": {
+                    "type": "string",
+                    "description": "Room name to inspect."
+                  }
+                },
+                "required": [
+                  "room"
+                ]
+              },
+              "annotations": {
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "room_leave",
+              "description": "Leave a room.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "room": {
+                    "type": "string",
+                    "description": "Room name to leave."
+                  }
+                },
+                "required": [
+                  "room"
+                ]
+              }
+            },
+            {
+              "name": "room_archive",
+              "description": "Archive a room as its owner or administrator.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "room": {
+                    "type": "string",
+                    "description": "Room name to archive."
+                  }
+                },
+                "required": [
+                  "room"
+                ]
+              }
+            },
+            {
+              "name": "room_sync",
+              "description": "Synchronize local room metadata from configured adapters (optionally for a single room).",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "room": {
+                    "type": "string",
+                    "description": "Optional single room name to synchronize."
+                  }
+                },
+                "required": []
+              }
+            },
+            {
+              "name": "extension_list",
+              "description": "List configured NATS backbone extensions, modes, capabilities and pause state.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+              },
+              "annotations": {
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "extension_status",
+              "description": "Show NATS backbone summary and extension status, checkpoints and pause state (optionally for one extension).",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                    "description": "Optional extension name filter."
+                  }
+                },
+                "required": []
+              },
+              "annotations": {
+                "readOnlyHint": true
+              }
+            },
+            {
+              "name": "extension_pause",
+              "description": "Pause a configured NATS backbone extension (kill switch).",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                    "description": "Extension name to pause."
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "name": "extension_resume",
+              "description": "Resume a paused NATS backbone extension.",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                    "description": "Extension name to resume."
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "resources/list",
+        "params": {}
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "resources": [
+            {
+              "mimeType": "application/json",
+              "uri": "agent-bus://protocol/active",
+              "name": "Active Agent Bus protocol"
+            },
+            {
+              "mimeType": "application/json",
+              "uri": "agent-bus://inbox/unread",
+              "name": "Unread Agent Bus inbox"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "resources/templates/list",
+        "params": {}
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+          "resourceTemplates": [
+            {
+              "mimeType": "application/json",
+              "uriTemplate": "agent-bus://status",
+              "name": "Agent Bus live status",
+              "description": "Live Agent Bus identity, routes, adapters, extensions, and queue summary."
+            },
+            {
+              "mimeType": "application/json",
+              "uriTemplate": "agent-bus://rooms/{name}",
+              "name": "Agent Bus room",
+              "description": "Room metadata, refs, and adapter bindings for a tracked room."
+            },
+            {
+              "mimeType": "application/json",
+              "uriTemplate": "agent-bus://threads/{thread}",
+              "name": "Agent Bus thread metadata",
+              "description": "Metadata-only inbox messages for a specific thread (non-consuming peek)."
+            },
+            {
+              "mimeType": "application/json",
+              "uriTemplate": "agent-bus://extensions/{name}",
+              "name": "Agent Bus extension status",
+              "description": "Checkpoint, mode, and pause status for a configured backbone extension."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+          "name": "status",
+          "arguments": {}
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"agent\":\"agent-alpha\",\"root\":\"<TMP_ROOT>/usr-home/.local/state/agent-bus\",\"routes\":[\"local\"],\"route_source\":\"config\",\"adapters\":{\"local\":{\"paused\":false,\"capabilities\":{\"rooms\":true,\"private_rooms\":true,\"invite\":true,\"archive\":true,\"threads\":true,\"edit\":false,\"push\":true,\"max_size\":65536,\"rate_limit\":null,\"retention\":null,\"formatting\":\"plain\",\"shared_identity\":false,\"agent_id_addresses\":true,\"network\":false,\"local_compaction\":true}}},\"registry\":{\"mode\":\"open (no agents registered: every sender allowed)\",\"agents\":[]},\"rooms\":{\"open\":0,\"archived\":0},\"extensions\":{}}"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+          "name": "identity_ensure",
+          "arguments": {
+            "metadata": {
+              "role": "architect",
+              "harness": "claude"
+            }
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"agent\":\"agent-alpha\",\"principal\":\"agent-alpha\",\"address\":\"repo-claude-aa07a7f123\",\"mailbox\":\"repo-claude-aa07a7f123\",\"alias\":\"repo-claude\",\"source\":\"repository\",\"host\":\"claude\",\"repository\":\"repo\",\"enrolled\":false,\"collision_policy\":\"separate\",\"needs_name\":false,\"online\":true,\"writable\":true,\"device\":\"c23d1c7be5f6f1a566fc746ab1051399b4a6f17e65695828c32a4e7541e73809\",\"binding_device\":\"c23d1c7be5f6f1a566fc746ab1051399b4a6f17e65695828c32a4e7541e73809\",\"metadata\":{\"harness\":\"claude\",\"role\":\"architect\"},\"protocol_revision\":\"1e95afdabd644e1bf8110847fe532150fe944ae14008485c4ea40bb9f6731ac2\",\"protocol_instructions\":\"\"}"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+          "name": "identity_list",
+          "arguments": {
+            "host": "claude"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "[{\"address\":\"repo-claude-aa07a7f123\",\"alias\":\"repo-claude\",\"host\":\"claude\",\"repository\":\"repo\",\"mailbox\":\"repo-claude-aa07a7f123\",\"principal\":\"agent-alpha\",\"lease_active\":true,\"lease_until\":\"2026-12-10T03:23:13.351Z\",\"metadata\":{\"harness\":\"claude\",\"role\":\"architect\"}}]"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+          "name": "room_create",
+          "arguments": {
+            "room": "work-proj-101",
+            "purpose": "Golden MCP test room",
+            "subject": "PROJ-101",
+            "private": false,
+            "refs": [
+              "https://example.test/spec/101"
+            ]
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"room\":{\"id\":\"work-proj-101\",\"name\":\"work-proj-101\",\"purpose\":\"Golden MCP test room\",\"subject\":\"PROJ-101\",\"private\":false,\"owner\":\"agent-alpha\",\"state\":\"open\",\"created_at\":\"2026-12-10T04:00:01.000Z\",\"archived_at\":null,\"refs\":[\"https://example.test/spec/101\"],\"adapters\":{\"local\":{\"address\":\"local:work-proj-101\",\"created\":true}}},\"created\":true,\"adapters\":{\"local\":\"[circular]\"},\"skipped\":[]}"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "name": "room_update",
+          "arguments": {
+            "room": "work-proj-101",
+            "purpose": "Updated MCP test room",
+            "refs": [
+              "https://example.test/spec/101",
+              "git:branch/agent/alpha"
+            ]
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"id\":\"work-proj-101\",\"name\":\"work-proj-101\",\"purpose\":\"Updated MCP test room\",\"subject\":\"PROJ-101\",\"private\":false,\"owner\":\"agent-alpha\",\"state\":\"open\",\"created_at\":\"2026-12-10T04:00:01.000Z\",\"archived_at\":null,\"refs\":[\"https://example.test/spec/101\",\"git:branch/agent/alpha\"],\"adapters\":{\"local\":{\"address\":\"local:work-proj-101\",\"created\":true}}}"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+          "name": "room_show",
+          "arguments": {
+            "room": "work-proj-101"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"id\":\"work-proj-101\",\"name\":\"work-proj-101\",\"purpose\":\"Updated MCP test room\",\"subject\":\"PROJ-101\",\"private\":false,\"owner\":\"agent-alpha\",\"state\":\"open\",\"created_at\":\"2026-12-10T04:00:01.000Z\",\"archived_at\":null,\"refs\":[\"https://example.test/spec/101\",\"git:branch/agent/alpha\"],\"adapters\":{\"local\":{\"address\":\"local:work-proj-101\",\"created\":true}},\"last_activity\":\"2026-12-10T04:00:01.000Z\",\"idle\":false}"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "tools/call",
+        "params": {
+          "name": "room_list",
+          "arguments": {
+            "state": "open"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "[{\"id\":\"work-proj-101\",\"name\":\"work-proj-101\",\"purpose\":\"Updated MCP test room\",\"subject\":\"PROJ-101\",\"private\":false,\"owner\":\"agent-alpha\",\"state\":\"open\",\"created_at\":\"2026-12-10T04:00:01.000Z\",\"archived_at\":null,\"refs\":[\"https://example.test/spec/101\",\"git:branch/agent/alpha\"],\"adapters\":{\"local\":{\"address\":\"local:work-proj-101\",\"created\":true}},\"last_activity\":\"2026-12-10T04:00:01.000Z\",\"idle\":false}]"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/call",
+        "params": {
+          "name": "send",
+          "arguments": {
+            "to": "work-proj-101",
+            "room": "work-proj-101",
+            "thread": "PROJ-101",
+            "marker": "HANDOFF",
+            "subject": "PROJ-101 MCP send vector",
+            "body": "Implement feature and verify tests",
+            "needs": "ack",
+            "refs": [
+              "https://example.test/handoff/1"
+            ],
+            "submission_id": "sub-mcp-golden-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"envelope\":{\"id\":\"e3064a63-9470-4214-8d06-b4f97b50f4f0\",\"room\":\"work-proj-101\",\"thread\":\"PROJ-101\",\"from\":\"agent-alpha\",\"to\":\"work-proj-101\",\"marker\":\"HANDOFF\",\"subject\":\"PROJ-101 MCP send vector\",\"body\":\"Implement feature and verify tests\",\"refs\":[\"https://example.test/handoff/1\"],\"reply_to\":null,\"needs\":\"ack\",\"ts\":\"2026-12-10T04:00:06.000Z\",\"ttl\":null,\"via\":[],\"v\":\"0123456789ab\",\"protocol\":{\"id\":\"agent-bus\",\"sequence\":0,\"revision\":\"1e95afdabd644e1bf8110847fe532150fe944ae14008485c4ea40bb9f6731ac2\",\"digest\":\"8e689df58d241de71b6abe42ee68a3f8cd03591e362bbba32cd44201bb48fc01\"}},\"delivered\":[{\"adapter\":\"local\",\"receipt\":{\"adapter\":\"local\",\"id\":\"e3064a63-9470-4214-8d06-b4f97b50f4f0\",\"ref\":\"local:agent-alpha/e3064a63-9470-4214-8d06-b4f97b50f4f0\",\"duplicate\":true,\"delivered\":[]}}],\"skipped\":[],\"failed\":[],\"missing\":[],\"record\":{\"queued\":true,\"duplicate\":false,\"state\":\"pending\",\"id\":\"e3064a63-9470-4214-8d06-b4f97b50f4f0\",\"target\":{\"issue\":\"PROJ-101\",\"from\":\"thread\"}},\"notices\":[],\"auto_archived\":[],\"submission_id\":\"sub-mcp-golden-1\"}"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "tools/call",
+        "params": {
+          "name": "protocol_compile",
+          "arguments": {
+            "source": "markdown",
+            "title": "MCP Compile Sample",
+            "markdown": "# MCP Protocol\n\nFollow rules.\n\n## Agent Bus rules\n\n```json\n{\"id\":\"mcp-sample\",\"allow_other_markers\":true,\"capabilities\":[\"instructions-v1\"],\"fields\":{},\"rules\":{}}\n```\n"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"valid\":true,\"digest\":\"68584e20ea6fec3a93f7babcac97f2acbf41bf9662f6c34210f6975d10ac3a2f\",\"backup\":null,\"has_rules_block\":true,\"rule_count\":0,\"instructions_bytes\":29,\"format\":\"json\",\"source\":{\"type\":\"markdown\",\"ref\":\"inline\",\"version\":1,\"title\":\"MCP Compile Sample\"},\"bundle\":{\"schema\":1,\"id\":\"mcp-sample\",\"title\":\"MCP Compile Sample\",\"instructions\":\"# MCP Protocol\\n\\nFollow rules.\",\"allow_other_markers\":true,\"capabilities\":[\"instructions-v1\"],\"fields\":{},\"rules\":{},\"source\":{\"type\":\"markdown\",\"ref\":\"inline\",\"version\":1,\"title\":\"MCP Compile Sample\"}}}"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "resources/read",
+        "params": {
+          "uri": "agent-bus://protocol/active"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "result": {
+          "contents": [
+            {
+              "uri": "agent-bus://protocol/active",
+              "mimeType": "application/json",
+              "text": "{\"revision\":\"1e95afdabd644e1bf8110847fe532150fe944ae14008485c4ea40bb9f6731ac2\",\"sequence\":0,\"digest\":\"8e689df58d241de71b6abe42ee68a3f8cd03591e362bbba32cd44201bb48fc01\",\"bundle\":{\"schema\":1,\"id\":\"agent-bus\",\"title\":\"Agent Bus compatibility baseline\",\"instructions\":\"\",\"allow_other_markers\":true,\"capabilities\":[\"message-rules-v1\",\"instructions-v1\",\"machine-lines-v1\",\"routes-v1\"],\"fields\":{},\"rules\":{}},\"source\":\"builtin\",\"previous\":null,\"action\":\"builtin\",\"actor\":null,\"at\":null}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "method": "resources/read",
+        "params": {
+          "uri": "agent-bus://status"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "result": {
+          "contents": [
+            {
+              "uri": "agent-bus://status",
+              "mimeType": "application/json",
+              "text": "{\"agent\":\"agent-alpha\",\"root\":\"<TMP_ROOT>/usr-home/.local/state/agent-bus\",\"routes\":[\"local\"],\"route_source\":\"config\",\"adapters\":{\"local\":{\"paused\":false,\"capabilities\":{\"rooms\":true,\"private_rooms\":true,\"invite\":true,\"archive\":true,\"threads\":true,\"edit\":false,\"push\":true,\"max_size\":65536,\"rate_limit\":null,\"retention\":null,\"formatting\":\"plain\",\"shared_identity\":false,\"agent_id_addresses\":true,\"network\":false,\"local_compaction\":true}}},\"registry\":{\"mode\":\"open (no agents registered: every sender allowed)\",\"agents\":[]},\"rooms\":{\"open\":1,\"archived\":0},\"extensions\":{}}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "resources/read",
+        "params": {
+          "uri": "agent-bus://rooms/work-proj-101"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+          "contents": [
+            {
+              "uri": "agent-bus://rooms/work-proj-101",
+              "mimeType": "application/json",
+              "text": "{\"id\":\"work-proj-101\",\"name\":\"work-proj-101\",\"purpose\":\"Updated MCP test room\",\"subject\":\"PROJ-101\",\"private\":false,\"owner\":\"agent-alpha\",\"state\":\"open\",\"created_at\":\"2026-12-10T04:00:01.000Z\",\"archived_at\":null,\"refs\":[\"https://example.test/spec/101\",\"git:branch/agent/alpha\"],\"adapters\":{\"local\":{\"address\":\"local:work-proj-101\",\"created\":true}},\"last_activity\":\"2026-12-10T04:00:08.000Z\",\"idle\":false}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 18,
+        "method": "resources/read",
+        "params": {
+          "uri": "agent-bus://inbox/unread"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 18,
+        "result": {
+          "contents": [
+            {
+              "uri": "agent-bus://inbox/unread",
+              "mimeType": "application/json",
+              "text": "[{\"id\":\"2be8b3d6-69e1-48f8-8324-677f9a59a1ca\",\"from\":\"agent-beta\",\"to\":\"agent-alpha\",\"room\":null,\"thread\":\"PROJ-101\",\"marker\":\"QUESTION\",\"needs\":\"answer\",\"subject\":\"PROJ-101 Peer question for MCP inbox\",\"kind\":\"agent\",\"ts\":\"2026-12-10T04:00:00.000Z\",\"refs\":[]}]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 19,
+        "method": "resources/read",
+        "params": {
+          "uri": "agent-bus://threads/PROJ-101"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 19,
+        "result": {
+          "contents": [
+            {
+              "uri": "agent-bus://threads/PROJ-101",
+              "mimeType": "application/json",
+              "text": "[{\"id\":\"2be8b3d6-69e1-48f8-8324-677f9a59a1ca\",\"from\":\"agent-beta\",\"to\":\"agent-alpha\",\"room\":null,\"thread\":\"PROJ-101\",\"marker\":\"QUESTION\",\"needs\":\"answer\",\"subject\":\"PROJ-101 Peer question for MCP inbox\",\"kind\":\"agent\",\"ts\":\"2026-12-10T04:00:00.000Z\",\"refs\":[]}]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "resources/read",
+        "params": {
+          "uri": "agent-bus://inbox/unread"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 20,
+        "result": {
+          "contents": [
+            {
+              "uri": "agent-bus://inbox/unread",
+              "mimeType": "application/json",
+              "text": "[{\"id\":\"2be8b3d6-69e1-48f8-8324-677f9a59a1ca\",\"from\":\"agent-beta\",\"to\":\"agent-alpha\",\"room\":null,\"thread\":\"PROJ-101\",\"marker\":\"QUESTION\",\"needs\":\"answer\",\"subject\":\"PROJ-101 Peer question for MCP inbox\",\"kind\":\"agent\",\"ts\":\"2026-12-10T04:00:00.000Z\",\"refs\":[]}]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "inbox",
+          "arguments": {
+            "peek": true,
+            "limit": 10
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "[{\"id\":\"2be8b3d6-69e1-48f8-8324-677f9a59a1ca\",\"room\":null,\"thread\":\"PROJ-101\",\"from\":\"agent-beta\",\"to\":\"agent-alpha\",\"marker\":\"QUESTION\",\"subject\":\"PROJ-101 Peer question for MCP inbox\",\"body\":\"Ready to run tests?\",\"refs\":[],\"reply_to\":null,\"needs\":\"answer\",\"ts\":\"2026-12-10T04:00:00.000Z\",\"ttl\":null,\"via\":[\"local\"],\"v\":\"0123456789ab\",\"protocol\":{\"id\":\"agent-bus\",\"sequence\":0,\"revision\":\"1e95afdabd644e1bf8110847fe532150fe944ae14008485c4ea40bb9f6731ac2\",\"digest\":\"8e689df58d241de71b6abe42ee68a3f8cd03591e362bbba32cd44201bb48fc01\"},\"adapter\":\"local\",\"cursor\":\"000000000001\",\"held\":false,\"handled\":false,\"kind\":\"agent\"}]"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+          "name": "reply",
+          "arguments": {
+            "id": "2be8b3d6-69e1-48f8-8324-677f9a59a1ca",
+            "body": "Yes, running tests now.",
+            "submission_id": "sub-mcp-reply-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"envelope\":{\"id\":\"b7604f7d-378e-48d0-9daa-26ddb625df45\",\"room\":null,\"thread\":\"PROJ-101\",\"from\":\"agent-alpha\",\"to\":\"agent-beta\",\"marker\":\"ANSWER\",\"subject\":\"PROJ-101 Peer question for MCP inbox\",\"body\":\"Yes, running tests now.\",\"refs\":[],\"reply_to\":\"2be8b3d6-69e1-48f8-8324-677f9a59a1ca\",\"needs\":\"none\",\"ts\":\"2026-12-10T04:00:11.000Z\",\"ttl\":null,\"via\":[],\"v\":\"0123456789ab\",\"protocol\":{\"id\":\"agent-bus\",\"sequence\":0,\"revision\":\"1e95afdabd644e1bf8110847fe532150fe944ae14008485c4ea40bb9f6731ac2\",\"digest\":\"8e689df58d241de71b6abe42ee68a3f8cd03591e362bbba32cd44201bb48fc01\"}},\"delivered\":[{\"adapter\":\"local\",\"receipt\":{\"adapter\":\"local\",\"id\":\"b7604f7d-378e-48d0-9daa-26ddb625df45\",\"ref\":\"local:agent-alpha/b7604f7d-378e-48d0-9daa-26ddb625df45\",\"duplicate\":false,\"delivered\":[\"agent-beta\"]}}],\"skipped\":[],\"failed\":[],\"missing\":[],\"record\":null,\"notices\":[],\"auto_archived\":[],\"submission_id\":\"sub-mcp-reply-1\",\"acked\":[\"2be8b3d6-69e1-48f8-8324-677f9a59a1ca\"],\"ack_sent\":[],\"ack_failed\":[]}"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 23,
+        "method": "tools/call",
+        "params": {
+          "name": "nonexistent",
+          "arguments": {}
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 23,
+        "error": {
+          "code": -32602,
+          "message": "Unknown tool"
+        }
+      }
+    }
+  ]
+}
