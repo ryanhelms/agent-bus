@@ -294,15 +294,15 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			if !ok {
 				continue
 			}
-			adAgent := endpoint
-			adPrincipal := principal
-			if adAgent == "" && opts.SkipIdentity {
-				adAgent = "status-probe"
-				adPrincipal = "status-probe"
+			adapterEndpoint := endpoint
+			adapterPrincipal := principal
+			if adapterEndpoint == "" && opts.SkipIdentity {
+				adapterEndpoint = "status-probe"
+				adapterPrincipal = "status-probe"
 			}
 			ad, aErr := createAdapter(name, am, adapterDeps{
-				Agent:     adAgent,
-				Principal: adPrincipal,
+				Agent:     adapterEndpoint,
+				Principal: adapterPrincipal,
 				Identity:  sess,
 				Root:      root,
 				Admins:    admins,
