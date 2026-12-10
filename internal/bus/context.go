@@ -51,6 +51,7 @@ type OpenOptions struct {
 	HasViewingRoom  bool
 	Config          *config.Config
 	SkipIdentity    bool
+	NoRegister      bool
 	NeedProtocol    bool
 	ReadOnly        bool
 	IdentityWrite   bool
@@ -164,7 +165,8 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 
 	var sess *identity.Session
 	endpoint := principal
-	if !opts.SkipIdentity {
+	noRegister := opts.NoRegister || isTruthyEnv(env["AGENT_BUS_NO_REGISTER"])
+	if !opts.SkipIdentity && !noRegister {
 		idCfg, _ := cfg.Raw["identity"].(map[string]any)
 		policy := ""
 		if idCfg != nil {
@@ -357,7 +359,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			}
 			adapterEndpoint := endpoint
 			adapterPrincipal := principal
-			if adapterEndpoint == "" && opts.SkipIdentity {
+			if adapterEndpoint == "" && (opts.SkipIdentity || noRegister) {
 				adapterEndpoint = "status-probe"
 				adapterPrincipal = "status-probe"
 			}
@@ -695,6 +697,15 @@ func intFromAny(v any) (int, bool) {
 		return int(i), err == nil
 	default:
 		return 0, false
+	}
+}
+
+func isTruthyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
 	}
 }
 

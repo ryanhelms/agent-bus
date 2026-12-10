@@ -731,6 +731,7 @@ func (r *Router) Receive(ctx context.Context, filter ReceiveFilter) (*ReceiveRes
 			continue
 		}
 
+		canAdvanceFloor := !filter.DryRun && !filter.IncludeHandled && filter.Thread == "" && filter.Room == nil
 		deferFloor := false
 		maxSafeCursor := floor
 		for _, rawMsg := range hist {
@@ -745,7 +746,9 @@ func (r *Router) Receive(ctx context.Context, filter ReceiveFilter) (*ReceiveRes
 							Reason:  strings.TrimPrefix(how, "rejected:"),
 						})
 					}
-					maxSafeCursor = rawMsg.Cursor
+					if !deferFloor {
+						maxSafeCursor = rawMsg.Cursor
+					}
 					continue
 				}
 			}
@@ -794,6 +797,7 @@ func (r *Router) Receive(ctx context.Context, filter ReceiveFilter) (*ReceiveRes
 			if pErr != nil {
 				reason := errors.Classify(pErr).Code
 				out.Rejected = append(out.Rejected, RejectedItem{ID: rawMsg.Envelope.ID, Cursor: rawMsg.Cursor, Adapter: adName, Reason: reason})
+				deferFloor = true
 				continue
 			}
 			if rej, _ := res["rejected"].(bool); rej {
@@ -809,7 +813,9 @@ func (r *Router) Receive(ctx context.Context, filter ReceiveFilter) (*ReceiveRes
 				} else if filter.IncludeHandled {
 					out.Rejected = append(out.Rejected, RejectedItem{ID: rawMsg.Envelope.ID, Cursor: rawMsg.Cursor, Adapter: adName, Reason: reason})
 				}
-				maxSafeCursor = rawMsg.Cursor
+				if !deferFloor {
+					maxSafeCursor = rawMsg.Cursor
+				}
 				continue
 			}
 
@@ -819,6 +825,10 @@ func (r *Router) Receive(ctx context.Context, filter ReceiveFilter) (*ReceiveRes
 					maxSafeCursor = rawMsg.Cursor
 				}
 				continue
+			}
+			// Any unhandled message halts contiguous floor advancement so out-of-order handling never skips it.
+			if !item.Handled {
+				deferFloor = true
 			}
 			item.Held = r.Notifications.isHeldByQuietHours(item)
 			if !strat.Matches(item, InboxFilter{Markers: filter.Markers, Needs: filter.Needs, InfoOnly: filter.InfoOnly}) {
@@ -833,7 +843,7 @@ func (r *Router) Receive(ctx context.Context, filter ReceiveFilter) (*ReceiveRes
 				maxSafeCursor = rawMsg.Cursor
 			}
 		}
-		if !deferFloor && !filter.DryRun && maxSafeCursor != "" && maxSafeCursor != floor {
+		if canAdvanceFloor && maxSafeCursor != "" && maxSafeCursor != floor {
 			_ = r.State.AdvanceFloor(ctx, r.Self, adName, floor, maxSafeCursor)
 		}
 	}
@@ -845,12 +855,14 @@ func (r *Router) Receive(ctx context.Context, filter ReceiveFilter) (*ReceiveRes
 	return out, nil
 }
 
-// MarkHandled records message IDs as processed so subsequent unread polls skip them.
+// MarkHandled records message IDs as processed so subsequent unread polls skip them,
+// and advances each touched adapter's floor strictly across the contiguous handled/rejected prefix.
 func (r *Router) MarkHandled(ctx context.Context, items []InboxItem, how ...string) error {
 	h := "ack"
 	if len(how) > 0 && how[0] != "" {
 		h = how[0]
 	}
+	touched := map[string]struct{}{}
 	for _, it := range items {
 		if it.Envelope == nil {
 			continue
@@ -858,8 +870,43 @@ func (r *Router) MarkHandled(ctx context.Context, items []InboxItem, how ...stri
 		if _, err := r.State.MarkHandled(ctx, r.Self, it.Envelope.ID, h); err != nil {
 			return err
 		}
-		if it.Adapter != "" && it.Cursor != "" {
-			_ = r.State.AdvanceFloor(ctx, r.Self, it.Adapter, "", it.Cursor)
+		if it.Adapter != "" {
+			touched[it.Adapter] = struct{}{}
+		}
+	}
+	for adName := range touched {
+		ad := r.Adapters[adName]
+		if ad == nil {
+			continue
+		}
+		if paused, _ := r.State.IsPaused(ctx, adName); paused {
+			continue
+		}
+		baseline, _ := r.State.Floor(ctx, r.Self, adName)
+		hist, err := ad.History(ctx, adapters.HistoryFilter{
+			Address: r.Self,
+			Box:     "inbox",
+			Since:   baseline,
+		})
+		if err != nil {
+			continue
+		}
+		nextFloor := baseline
+		for _, rawMsg := range hist {
+			handled := false
+			if rawMsg.Envelope != nil {
+				handled, _ = r.State.IsHandled(ctx, r.Self, rawMsg.Envelope.ID)
+			}
+			rej, _ := r.State.Rejection(ctx, r.Self, adName, rawMsg.Cursor)
+			if !handled && rej == nil {
+				break
+			}
+			if rawMsg.Cursor != "" {
+				nextFloor = rawMsg.Cursor
+			}
+		}
+		if nextFloor != "" && nextFloor != baseline {
+			_ = r.State.AdvanceFloor(ctx, r.Self, adName, baseline, nextFloor)
 		}
 	}
 	return nil

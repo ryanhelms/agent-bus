@@ -709,3 +709,119 @@ func TestOperatorMessagesDerivedAsPersonAndViewersExcludedFromDelivery(t *testin
 		t.Fatalf("info-only filter must exclude kind=person operator messages, got %+v err=%v", recBInfo, err)
 	}
 }
+
+func TestOutOfOrderMarkHandledAndFilteredReceivePreserveEarlierUnhandledMessages(t *testing.T) {
+	ctx := context.Background()
+	hub := adapters.NewFakeHub()
+	now := time.Date(2026, 12, 10, 23, 20, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	dir := t.TempDir()
+
+	adA := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: "agent-a", Hub: hub})
+	adB := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: "agent-b", Hub: hub})
+	stB := state.NewFileState(filepath.Join(dir, "state-b"), clock)
+	a := New(Options{
+		Adapters: map[string]adapters.Adapter{"fake": adA},
+		Routes:   []string{"fake"},
+		Self:     "agent-a",
+		State:    state.NewFileState(filepath.Join(dir, "state-a"), clock),
+		Sink:     state.NewRecordSink(filepath.Join(dir, "rec-a"), "", clock),
+		Now:      clock,
+	})
+	b := New(Options{
+		Adapters: map[string]adapters.Adapter{"fake": adB},
+		Routes:   []string{"fake"},
+		Self:     "agent-b",
+		State:    stB,
+		Sink:     state.NewRecordSink(filepath.Join(dir, "rec-b"), "", clock),
+		Now:      clock,
+	})
+
+	// Send 1: low-priority PROGRESS (cursor 1), Send 2: high-priority QUESTION (cursor 2), Send 3: PROGRESS (cursor 3).
+	res1, err := a.Send(ctx, SendRequest{To: "agent-b", Marker: "PROGRESS", Thread: "thr-1", Subject: "info-first", Body: "first message"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := a.Send(ctx, SendRequest{To: "agent-b", Marker: "QUESTION", Needs: "answer", Thread: "thr-2", Subject: "question-second", Body: "second message"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res3, err := a.Send(ctx, SendRequest{To: "agent-b", Marker: "PROGRESS", Thread: "thr-3", Subject: "info-third", Body: "third message"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Receive returns QUESTION first (priority order), PROGRESS messages after.
+	rec1, err := b.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil || len(rec1.Messages) != 3 {
+		t.Fatalf("expected 3 unread messages, got %+v err=%v", rec1, err)
+	}
+	if rec1.Messages[0].Envelope.ID != res2.Envelope.ID {
+		t.Fatalf("expected QUESTION (%s) ranked first, got %s", res2.Envelope.ID, rec1.Messages[0].Envelope.ID)
+	}
+
+	// Mark ONLY the second cursor (QUESTION) handled out of order!
+	if err := b.MarkHandled(ctx, []InboxItem{rec1.Messages[0]}, "accepted"); err != nil {
+		t.Fatalf("MarkHandled(QUESTION): %v", err)
+	}
+
+	// CRITICAL INVARIANT: Floor MUST NOT advance past unhandled cursor 1!
+	// Both res1 (cursor 1) and res3 (cursor 3) MUST remain unread in Receive().
+	recAfterOutOfOrder, err := b.Receive(ctx, ReceiveFilter{})
+	if err != nil {
+		t.Fatalf("Receive after out-of-order MarkHandled: %v", err)
+	}
+	if len(recAfterOutOfOrder.Messages) != 2 {
+		t.Fatalf("expected 2 remaining unread messages (res1 & res3), got %d: %+v", len(recAfterOutOfOrder.Messages), recAfterOutOfOrder.Messages)
+	}
+	found1, found3 := false, false
+	var item1, item3 InboxItem
+	for _, m := range recAfterOutOfOrder.Messages {
+		if m.Envelope.ID == res1.Envelope.ID {
+			found1 = true
+			item1 = m
+		}
+		if m.Envelope.ID == res3.Envelope.ID {
+			found3 = true
+			item3 = m
+		}
+	}
+	if !found1 || !found3 {
+		t.Fatalf("out-of-order MarkHandled dropped unread message! found1=%v found3=%v", found1, found3)
+	}
+
+	// Filtered non-DryRun Receive(Thread: "thr-3") must NOT advance floor over unhandled res1!
+	if _, err := b.Receive(ctx, ReceiveFilter{Thread: "thr-3"}); err != nil {
+		t.Fatalf("filtered Receive: %v", err)
+	}
+	recStillHas1, err := b.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil || len(recStillHas1.Messages) != 2 {
+		t.Fatalf("filtered Receive dropped unhandled message: %+v err=%v", recStillHas1, err)
+	}
+
+	// Now handle cursor 1 (res1): contiguous prefix [1, 2] is now handled, so floor snaps cleanly to cursor 2 while cursor 3 stays unread!
+	if err := b.MarkHandled(ctx, []InboxItem{item1}, "ack"); err != nil {
+		t.Fatalf("MarkHandled(res1): %v", err)
+	}
+	floorMid, _ := stB.Floor(ctx, "agent-b", "fake")
+	if floorMid != rec1.Messages[0].Cursor {
+		t.Fatalf("expected contiguous floor to snap to cursor %q (res2), got %q", rec1.Messages[0].Cursor, floorMid)
+	}
+	recOnly3, err := b.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil || len(recOnly3.Messages) != 1 || recOnly3.Messages[0].Envelope.ID != res3.Envelope.ID {
+		t.Fatalf("expected only res3 remaining unread, got %+v err=%v", recOnly3, err)
+	}
+
+	// Handle cursor 3 (res3): floor advances to cursor 3 and inbox is empty.
+	if err := b.MarkHandled(ctx, []InboxItem{item3}, "ack"); err != nil {
+		t.Fatalf("MarkHandled(res3): %v", err)
+	}
+	floorFinal, _ := stB.Floor(ctx, "agent-b", "fake")
+	if floorFinal != item3.Cursor {
+		t.Fatalf("expected final floor %q, got %q", item3.Cursor, floorFinal)
+	}
+	recEmpty, err := b.Receive(ctx, ReceiveFilter{})
+	if err != nil || len(recEmpty.Messages) != 0 {
+		t.Fatalf("expected empty inbox after all handled, got %+v err=%v", recEmpty, err)
+	}
+}

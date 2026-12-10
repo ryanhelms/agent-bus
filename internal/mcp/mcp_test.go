@@ -1648,10 +1648,22 @@ func TestMCPAdapterPauseResumeOverNatsWithoutConfiguredAgent(t *testing.T) {
 		t.Fatalf("expected MCP send after resume to succeed, isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
 	}
 
-	// 3. adapter_pause ALL / adapter_resume ALL works cleanly.
-	txt, isErr, rpcErr = callToolJSON(t, srv, env, "adapter_pause", map[string]any{"adapter": "ALL"})
+	// 3. adapter_pause ALL / adapter_resume ALL works cleanly and surfaces structured paused.ALL metadata in status.
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "adapter_pause", map[string]any{"adapter": "ALL", "reason": "global-halt"})
 	if rpcErr != nil || isErr {
 		t.Fatalf("adapter_pause ALL failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "status", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("status after adapter_pause ALL failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var stAll map[string]any
+	_ = json.Unmarshal([]byte(txt), &stAll)
+	if stAll["paused_all"] != true {
+		t.Fatalf("expected status paused_all=true, got %s", txt)
+	}
+	if pMap, _ := stAll["paused"].(map[string]any); pMap == nil || pMap["ALL"] == nil {
+		t.Fatalf("expected status paused.ALL metadata, got %s", txt)
 	}
 	txt, isErr, rpcErr = callToolJSON(t, srv, env, "send", map[string]any{
 		"to":      selfAddr,
@@ -1665,5 +1677,28 @@ func TestMCPAdapterPauseResumeOverNatsWithoutConfiguredAgent(t *testing.T) {
 	txt, isErr, rpcErr = callToolJSON(t, srv, env, "adapter_resume", map[string]any{"adapter": "ALL"})
 	if rpcErr != nil || isErr {
 		t.Fatalf("adapter_resume ALL failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// 4. Read-only UI viewer calling status/room_list with no_register=true registers 0 directory sessions.
+	viewerEnv := map[string]string{
+		"HOME":             home,
+		"XDG_CONFIG_HOME":  filepath.Join(home, ".config"),
+		"AGENT_BUS_CONFIG": cfgPath,
+		"AGENT_BUS_HOST":   "passive-ui",
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, viewerEnv, "status", map[string]any{"no_register": true})
+	if rpcErr != nil || isErr {
+		t.Fatalf("status(no_register=true) failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, viewerEnv, "room_list", map[string]any{"no_register": true})
+	if rpcErr != nil || isErr {
+		t.Fatalf("room_list(no_register=true) failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, viewerEnv, "identity_list", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("identity_list failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	if strings.Contains(txt, "passive-ui") {
+		t.Fatalf("expected no_register=true viewer NOT to register in identity_list, got %s", txt)
 	}
 }

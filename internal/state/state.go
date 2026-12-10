@@ -476,7 +476,65 @@ func (s *FileState) IsPaused(ctx context.Context, adapter string) (bool, error) 
 	return err == nil, nil
 }
 
-func (s *FileState) SetPaused(_ context.Context, adapter string, paused bool, _ ...string) error {
+// PauseInfo describes structured metadata for a paused adapter or global ALL kill switch.
+type PauseInfo struct {
+	PausedAt string `json:"paused_at,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	PausedBy string `json:"paused_by,omitempty"`
+}
+
+// EncodePauseRecord encodes pause metadata as a compact JSON object while remaining readable by PausedList.
+func EncodePauseRecord(pausedAt, reason, pausedBy string) string {
+	rec := PauseInfo{
+		PausedAt: strings.TrimSpace(pausedAt),
+		Reason:   strings.TrimSpace(reason),
+		PausedBy: strings.TrimSpace(pausedBy),
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return pausedAt
+	}
+	return string(b)
+}
+
+// ParsePauseRecord decodes structured JSON pause metadata or legacy plain timestamp/reason strings.
+func ParsePauseRecord(raw string) PauseInfo {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return PauseInfo{}
+	}
+	if strings.HasPrefix(s, "{") {
+		var info PauseInfo
+		if err := json.Unmarshal([]byte(s), &info); err == nil {
+			return info
+		}
+	}
+	if _, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return PauseInfo{PausedAt: s}
+	}
+	if _, err := time.Parse(time.RFC3339, s); err == nil {
+		return PauseInfo{PausedAt: s}
+	}
+	return PauseInfo{Reason: s}
+}
+
+// PausedDetails returns structured pause records keyed by adapter name (or "ALL").
+func PausedDetails(ctx context.Context, st Store) map[string]PauseInfo {
+	out := map[string]PauseInfo{}
+	if st == nil {
+		return out
+	}
+	raw, err := st.PausedList(ctx)
+	if err != nil {
+		return out
+	}
+	for k, v := range raw {
+		out[k] = ParsePauseRecord(v)
+	}
+	return out
+}
+
+func (s *FileState) SetPaused(_ context.Context, adapter string, paused bool, reason ...string) error {
 	name := adapter
 	if name == "" || name == "ALL" {
 		name = "ALL"
@@ -490,7 +548,14 @@ func (s *FileState) SetPaused(_ context.Context, adapter string, paused bool, _ 
 		}
 		return nil
 	}
-	return s.writeAtomicPrivate(p, []byte(s.nowISO()))
+	var r, by string
+	if len(reason) > 0 {
+		r = reason[0]
+	}
+	if len(reason) > 1 {
+		by = reason[1]
+	}
+	return s.writeAtomicPrivate(p, []byte(EncodePauseRecord(s.nowISO(), r, by)))
 }
 
 func (s *FileState) PausedList(_ context.Context) (map[string]string, error) {

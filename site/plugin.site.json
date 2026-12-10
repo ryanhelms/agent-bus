@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.2",
+  "version": "2.3.3",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.3",
+      "date": "2026-12-10",
+      "summary": "Fix critical out-of-order cursor floor advancement in Router MarkHandled/Receive so priority-ordered handling never skips earlier unread messages, expose structured paused/paused_all metadata on status --json, and add --no-register / AGENT_BUS_NO_REGISTER passive read-only console mode."
+    },
     {
       "version": "2.3.2",
       "date": "2026-12-10",

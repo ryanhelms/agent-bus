@@ -165,7 +165,16 @@ func TestCLIEndToEndCommandsAndExitCodes(t *testing.T) {
 		t.Fatalf("CLI stderr leaked secret! %s", errOut)
 	}
 
-	// 8. wait timeout -> ExitTimeout (3)
+	// 8. Replying to HANDOFF (cursor 2) must NOT silently drop Beta's earlier unhandled INVITE (cursor 1);
+	//    after acking the remaining INVITE, wait --timeout 0 returns ExitTimeout (3).
+	code, out, errOut = runCLITest(t, repo, envBeta, "", "inbox", "--marker", "INVITE", "--peek", "--json")
+	if code != ExitOK || !strings.Contains(out, `"INVITE"`) {
+		t.Fatalf("expected earlier unhandled INVITE preserved after out-of-order reply, code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, _, errOut = runCLITest(t, repo, envBeta, "", "ack", "--all", "--no-reply", "--json")
+	if code != ExitOK {
+		t.Fatalf("ack remaining beta inbox exit=%d: %s", code, errOut)
+	}
 	code, _, errOut = runCLITest(t, repo, envBeta, "", "wait", "--timeout", "0", "--json")
 	if code != ExitTimeout {
 		t.Fatalf("expected ExitTimeout (3), got %d (%s)", code, errOut)
@@ -449,5 +458,107 @@ func TestCLIBoolFlagSetCoversAllBoolFlagsWithoutStringClashes(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestCLIStatusPausedAllMetadataAndNoRegisterReadOnlyMode(t *testing.T) {
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "state")
+	repo := filepath.Join(tmp, "repo")
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(repo, 0o755)
+	_ = os.MkdirAll(home, 0o755)
+	cfgPath := filepath.Join(home, ".config", "agent-bus", "config.json")
+	_ = os.MkdirAll(filepath.Dir(cfgPath), 0o700)
+	_ = os.WriteFile(cfgPath, []byte(fmt.Sprintf(`{"root":%q,"routes":["local"],"adapters":{"local":{"dir":%q}}}`, root, filepath.Join(root, "local"))), 0o600)
+
+	// 1. Read-only status & room list with --no-register or AGENT_BUS_NO_REGISTER=1 must NOT register a directory session row.
+	roEnv := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"AGENT_BUS_HOST":  "toc-ui",
+	}
+	code, out, errOut := runCLITest(t, repo, roEnv, "", "status", "--no-register", "--json")
+	if code != ExitOK {
+		t.Fatalf("status --no-register failed code=%d err=%s", code, errOut)
+	}
+	var st0 map[string]any
+	if err := json.Unmarshal([]byte(out), &st0); err != nil {
+		t.Fatalf("parse status JSON: %v (%s)", err, out)
+	}
+	if st0["paused_all"] != false {
+		t.Fatalf("expected paused_all=false initially, got %+v", st0["paused_all"])
+	}
+	if _, hasIdent := st0["identity"]; hasIdent {
+		t.Fatalf("expected no identity registered under --no-register, got %+v", st0["identity"])
+	}
+
+	roEnvFlag := map[string]string{
+		"HOME":                  home,
+		"XDG_CONFIG_HOME":       filepath.Join(home, ".config"),
+		"AGENT_BUS_HOST":        "toc-ui",
+		"AGENT_BUS_NO_REGISTER": "1",
+	}
+	code, _, errOut = runCLITest(t, repo, roEnvFlag, "", "room", "list", "--json")
+	if code != ExitOK {
+		t.Fatalf("room list with AGENT_BUS_NO_REGISTER=1 failed code=%d err=%s", code, errOut)
+	}
+	code, listOut, errOut := runCLITest(t, repo, roEnv, "", "identity", "list", "--json")
+	if code != ExitOK {
+		t.Fatalf("identity list failed code=%d err=%s", code, errOut)
+	}
+	var peers []map[string]any
+	if err := json.Unmarshal([]byte(listOut), &peers); err != nil || len(peers) != 0 {
+		t.Fatalf("expected 0 directory sessions after --no-register / AGENT_BUS_NO_REGISTER=1 queries, got %s (err=%v)", listOut, err)
+	}
+
+	// 2. pause ALL --reason records structured paused.ALL + paused_all=true + adapter metadata in status --json.
+	activeEnv := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"AGENT_BUS_HOST":  "claude",
+	}
+	code, _, errOut = runCLITest(t, repo, activeEnv, "", "pause", "ALL", "--reason", "maintenance-window", "--json")
+	if code != ExitOK {
+		t.Fatalf("pause ALL failed code=%d err=%s", code, errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, activeEnv, "", "status", "--json")
+	if code != ExitOK {
+		t.Fatalf("status after pause ALL failed code=%d err=%s", code, errOut)
+	}
+	var st map[string]any
+	if err := json.Unmarshal([]byte(out), &st); err != nil {
+		t.Fatalf("parse status JSON: %v", err)
+	}
+	if st["paused_all"] != true {
+		t.Fatalf("expected paused_all=true, got %+v", st["paused_all"])
+	}
+	pausedMap, _ := st["paused"].(map[string]any)
+	allRec, _ := pausedMap["ALL"].(map[string]any)
+	if allRec == nil || allRec["reason"] != "maintenance-window" || allRec["paused_at"] == "" || allRec["paused_by"] == "" {
+		t.Fatalf("expected structured paused.ALL metadata, got %+v", pausedMap)
+	}
+	adaptersMap, _ := st["adapters"].(map[string]any)
+	localAd, _ := adaptersMap["local"].(map[string]any)
+	if localAd["paused"] != true || localAd["paused_by_all"] != true || localAd["pause_reason"] != "maintenance-window" || localAd["paused_at"] == "" {
+		t.Fatalf("expected adapters.local pause metadata inherited from ALL, got %+v", localAd)
+	}
+
+	// 3. resume ALL clears paused_all and empties paused map cleanly.
+	code, _, errOut = runCLITest(t, repo, activeEnv, "", "resume", "ALL", "--json")
+	if code != ExitOK {
+		t.Fatalf("resume ALL failed code=%d err=%s", code, errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, activeEnv, "", "status", "--json")
+	if code != ExitOK {
+		t.Fatalf("status after resume ALL failed code=%d err=%s", code, errOut)
+	}
+	var stAfter map[string]any
+	_ = json.Unmarshal([]byte(out), &stAfter)
+	if stAfter["paused_all"] != false {
+		t.Fatalf("expected paused_all=false after resume ALL, got %+v", stAfter["paused_all"])
+	}
+	if pm, _ := stAfter["paused"].(map[string]any); len(pm) != 0 {
+		t.Fatalf("expected empty paused map after resume ALL, got %+v", pm)
 	}
 }
