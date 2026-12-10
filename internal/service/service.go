@@ -172,6 +172,41 @@ func natsAdapterMap(cfg *config.Config) map[string]any {
 	return nil
 }
 
+func dialableHost(host string) string {
+	switch strings.TrimSpace(host) {
+	case "", "0.0.0.0":
+		return "127.0.0.1"
+	case "::", "[::]":
+		return "::1"
+	default:
+		return host
+	}
+}
+
+func collectSANHosts(opts Options) []string {
+	var hosts []string
+	seen := map[string]bool{}
+	add := func(h string) {
+		h = strings.TrimSpace(h)
+		if h != "" && h != "0.0.0.0" && h != "::" && !seen[h] {
+			seen[h] = true
+			hosts = append(hosts, h)
+		}
+	}
+	add(opts.Host)
+	if opts.Host == "0.0.0.0" || opts.Host == "::" {
+		if hn, err := os.Hostname(); err == nil {
+			add(hn)
+		}
+	}
+	if raw := opts.Env["AGENT_BUS_TLS_HOSTS"]; raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			add(part)
+		}
+	}
+	return hosts
+}
+
 // WriteTrustedProfile atomically writes a trusted user config/profile pointing at the local service.
 // It never writes inside project directories.
 func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
@@ -302,10 +337,7 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 			}
 		}
 	} else {
-		var sanHosts []string
-		if opts.Host != "" && opts.Host != "0.0.0.0" {
-			sanHosts = append(sanHosts, opts.Host)
-		}
+		sanHosts := collectSANHosts(opts)
 		var natsTLS *tls.Config
 		if !opts.NoTLS {
 			tlsBundle, err = tlsutil.EnsureCAAndServerCert(tlsutil.CertOptions{
@@ -355,11 +387,22 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 			return buserr.New("nats_unavailable", "embedded NATS JetStream did not become ready within 10s")
 		}
 		clientURL := embeddedSrv.ClientURL()
-		if natsTLS != nil {
-			if parsed, pErr := url.Parse(clientURL); pErr == nil {
+		if parsed, pErr := url.Parse(clientURL); pErr == nil {
+			if natsTLS != nil {
 				parsed.Scheme = "tls"
-				clientURL = parsed.String()
 			}
+			hostPort := parsed.Port()
+			dh := dialableHost(parsed.Hostname())
+			if hostPort != "" {
+				if strings.Contains(dh, ":") && !strings.HasPrefix(dh, "[") {
+					parsed.Host = fmt.Sprintf("[%s]:%s", dh, hostPort)
+				} else {
+					parsed.Host = fmt.Sprintf("%s:%s", dh, hostPort)
+				}
+			} else {
+				parsed.Host = dh
+			}
+			clientURL = parsed.String()
 		}
 		clientURLs = []string{clientURL}
 		logLine("embedded JetStream listening at %s (namespace=%s)", clientURL, opts.Namespace)
@@ -800,6 +843,14 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 		} else {
 			_, _ = fmt.Fprintf(rt.Stdout, "service status=%s running=%v mode=%v nats=%v\n", osStatus, desc["running"], desc["mode"], desc["nats_url"])
 		}
+		if flags.Bool("healthy") {
+			running, _ := desc["running"].(bool)
+			healthy, _ := desc["healthy"].(bool)
+			draining, _ := desc["draining"].(bool)
+			if !running || !healthy || draining {
+				return cli.ExitError, buserr.New("service_unhealthy", fmt.Sprintf("service not healthy (running=%v healthy=%v draining=%v)", running, healthy, draining))
+			}
+		}
 		return cli.ExitOK, nil
 
 	case "logs":
@@ -849,11 +900,7 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 		if sub == "install" && (opts.WriteProfile || opts.Profile != "") {
 			// Ensure TLS PKI exists prior to install if embedded mode.
 			if !opts.NoTLS && opts.ExternalNATS == "" {
-				var hosts []string
-				if opts.Host != "" && opts.Host != "0.0.0.0" {
-					hosts = append(hosts, opts.Host)
-				}
-				b, certErr := tlsutil.EnsureCAAndServerCert(tlsutil.CertOptions{Dir: opts.TLSDir, Hosts: hosts})
+				b, certErr := tlsutil.EnsureCAAndServerCert(tlsutil.CertOptions{Dir: opts.TLSDir, Hosts: collectSANHosts(opts)})
 				if certErr != nil {
 					return cli.ExitError, certErr
 				}
@@ -861,7 +908,11 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 				if p <= 0 {
 					p = 4222
 				}
-				_, _ = WriteTrustedProfile(opts, fmt.Sprintf("tls://%s:%d", opts.Host, p), b.CAFile)
+				dh := dialableHost(opts.Host)
+				if strings.Contains(dh, ":") && !strings.HasPrefix(dh, "[") {
+					dh = "[" + dh + "]"
+				}
+				_, _ = WriteTrustedProfile(opts, fmt.Sprintf("tls://%s:%d", dh, p), b.CAFile)
 			} else if opts.ExternalNATS != "" {
 				first := strings.TrimSpace(strings.Split(opts.ExternalNATS, ",")[0])
 				_, _ = WriteTrustedProfile(opts, first, "")

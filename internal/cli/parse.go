@@ -148,6 +148,8 @@ var boolFlagSet = map[string]bool{
 	"foreground":     true,
 	"follow":         true,
 	"yes":            true,
+	"stage-only":     true,
+	"healthy":        true,
 }
 
 // parseCLIArgs splits argv into positional args and parsed GNU flags, supporting `--` stop sentinel.

@@ -1,0 +1,102 @@
+version: 2
+
+project_name: agent-bus
+
+before:
+  hooks:
+    - go mod verify
+    - node scripts/build-release-manifest.mjs --version "{{ .Version }}" --out dist/release-manifest.json
+
+builds:
+  - id: agent-bus
+    main: ./cmd/agent-bus
+    binary: agent-bus
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/ryanhelms/agent-bus/internal/version.Version={{ .Version }}
+      - -X github.com/ryanhelms/agent-bus/internal/version.Commit={{ .Commit }}
+      - -X github.com/ryanhelms/agent-bus/internal/version.Channel={{ .Env.AGENT_BUS_CHANNEL | default "stable" }}
+      - -X github.com/ryanhelms/agent-bus/internal/version.WireVersion={{ .Env.AGENT_BUS_WIRE_VERSION | default "1.4.0" }}
+      - -X github.com/ryanhelms/agent-bus/internal/version.MinPluginVersion={{ .Env.AGENT_BUS_MIN_PLUGIN_VERSION | default "2.0.0" }}
+
+archives:
+  - id: agent-bus
+    ids:
+      - agent-bus
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE*
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+  extra_files:
+    - glob: dist/release-manifest.json
+
+signs:
+  - id: ed25519
+    cmd: node
+    args:
+      - scripts/sign-checksums.mjs
+      - --in
+      - "${artifact}"
+      - --out
+      - "${signature}"
+    signature: "${artifact}.sig"
+    artifacts: checksum
+
+release:
+  github:
+    owner: ryanhelms
+    name: agent-bus
+  extra_files:
+    - glob: dist/release-manifest.json
+
+dockers:
+  - image_templates:
+      - "ghcr.io/ryanhelms/agent-bus:v{{ .Version }}-amd64"
+    use: buildx
+    dockerfile: deploy/Dockerfile.goreleaser
+    build_flag_templates:
+      - "--platform=linux/amd64"
+      - "--label=org.opencontainers.image.title={{ .ProjectName }}"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
+  - image_templates:
+      - "ghcr.io/ryanhelms/agent-bus:v{{ .Version }}-arm64"
+    use: buildx
+    goarch: arm64
+    dockerfile: deploy/Dockerfile.goreleaser
+    build_flag_templates:
+      - "--platform=linux/arm64"
+      - "--label=org.opencontainers.image.title={{ .ProjectName }}"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
+
+docker_manifests:
+  - name_template: "ghcr.io/ryanhelms/agent-bus:v{{ .Version }}"
+    image_templates:
+      - "ghcr.io/ryanhelms/agent-bus:v{{ .Version }}-amd64"
+      - "ghcr.io/ryanhelms/agent-bus:v{{ .Version }}-arm64"
+  - name_template: "ghcr.io/ryanhelms/agent-bus:latest"
+    image_templates:
+      - "ghcr.io/ryanhelms/agent-bus:v{{ .Version }}-amd64"
+      - "ghcr.io/ryanhelms/agent-bus:v{{ .Version }}-arm64"
