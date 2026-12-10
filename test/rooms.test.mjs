@@ -158,4 +158,56 @@ describe('rooms: records and hooks', () => {
     assert.equal(msgs[0].envelope.room, 'r1');
     await assert.rejects(a.send({ to: 'agent-q', room: 'r1', marker: 'PROGRESS', subject: 'PROJ-1' }), (e) => e.code === 'not_member');
   });
+
+  it('carries opaque Claim Check room refs, forwards them in show/list/INVITE, and enforces bounds and secret scan', async () => {
+    const a = R('agent-a');
+    const b = R('agent-b');
+    const refs = ['repo:org/repo/AGENTS.md', 'skill:github-issues', 'https://example.test/issues/12'];
+    const created = await a.createRoom({ name: 'work-proj-9', purpose: 'coordination', subject: 'PROJ-9', refs });
+    assert.equal(created.created, true);
+    assert.deepEqual(created.room.refs, refs);
+
+    const listed = await a.listRooms();
+    assert.deepEqual(listed.find((r) => r.name === 'work-proj-9').refs, refs);
+    const shown = await a.showRoom('work-proj-9');
+    assert.deepEqual(shown.refs, refs);
+
+    const recs = a.sink.list('pending');
+    assert.equal(recs.length, 1);
+    for (const ref of refs) assert.ok(recs[0].envelope.refs.includes(ref));
+
+    await a.invite('work-proj-9', ['agent-b']);
+    const invite = (await b.receive()).messages.find((m) => m.envelope.marker === 'INVITE');
+    assert.ok(invite);
+    assert.equal(invite.envelope.refs[0], 'room:work-proj-9');
+    for (const ref of refs) assert.ok(invite.envelope.refs.includes(ref));
+
+    // Update refs by owner works; non-owner is refused.
+    await assert.rejects(b.updateRoom({ name: 'work-proj-9', refs: ['skill:other'] }), (e) => e.code === 'forbidden');
+    await b.join('work-proj-9');
+    await assert.rejects(b.updateRoom({ name: 'work-proj-9', refs: ['skill:other'] }), (e) => e.code === 'forbidden');
+    const updated = await a.updateRoom({ name: 'work-proj-9', refs: ['skill:updated'], purpose: 'new purpose' });
+    assert.deepEqual(updated.refs, ['skill:updated']);
+    assert.equal(updated.purpose, 'new purpose');
+    assert.deepEqual((await a.showRoom('work-proj-9')).refs, ['skill:updated']);
+
+    // Validation & security invariants.
+    await assert.rejects(a.createRoom({ name: 'bad-refs-ws', refs: ['has space'] }), (e) => e.code === 'bad_room_refs');
+    await assert.rejects(a.createRoom({ name: 'bad-refs-len', refs: ['x'.repeat(2049)] }), (e) => e.code === 'bad_room_refs');
+    await assert.rejects(a.createRoom({ name: 'bad-refs-count', refs: Array.from({ length: 33 }, (_, i) => `ref:${i}`) }), (e) => e.code === 'bad_room_refs');
+    const secret = ['gh', 'p_', 'q'.repeat(36)].join('');
+    await assert.rejects(a.createRoom({ name: 'bad-refs-sec', refs: [secret] }), (e) => e.code === 'secret_detected' && !e.message.includes(secret));
+    await assert.rejects(a.updateRoom({ name: 'work-proj-9', refs: [secret] }), (e) => e.code === 'secret_detected' && !e.message.includes(secret));
+
+    // Max 32 refs still produces a valid INVITE envelope (capped safely at LIMITS.refs).
+    const maxRefs = Array.from({ length: 32 }, (_, i) => `ref:${i}`);
+    await a.createRoom({ name: 'work-proj-32', refs: maxRefs });
+    const inv32 = await a.invite('work-proj-32', ['agent-b']);
+    assert.equal(inv32[0].invite_sent, true);
+
+    // Backwards compatibility with legacy room files lacking `refs`.
+    const legacyFile = path.join(dir, 'state', 'rooms', 'legacy-room.json');
+    fs.writeFileSync(legacyFile, JSON.stringify({ id: 'legacy-room', name: 'legacy-room', purpose: 'old', subject: null, private: false, owner: 'agent-a', state: 'open', created_at: new Date().toISOString(), archived_at: null, adapters: { fake: { address: 'fake:legacy-room', created: true } } }));
+    assert.deepEqual((await a.showRoom('legacy-room')).refs, []);
+  });
 });

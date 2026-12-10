@@ -1,6 +1,6 @@
 ---
 description: Create a room, invite agents, join, leave or archive it. Example: /bus-room create work-proj-1 --subject PROJ-1
-argument-hint: create <name> [--purpose T] [--subject KEY] | invite <room> <agent>... | join|leave|archive <room> | list | members <room>
+argument-hint: create <name> [--purpose T] [--subject KEY] [--ref URI]... | show <room> | update <room> [--purpose T] [--subject KEY] [--ref URI]... [--clear-refs] | invite <room> <agent>... | join|leave|archive <room> | list | members <room>
 ---
 Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/agent-bus" room $ARGUMENTS` (with `AGENT_BUS_AGENT=<this session's agent name>`) and report the result.
 

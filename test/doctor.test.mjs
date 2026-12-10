@@ -167,6 +167,15 @@ describe('doctor through the command line', () => {
     assert.ok(Array.isArray(j.checks));
     assert.equal(j.exit, r.code);
   });
+  it('loads and reports a named trusted profile via --profile', () => {
+    put('user/config.json', { agent: null, registry: GOOD_REGISTRY });
+    put('user/profiles/team.json', { agent: 'agent-b' });
+    const r = run(['--profile', 'team', 'doctor', '--offline', '--json']);
+    const j = JSON.parse(r.out);
+    assert.equal(j.exit, 0);
+    assert.match(j.checks.find((c) => c.id === 'config.files').text, /profile team/);
+    assert.match(j.checks.find((c) => c.id === 'agent').text, /agent-b/);
+  });
 });
 
 describe('doctor is read-only', () => {

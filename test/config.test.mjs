@@ -279,3 +279,47 @@ it('defaults to global plus exact working directory and identifies each effectiv
   assert.equal(disabled.config.project_scope,'global');
   assert.equal(disabled.provenance.project_scope,'environment');
 });
+
+describe('config: named trusted bus profiles', () => {
+  it('layers defaults -> user config -> profile -> project allowlist -> env overrides and resolves relative paths', () => {
+    const user = put('user/config.json', { agent: 'default-agent', routes: ['local'], poll_ms: 5000 });
+    const prof = put('user/profiles/stadium.json', {
+      root: '../stadium-state',
+      agent: 'stadium-agent',
+      routes: ['nats'],
+      adapters: { nats: { type: 'nats', servers: ['tls://127.0.0.1:4222'], tls: { ca_file: '../certs/ca.pem' } } },
+    });
+    const proj = put('proj/.agent-bus.json', { poll_ms: 2200, profile: 'evil', agent: 'untrusted' });
+    const loaded = loadConfig({ cwd: path.join(dir, 'proj'), env: env({ AGENT_BUS_PROFILE: 'stadium' }) });
+    assert.equal(loaded.profile, 'stadium');
+    assert.equal(loaded.config.agent, 'stadium-agent');
+    assert.deepEqual(loaded.config.routes, ['nats']);
+    assert.equal(loaded.config.root, path.join(dir, 'user', 'stadium-state'));
+    assert.equal(loaded.config.adapters.nats.tls.ca_file, path.join(dir, 'user', 'certs', 'ca.pem'));
+    assert.equal(loaded.config.poll_ms, 2200);
+    assert.deepEqual(loaded.sources, [user, prof, proj]);
+    assert.ok(loaded.config.project_ignored.some((p) => p.keys.includes('profile')));
+    assert.equal(loaded.provenance.agent, prof);
+
+    const overridden = loadConfig({ cwd: path.join(dir, 'proj'), env: env({ AGENT_BUS_AGENT: 'env-agent' }), profile: 'stadium' });
+    assert.equal(overridden.profile, 'stadium');
+    assert.equal(overridden.config.agent, 'env-agent');
+    assert.equal(overridden.provenance.agent, 'AGENT_BUS_AGENT');
+  });
+
+  it('rejects invalid profile slugs, path traversal, missing profiles, and symlink escapes', () => {
+    put('user/config.json', { agent: 'a' });
+    put('outside.json', { agent: 'outside' });
+    for (const bad of ['../outside', 'a/b', 'a\\b', 'a.b', 'BadCase', '', 'has space']) {
+      assert.throws(() => loadConfig({ cwd: dir, env: env(), profile: bad }), (e) => e.code === 'bad_config', `rejected profile=${bad}`);
+      if (bad !== '') {
+        assert.throws(() => loadConfig({ cwd: dir, env: env({ AGENT_BUS_PROFILE: bad }) }), (e) => e.code === 'bad_config', `rejected env profile=${bad}`);
+      }
+    }
+    assert.throws(() => loadConfig({ cwd: dir, env: env(), profile: 'missing' }), (e) => e.code === 'bad_config');
+
+    fs.mkdirSync(path.join(dir, 'user', 'profiles'), { recursive: true });
+    fs.symlinkSync(path.join(dir, 'outside.json'), path.join(dir, 'user', 'profiles', 'escape.json'));
+    assert.throws(() => loadConfig({ cwd: dir, env: env(), profile: 'escape' }), (e) => e.code === 'bad_config');
+  });
+});

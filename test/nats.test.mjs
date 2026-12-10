@@ -149,4 +149,43 @@ suite('NATS private rooms, replay, and scoped accounts',()=>{
     const enrolled=await issuer.onEnroll({agent:'agent-b',config:{...grant.config,provision:true,admins:['agent-b'],token_env:'OTHER_TOKEN'},credentials:Object.keys(credentials)});
     assert.deepEqual(enrolled.config,{servers:f.configs.servers,namespace:f.configs.namespace,provision:false,user_env:'AGENT_BUS_NATS_USER',password_env:'AGENT_BUS_NATS_PASSWORD'});
   }));
+
+  it('persists and updates room refs in NATS authority and prioritizes INVITE/actionable messages over paginated PROGRESS backlogs',()=>fixture(async f=>{
+    const {a,b}=f.adapters;
+    const {routerFor}=await import('./helpers/conformance.mjs');
+    const os=await import('node:os');
+    const dir=fs.mkdtempSync(path.join(os.default.tmpdir(),'agent-bus-nats-prio-'));
+    try {
+      const ra=routerFor(a,{dir});
+      const rb=routerFor(b,{dir});
+      const refs=['repo:org/repo/AGENTS.md','skill:github-issues'];
+      const made=await ra.createRoom({name:'nats-refs',purpose:'room refs',subject:'PROJ-1',private:true,refs});
+      assert.deepEqual(made.room.refs,refs);
+      assert.deepEqual((await a.listRooms())[0].refs,refs);
+      await rejectsCode(b.updateRoom({name:'nats-refs',refs:['skill:nope']}),'no_room');
+      await ra.invite('nats-refs',[b.agent]);
+      await rb.join('nats-refs');
+      await rb.markHandled((await rb.receive()).messages);
+      await rejectsCode(b.updateRoom({name:'nats-refs',refs:['skill:nope']}),'forbidden');
+      await rejectsCode(a.updateRoom({name:'nats-refs',refs:['bad ref']}),'bad_room');
+      const updated=await ra.updateRoom({name:'nats-refs',refs:['https://example.test/issues/42'],purpose:'updated'});
+      assert.deepEqual(updated.refs,['https://example.test/issues/42']);
+      assert.deepEqual((await rb.listRooms())[0].refs,['https://example.test/issues/42']);
+
+      // Flood > PAGE_SIZE informational PROGRESS messages before an INVITE and a needs=answer QUESTION.
+      for(let i=0;i<70;i++) {
+        await ra.send({to:b.agent,marker:'PROGRESS',subject:'PROJ-1',body:'noise-'+i});
+      }
+      await ra.createRoom({name:'urgent-room',purpose:'join now',refs:['skill:urgent']});
+      await ra.invite('urgent-room',[b.agent]);
+      const q=await ra.send({to:b.agent,marker:'QUESTION',subject:'PROJ-1',body:'answer me',needs:'answer'});
+
+      const top=(await rb.receive({limit:3})).messages;
+      assert.equal(top.length,3);
+      assert.equal(top[0].envelope.marker,'INVITE');
+      assert.ok(top[0].envelope.refs.includes('skill:urgent'));
+      assert.equal(top[1].envelope.id,q.envelope.id);
+      assert.equal(top[2].envelope.marker,'PROGRESS');
+    } finally {fs.rmSync(dir,{recursive:true,force:true});}
+  }));
 });

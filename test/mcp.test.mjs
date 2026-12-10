@@ -86,7 +86,7 @@ it('discovers all tools from both plugin manifests and preserves CLI identity, p
   const direct=cliRun(['send','--submission-id','same-call','reader','PROGRESS','PROJ-1',send.body]);
   assert.equal(direct.code,0);
   assert.equal(direct.value.envelope.from,'sender');
-  const expected=['ack','extension_list','extension_status','identity_ensure','identity_join','identity_list','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_switch','protocol_validate','protocol_versions','reply','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','send','status'];
+  const expected=['ack','extension_list','extension_status','identity_ensure','identity_join','identity_list','identity_lookup','identity_rename','identity_takeover','inbox','protocol_compile','protocol_export','protocol_init','protocol_publish','protocol_reload','protocol_resume','protocol_rollback','protocol_show','protocol_status','protocol_switch','protocol_validate','protocol_versions','reply','requests','room_archive','room_create','room_invite','room_join','room_leave','room_list','room_members','room_show','room_update','send','status'];
   for(const environment of [{CLAUDE_PLUGIN_ROOT:plugin},{}]) {
     const [started, catalog, sent, inbox, denied, injection, conflict]=await rpc([
       init,req(2,'tools/list'),call(3,'send',send),call(4,'inbox'),
@@ -304,4 +304,220 @@ it('exposes read-only extension_list and extension_status MCP tools and ignores 
   assert.equal(oneRes.result.isError, false);
   assert.equal(value(oneRes).extensions.audit.mode, 'tap');
   assert.equal(badName.error.code, -32602);
+});
+
+it('supports room refs, identity metadata, selective/priority inbox & ack, antigravity launcher discovery, and AGENT_BUS_PROFILE', async () => {
+  for (const key of ['ANTIGRAVITY_CONVERSATION_TITLE', 'GEMINI_CONFIG_DIR', 'AGENT_BUS_PROFILE', 'ANTIGRAVITY_PLUGIN_ROOT', 'GEMINI_PLUGIN_ROOT']) {
+    assert.ok(manifest.env_vars.includes(key), `missing env_var ${key}`);
+  }
+
+  fs.writeFileSync(env.AGENT_BUS_CONFIG, JSON.stringify({
+    agent: null,
+    registry: {
+      agents: {
+        sender: { may_send: '*' },
+        reader: { may_send: '*' },
+      },
+      roles: {},
+    },
+    poll_ms: 50,
+  }));
+
+  // Antigravity/Gemini plugin discovery via ~/.gemini/config/plugins/agent-bus and $GEMINI_CONFIG_DIR
+  const agHome = path.join(home, 'ag-home');
+  fs.mkdirSync(path.join(agHome, '.gemini', 'config', 'plugins'), { recursive: true });
+  fs.symlinkSync(plugin, path.join(agHome, '.gemini', 'config', 'plugins', 'agent-bus'), 'dir');
+  const [agPing] = await rpc(
+    [req(1, 'initialize', { clientInfo: { name: 'antigravity', version: '1.0' } }), req(2, 'ping')],
+    {
+      HOME: agHome,
+      CODEX_HOME: path.join(home, 'none-codex'),
+      CLAUDE_CONFIG_DIR: path.join(home, 'none-claude'),
+      AGENT_BUS_AGENT: 'sender',
+    },
+  );
+  // req(1) + req(2) both returned cleanly
+  assert.ok(agPing.result.serverInfo);
+
+  const gDir = path.join(home, 'custom-gemini');
+  fs.mkdirSync(path.join(gDir, 'plugins'), { recursive: true });
+  fs.symlinkSync(plugin, path.join(gDir, 'plugins', 'agent-bus'), 'dir');
+  const [, gList] = await rpc(
+    [req(1, 'initialize'), call(2, 'status')],
+    {
+      HOME: path.join(home, 'no-home'),
+      CODEX_HOME: path.join(home, 'none-codex'),
+      CLAUDE_CONFIG_DIR: path.join(home, 'none-claude'),
+      GEMINI_CONFIG_DIR: gDir,
+      AGENT_BUS_AGENT: 'sender',
+    },
+  );
+  assert.equal(gList.result.isError, false);
+
+  // AGENT_BUS_PROFILE forwarded to MCP tools
+  fs.mkdirSync(path.join(home, 'profiles'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'profiles', 'stadium.json'), JSON.stringify({ agent: 'sender', poll_ms: 99 }));
+  const [profileStatus] = await rpc(
+    [call(1, 'status')],
+    { AGENT_BUS_PROFILE: 'stadium' },
+  );
+  assert.equal(value(profileStatus).profile, 'stadium');
+  assert.equal(value(profileStatus).agent, 'sender');
+
+  // Room refs via MCP room_create, room_show, room_update, room_list
+  const [rc, rs, ru, rl] = await rpc([
+    call(1, 'room_create', { room: 'mcp-ops', purpose: 'MCP room', refs: ['repo:example/AGENTS.md', 'skill:gh-issues'] }),
+    call(2, 'room_show', { room: 'mcp-ops' }),
+    call(3, 'room_update', { room: 'mcp-ops', purpose: 'MCP updated', refs: ['https://example.com/1'] }),
+    call(4, 'room_list', {}),
+  ], { AGENT_BUS_AGENT: 'sender' });
+  assert.equal(rc.result.isError, false);
+  assert.deepEqual(value(rc).room.refs, ['repo:example/AGENTS.md', 'skill:gh-issues']);
+  assert.deepEqual(value(rs).refs, ['repo:example/AGENTS.md', 'skill:gh-issues']);
+  assert.deepEqual(value(ru).refs, ['https://example.com/1']);
+  assert.equal(ru.result.isError, false);
+  assert.deepEqual(value(rl).find((r) => r.name === 'mcp-ops').refs, ['https://example.com/1']);
+
+  const [badRef] = await rpc([call(1, 'room_create', { room: 'bad-refs', refs: ['not valid ref'] })], { AGENT_BUS_AGENT: 'sender' });
+  assert.equal(badRef.result.isError, true);
+
+  // Advisory metadata via identity_ensure + identity_list + -32602 bounds
+  const sessEnv = { AGENT_BUS_AGENT: 'sender', AGENT_BUS_HOST: 'antigravity', AGENT_BUS_SESSION_ID: 'mcp-conv-1' };
+  const [ensured, listed, badTooLong, badCount] = await rpc([
+    call(1, 'identity_ensure', { metadata: { role: 'coordinator', harness: 'antigravity' } }),
+    call(2, 'identity_list', { metadata: { role: 'coordinator' } }),
+    call(3, 'identity_ensure', { metadata: { role: 'x'.repeat(65) } }),
+    call(4, 'identity_ensure', { metadata: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`k${i}`, 'v'])) }),
+  ], sessEnv);
+  assert.equal(ensured.result.isError, false);
+  assert.deepEqual(value(ensured).metadata, { role: 'coordinator', harness: 'antigravity' });
+  assert.deepEqual(value(listed).map((s) => s.address), [value(ensured).address]);
+  assert.equal(badTooLong.error.code, -32602);
+  assert.equal(badCount.error.code, -32602);
+
+  // Selective inbox and ack over MCP
+  assert.equal(cliRun(['send', 'reader', 'PROGRESS', 'PROJ-1', 'info msg'], sessEnv).code, 0);
+  assert.equal(cliRun(['send', '--needs', 'answer', 'reader', 'QUESTION', 'PROJ-2', 'ask msg'], sessEnv).code, 0);
+  const [inMeta, drained, after] = await rpc([
+    call(1, 'inbox', { markers: ['QUESTION'], needs: 'answer', metadata_only: true }),
+    call(2, 'ack', { info_only: true, no_reply: true }),
+    call(3, 'inbox', {}),
+  ], { AGENT_BUS_AGENT: 'reader' });
+  assert.equal(value(inMeta).length, 1);
+  assert.equal(value(inMeta)[0].marker, 'QUESTION');
+  assert.equal('body' in value(inMeta)[0], false);
+  assert.equal(value(drained).acked.length, 1);
+  assert.deepEqual(value(after).map((m) => m.marker), ['QUESTION']);
+});
+
+it('exposes agent-bus://inbox/unread as a metadata-only read resource and pushes notifications/resources/updated without consuming messages', async () => {
+  fs.writeFileSync(env.AGENT_BUS_CONFIG, JSON.stringify({
+    agent: 'reader',
+    poll_ms: 50,
+    registry: {
+      agents: {
+        sender: { may_send: '*' },
+        reader: { may_send: '*' },
+      },
+      roles: {},
+    },
+  }));
+
+  // Seed one unread ANSWER to reader's earlier QUESTION so we can verify resources/read leaves it open.
+  const q = cliRun(['send', '--needs', 'answer', 'sender', 'QUESTION', 'PROJ-10', 'Status?'], { AGENT_BUS_AGENT: 'sender' });
+  assert.equal(q.code, 0);
+  // Actually let reader ask sender and sender ANSWER back so we verify --peek leaves closing replies unread.
+  const readerAsk = cliRun(['send', '--needs', 'answer', 'sender', 'QUESTION', 'PROJ-11', 'Question from reader'], { AGENT_BUS_AGENT: 'reader' });
+  assert.equal(readerAsk.code, 0);
+  assert.equal(cliRun(['reply', readerAsk.value.envelope.id, 'Reply body'], { AGENT_BUS_AGENT: 'sender' }).code, 0);
+  assert.equal(cliRun(['ack', '--all', '--no-reply'], { AGENT_BUS_AGENT: 'sender' }).code, 0);
+
+  const child = spawn(process.execPath, manifest.args, {
+    env: { ...env, AGENT_BUS_AGENT: 'reader' },
+    cwd: workspace,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (d) => { stderr += d; });
+
+  const responses = new Map();
+  const notifications = [];
+  const waiters = [];
+  let buf = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (d) => {
+    buf += d;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined) responses.set(msg.id, msg);
+      else notifications.push(msg);
+      while (waiters.length) waiters.shift()();
+    }
+  });
+  const sendReq = async (r) => {
+    child.stdin.write(JSON.stringify(r) + '\n');
+    while (!responses.has(r.id)) await new Promise((resolve) => waiters.push(resolve));
+    return responses.get(r.id);
+  };
+  const waitUntil = async (fn, ms = 5000) => {
+    const end = Date.now() + ms;
+    while (!fn()) {
+      if (Date.now() > end) assert.fail(`timed out waiting for MCP notification (${stderr})`);
+      await Promise.race([
+        new Promise((resolve) => waiters.push(resolve)),
+        new Promise((resolve) => setTimeout(resolve, 25)),
+      ]);
+    }
+  };
+
+  try {
+    const listed = await sendReq(req(1, 'resources/list'));
+    assert.ok(listed.result.resources.some((r) => r.uri === 'agent-bus://inbox/unread' && r.mimeType === 'application/json'));
+
+    const readRes = await sendReq(req(2, 'resources/read', { uri: 'agent-bus://inbox/unread' }));
+    const unreadRows = JSON.parse(readRes.result.contents[0].text);
+    assert.equal(unreadRows.length, 1);
+    assert.equal(unreadRows[0].marker, 'ANSWER');
+    assert.equal('body' in unreadRows[0], false);
+
+    // Peek semantics preserved: reader's normal inbox still shows the ANSWER as unread/open.
+    const peekCheck = cliRun(['inbox', '--peek'], { AGENT_BUS_AGENT: 'reader' });
+    assert.equal(peekCheck.value.length, 1);
+    assert.equal(peekCheck.value[0].marker, 'ANSWER');
+
+    // Subscribe to unread resource
+    const subRes = await sendReq(req(3, 'resources/subscribe', { uri: 'agent-bus://inbox/unread' }));
+    assert.deepEqual(subRes.result, {});
+
+    // Trigger new arrival; Observer must push notifications/resources/updated
+    const wakeMsg = cliRun(['send', '--needs', 'answer', 'reader', 'QUESTION', 'PROJ-12', 'Push wake test'], { AGENT_BUS_AGENT: 'sender' });
+    assert.equal(wakeMsg.code, 0);
+    await waitUntil(() => notifications.some((n) => n.method === 'notifications/resources/updated' && n.params?.uri === 'agent-bus://inbox/unread'));
+
+    // Non-consuming observer invariant: `wait --timeout 1` still sees wakeMsg as unannounced!
+    const waitCheck = cliRun(['wait', '--timeout', '1'], { AGENT_BUS_AGENT: 'reader' });
+    assert.equal(waitCheck.code, 0);
+    assert.equal(waitCheck.value[0].id, wakeMsg.value.envelope.id);
+
+    const beforeUnsubCount = notifications.length;
+    const unsubRes = await sendReq(req(4, 'resources/unsubscribe', { uri: 'agent-bus://inbox/unread' }));
+    assert.deepEqual(unsubRes.result, {});
+    assert.equal(cliRun(['send', 'reader', 'PROGRESS', 'PROJ-13', 'After unsubscribe'], { AGENT_BUS_AGENT: 'sender' }).code, 0);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(notifications.length, beforeUnsubCount);
+
+    child.stdin.end();
+    const exitCode = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(exitCode, 0, stderr);
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL');
+  }
 });

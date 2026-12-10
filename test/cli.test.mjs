@@ -6,6 +6,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import { jsonMessage, run, watchLine } from '../lib/cli.mjs';
+import { loadConfig } from '../lib/config.mjs';
+import { createContext } from '../lib/context.mjs';
 
 const BIN = path.join(import.meta.dirname, '..', 'scripts', 'agent-bus');
 let dir;
@@ -81,7 +83,21 @@ describe('cli: send, inbox, ack', () => {
     assert.deepEqual(rows[0].version, { sender: source.env.AGENT_BUS_VERSION, mine: destination.env.AGENT_BUS_VERSION, differs: true });
     const waited = reader.run(['wait', '--timeout', '0', '--json'], destination);
     assert.equal(waited.code, 0, waited.err);
-    assert.deepEqual(JSON.parse(waited.out)[0], rows[0]);
+    const waitedRow = JSON.parse(waited.out)[0];
+    assert.deepEqual(waitedRow, {
+      id: rows[0].id,
+      from: rows[0].from,
+      to: rows[0].to,
+      room: rows[0].room,
+      thread: rows[0].thread,
+      marker: rows[0].marker,
+      needs: rows[0].needs,
+      subject: rows[0].subject,
+      kind: rows[0].kind,
+      ts: rows[0].ts,
+      refs: rows[0].refs,
+    });
+    assert.equal('body' in waitedRow, false, 'wait --json omits untrusted body text');
     assert.equal(reader.run(['wait', '--timeout', '0'], destination).code, 3);
   });
 
@@ -572,5 +588,169 @@ describe('cli: open local multi-harness discovery and public room collaboration'
     assert.equal(claudeDirect[0].from, anti.address);
     assert.equal(claudeDirect[0].body, 'Direct handoff');
     assert.equal(runOpen(['ack', '--all'], claudeEnv, repoAlpha).code, 0);
+  });
+});
+
+describe('cli: room refs, identity metadata, priority/selective inbox, wait --json, and profiles', () => {
+  it('supports room create/show/list/update refs and INVITE forwarding of room refs', () => {
+    fs.writeFileSync(bus.env.AGENT_BUS_CONFIG, JSON.stringify({
+      registry: {
+        agents: {
+          'agent-a': { kind: 'agent', may_send: '*' },
+          'agent-b': { kind: 'agent', may_send: '*' },
+        },
+        roles: {},
+      },
+    }));
+    const a = bus.as('agent-a');
+    const b = bus.as('agent-b');
+
+    const created = a.run(['room', 'create', 'ops', '--purpose', 'Ops', '--ref', 'repo:example/AGENTS.md', '--ref', 'skill:github-issues', '--json']);
+    assert.equal(created.code, 0, created.err);
+    const createdJson = JSON.parse(created.out);
+    assert.deepEqual(createdJson.room.refs, ['repo:example/AGENTS.md', 'skill:github-issues']);
+
+    const invited = a.run(['room', 'invite', 'ops', 'agent-b']);
+    assert.equal(invited.code, 0, invited.err);
+    const bInbox = JSON.parse(b.run(['inbox', '--json']).out);
+    assert.equal(bInbox[0].marker, 'INVITE');
+    assert.deepEqual(bInbox[0].refs, ['room:ops', 'repo:example/AGENTS.md', 'skill:github-issues']);
+    assert.equal(b.run(['ack', '--all', '--no-reply']).code, 0);
+
+    const shown = JSON.parse(a.run(['room', 'show', 'ops', '--json']).out);
+    assert.deepEqual(shown.refs, ['repo:example/AGENTS.md', 'skill:github-issues']);
+
+    const listed = JSON.parse(a.run(['room', 'list', '--json']).out);
+    assert.deepEqual(listed.find((r) => r.name === 'ops').refs, ['repo:example/AGENTS.md', 'skill:github-issues']);
+
+    const updated = JSON.parse(a.run(['room', 'update', 'ops', '--purpose', 'Updated ops', '--ref', 'https://example.com/issues/12', '--json']).out);
+    assert.equal(updated.purpose, 'Updated ops');
+    assert.deepEqual(updated.refs, ['https://example.com/issues/12']);
+
+    const cleared = JSON.parse(a.run(['room', 'update', 'ops', '--clear-refs', '--json']).out);
+    assert.deepEqual(cleared.refs, []);
+
+    const conflict = a.run(['room', 'update', 'ops', '--clear-refs', '--ref', 'repo:a/b', '--json']);
+    assert.equal(conflict.code, 2);
+    assert.match(conflict.err, /cannot combine --clear-refs with --ref/);
+  });
+
+  it('supports identity ensure --meta, status, list --meta, and --clear-meta', () => {
+    const openEnv = { ...bus.env };
+    fs.writeFileSync(openEnv.AGENT_BUS_CONFIG, JSON.stringify({ agent: null }));
+    const runOpen = (args, extra = {}) => {
+      const r = spawnSync(process.execPath, [BIN, ...args], { env: { ...openEnv, ...extra }, cwd: path.join(dir, 'work'), encoding: 'utf8' });
+      return { code: r.status, out: r.stdout, err: r.stderr };
+    };
+    const s1 = { AGENT_BUS_HOST: 'codex', AGENT_BUS_SESSION_ID: 'meta-s1' };
+    const s2 = { AGENT_BUS_HOST: 'claude', AGENT_BUS_SESSION_ID: 'meta-s2' };
+
+    const e1 = JSON.parse(runOpen(['identity', 'ensure', '--meta', 'role=architect', '--meta', 'harness=codex', '--json'], s1).out);
+    assert.deepEqual(e1.metadata, { role: 'architect', harness: 'codex' });
+    const st1 = JSON.parse(runOpen(['identity', 'status', '--json'], s1).out);
+    assert.deepEqual(st1.metadata, { role: 'architect', harness: 'codex' });
+
+    runOpen(['identity', 'ensure', '--meta', 'role=backend', '--json'], s2);
+    const filtered = JSON.parse(runOpen(['identity', 'list', '--meta', 'role=architect', '--json'], s1).out);
+    assert.deepEqual(filtered.map((s) => s.address), [e1.address]);
+    const listText = runOpen(['identity', 'list', '--meta', 'role=architect'], s1).out;
+    assert.match(listText, /meta=harness=codex,role=architect/);
+
+    const cleared = JSON.parse(runOpen(['identity', 'ensure', '--clear-meta', '--json'], s1).out);
+    assert.deepEqual(cleared.metadata, {});
+  });
+
+  it('prioritizes control/actionable inbox over 165 PROGRESS messages, filters selectively, and supports metadata-only + wait/watch --json', async () => {
+    fs.writeFileSync(bus.env.AGENT_BUS_CONFIG, JSON.stringify({
+      registry: {
+        agents: {
+          'agent-a': { kind: 'agent', may_send: '*' },
+          'agent-b': { kind: 'agent', may_send: '*' },
+        },
+        roles: {},
+      },
+      poll_ms: 50,
+    }));
+    const a = bus.as('agent-a');
+    const b = bus.as('agent-b');
+
+    assert.equal(a.run(['room', 'create', 'ops', '--ref', 'repo:example/AGENTS.md']).code, 0);
+
+    // Seed 165 PROGRESS messages via router in-process so they precede the invite/requests chronologically.
+    const workDir = path.join(dir, 'work');
+    let clock = Date.parse('2026-12-09T11:00:00Z');
+    const nextNow = () => new Date((clock += 1000));
+    const { config: cfgA } = loadConfig({ cwd: workDir, env: { ...bus.env, AGENT_BUS_AGENT: 'agent-a' } });
+    const ctxA = createContext({ config: cfgA, agent: 'agent-a', env: bus.env, now: nextNow });
+    for (let i = 0; i < 165; i++) {
+      await ctxA.router.send({ to: 'agent-b', marker: 'PROGRESS', needs: 'none', subject: `p-${i}`, body: `progress ${i}` });
+    }
+
+    const q = JSON.parse(a.run(['send', '--json', '--needs', 'answer', 'agent-b', 'QUESTION', 'PROJ-1', 'Pick design?']).out);
+    const h = JSON.parse(a.run(['send', '--json', '--needs', 'ack', 'agent-b', 'HANDOFF', 'PROJ-2', 'Take branch?']).out);
+    assert.equal(a.run(['room', 'invite', 'ops', 'agent-b']).code, 0);
+
+    // `inbox --limit 5` surfaces Control (INVITE) and Actionable (QUESTION, HANDOFF) before PROGRESS.
+    const top = JSON.parse(b.run(['inbox', '--limit', '5', '--json']).out);
+    assert.equal(top.length, 5);
+    assert.equal(top[0].marker, 'INVITE');
+    assert.equal(top[1].id, q.envelope.id);
+    assert.equal(top[2].id, h.envelope.id);
+    assert.equal(top[3].subject, 'p-0');
+
+    const metaOnly = JSON.parse(b.run(['inbox', '--metadata-only', '--limit', '2', '--json']).out);
+    assert.equal(metaOnly.length, 2);
+    assert.equal(metaOnly[0].marker, 'INVITE');
+    assert.equal('body' in metaOnly[0], false);
+    assert.equal('line' in metaOnly[0], false);
+
+    const onlyQ = JSON.parse(b.run(['inbox', '--marker', 'QUESTION,HANDOFF', '--needs', 'answer', '--json']).out);
+    assert.deepEqual(onlyQ.map((m) => m.id), [q.envelope.id]);
+
+    // `ack --info-only --no-reply` drains all 165 PROGRESS messages while sparing INVITE, QUESTION, and HANDOFF.
+    const drained = JSON.parse(b.run(['ack', '--info-only', '--no-reply', '--json']).out);
+    assert.equal(drained.acked.length, 165);
+
+    const left = JSON.parse(b.run(['inbox', '--json']).out);
+    assert.deepEqual(left.map((m) => m.marker), ['INVITE', 'QUESTION', 'HANDOFF']);
+    assert.equal(b.run(['ack', '--all', '--no-reply']).code, 0);
+
+    // `wait --json --marker QUESTION` skips non-matching PROGRESS (leaving it unannounced for `watch --json`)
+    const waiter = b.spawn(['wait', '--timeout', '6', '--marker', 'QUESTION', '--json']);
+    await until(() => fs.existsSync(path.join(dir, 'root', 'local', 'agents', 'agent-b', 'inbox')));
+    await sleep(100);
+    const pSkip = JSON.parse(a.run(['send', '--json', 'agent-b', 'PROGRESS', 'PROJ-3', 'Unannounced info']).out);
+    const qWake = JSON.parse(a.run(['send', '--json', '--needs', 'answer', 'agent-b', 'QUESTION', 'PROJ-4', 'Wake on this']).out);
+    assert.equal(await waiter.exited, 0);
+    const waitRows = JSON.parse(waiter.lines.join('\n'));
+    assert.equal(waitRows.length, 1);
+    assert.deepEqual(Object.keys(waitRows[0]).sort(), ['from', 'id', 'kind', 'marker', 'needs', 'refs', 'room', 'subject', 'thread', 'to', 'ts']);
+    assert.equal(waitRows[0].id, qWake.envelope.id);
+    assert.equal('body' in waitRows[0], false);
+    assert.equal('session_auth' in waitRows[0], false);
+
+    const watcher = b.spawn(['watch', '--timeout', '5', '--max', '1', '--marker', 'PROGRESS', '--json']);
+    assert.equal(await watcher.exited, 0);
+    assert.equal(watcher.lines.length, 1);
+    const watchRow = JSON.parse(watcher.lines[0]);
+    assert.equal(watchRow.id, pSkip.envelope.id);
+    assert.equal('body' in watchRow, false);
+  });
+
+  it('activates named trusted bus profiles via --profile and AGENT_BUS_PROFILE in status and config explain', () => {
+    fs.writeFileSync(bus.env.AGENT_BUS_CONFIG, JSON.stringify({ agent: 'global-agent' }));
+    fs.mkdirSync(path.join(dir, 'profiles'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'profiles', 'stadium.json'), JSON.stringify({ agent: 'stadium-agent', poll_ms: 2500 }));
+
+    const cli = bus.as(null);
+    const byFlag = JSON.parse(cli.run(['--profile', 'stadium', 'status', '--json'], { env: { AGENT_BUS_AGENT: '' } }).out);
+    assert.equal(byFlag.profile, 'stadium');
+    assert.equal(byFlag.agent, 'stadium-agent');
+
+    const explain = JSON.parse(cli.run(['config', 'explain', '--json'], { env: { AGENT_BUS_AGENT: '', AGENT_BUS_PROFILE: 'stadium' } }).out);
+    assert.equal(explain.profile, 'stadium');
+    assert.equal(explain.config.agent, 'stadium-agent');
+    assert.equal(explain.config.poll_ms, 2500);
+    assert.ok(explain.sources.some((s) => s.endsWith(path.join('profiles', 'stadium.json'))));
   });
 });

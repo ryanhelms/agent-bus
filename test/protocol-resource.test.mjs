@@ -7,6 +7,7 @@ import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {it} from 'node:test';
 import {activeResource} from '../lib/protocol-resource.mjs';
+import {inboxResource} from '../lib/inbox-resource.mjs';
 import {builtinProtocol} from '../lib/protocol-bundle.mjs';
 
 it('notifies live MCP subscribers and returns the newly signed instructions through its CLI', {timeout:20000}, async()=>{
@@ -47,7 +48,7 @@ it('notifies live MCP subscribers and returns the newly signed instructions thro
     const advertised=await request('initialize',{protocolVersion:'2025-11-25'});
     assert.equal(advertised.result.capabilities.resources.subscribe,true);
     const catalog=await request('resources/list');
-    assert.deepEqual(catalog.result.resources,[activeResource]);
+    assert.deepEqual(catalog.result.resources,[activeResource,inboxResource]);
     assert.equal((await request('resources/read',{uri:'file:///ignored'})).error.code,-32002);
     const params={uri:activeResource.uri};
     const current=await request('resources/read',params);

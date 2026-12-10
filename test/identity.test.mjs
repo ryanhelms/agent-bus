@@ -9,7 +9,7 @@ import {DEFAULTS} from '../lib/config.mjs';
 import {createContext} from '../lib/context.mjs';
 import {ensureIdentity,listIdentitySessions,publicIdentity,importIdentityBinding,verifyBusOperation} from '../lib/identity.mjs';
 import {identityCommand} from '../lib/identity-command.mjs';
-import {launchIdentity,mcpHostEnvironment} from '../lib/identity-host.mjs';
+import {launchIdentity,mcpHostEnvironment,identityEnvironment,HARNESS_ADAPTERS,resolveHarnessAdapter} from '../lib/identity-host.mjs';
 import {identityDirectory} from '../lib/identity-directory.mjs';
 import {parseText,toText,createEnvelope} from '../lib/envelope.mjs';
 
@@ -327,7 +327,8 @@ test('identity list filters by repo/host/active, handles legacy v2 rows without 
   const all=await listIdentitySessions({config:cfg,env:{HOME:w.base},now});
   assert.deepEqual(all.map(s=>s.address),[sAnti.address,sClaude.address,sCursor.address,legacyAddr].sort());
   const antiEntry=all.find(s=>s.address===sAnti.address);
-  assert.deepEqual(Object.keys(antiEntry).sort(),['address','alias','host','lease_active','lease_until','mailbox','principal','repository']);
+  assert.deepEqual(Object.keys(antiEntry).sort(),['address','alias','host','lease_active','lease_until','mailbox','metadata','principal','repository']);
+  assert.deepEqual(antiEntry.metadata,{});
   assert.equal(antiEntry.host,'antigravity');
   assert.equal(antiEntry.repository,'project-one');
   assert.equal(antiEntry.principal,null);
@@ -335,6 +336,7 @@ test('identity list filters by repo/host/active, handles legacy v2 rows without 
   assert.equal(Number.isFinite(Date.parse(antiEntry.lease_until)),true);
   const legacyEntry=all.find(s=>s.address===legacyAddr);
   assert.equal(legacyEntry.repository,null);
+  assert.deepEqual(legacyEntry.metadata,{});
   assert.equal(legacyEntry.host,'codex');
   assert.equal(legacyEntry.lease_active,true);
 
@@ -371,4 +373,164 @@ test('identity list filters by repo/host/active, handles legacy v2 rows without 
   assert.deepEqual(await identityCommand({args:['list'],config:strangerCfg,env:{HOME:w.base},cwd:repoA,now}),[]);
   const visibleToAlice=await identityCommand({args:['list'],config:closedA,env:{HOME:w.base},cwd:repoA,now});
   assert.deepEqual(visibleToAlice.map(s=>({address:s.address,principal:s.principal})),[{address:alice.address,principal:'alice'},{address:bob.address,principal:'bob'}].sort((a,b)=>a.address.localeCompare(b.address)));
+});
+
+const REPO_ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+
+test('declarative harness adapters support antigravity, claude-code, slug hosts, and reject cli/invalid hosts',t=>{
+  assert.ok(HARNESS_ADAPTERS.claude&&HARNESS_ADAPTERS.codex&&HARNESS_ADAPTERS.antigravity);
+  assert.equal(resolveHarnessAdapter('claude-code').id,'claude');
+  assert.equal(resolveHarnessAdapter('antigravity').id,'antigravity');
+  assert.equal(resolveHarnessAdapter('cursor').id,'cursor');
+  assert.equal(resolveHarnessAdapter('INVALID HOST!'),null);
+
+  assert.deepEqual(mcpHostEnvironment({name:'antigravity'},{}),{AGENT_BUS_HOST:'antigravity'});
+  assert.deepEqual(identityEnvironment({'antigravity/conversation-id':'conv-42'},{}),{
+    AGENT_BUS_HOST:'antigravity',
+    AGENT_BUS_SESSION_ID:'conv-42',
+  });
+  assert.deepEqual(identityEnvironment({'antigravity/conversationId':'conv-99'},{}),{
+    AGENT_BUS_HOST:'antigravity',
+    AGENT_BUS_SESSION_ID:'conv-99',
+  });
+
+  const w=world(t),cfg=w.config('ag');
+  const launched=launchIdentity({
+    config:cfg,
+    cwd:w.cwd,
+    env:{ANTIGRAVITY_CONVERSATION_ID:'conv-live-1',ANTIGRAVITY_CONVERSATION_TITLE:'Stadium Host',HOME:path.join(w.base,'home')},
+  });
+  assert.equal(launched.host,'antigravity');
+  assert.equal(launched.alias,'stadium-host');
+  assert.equal(launched.source,'title');
+
+  const home=path.join(w.base,'hook-home');fs.mkdirSync(home,{recursive:true});
+  const cfgFile=path.join(w.base,'hook-cfg.json');
+  fs.writeFileSync(cfgFile,JSON.stringify({root:path.join(w.base,'hook-root'),identity:{directory:w.dir}}));
+  const runHook=(hostArg,event,extraEnv={})=>spawnSync(process.execPath,[path.join(REPO_ROOT,'hooks','session-start.mjs'),...(hostArg?[hostArg]:[])],{
+    input:JSON.stringify(event),
+    encoding:'utf8',
+    env:{PATH:process.env.PATH,HOME:home,AGENT_BUS_CONFIG:cfgFile,...extraEnv},
+  });
+
+  const agRes=runHook('antigravity',{hook_event_name:'SessionStart',conversation_id:'conv-hook-1',conversation_title:'Coordinator AG',cwd:w.cwd});
+  assert.equal(agRes.status,0,agRes.stderr);
+  assert.match(JSON.parse(agRes.stdout).hookSpecificOutput.additionalContext,/Agent Bus session address: coordinator-ag-/);
+
+  const ccRes=runHook(null,{hook_event_name:'SessionStart',session_id:'cc-hook-1',session_title:'Claude Alias',cwd:w.cwd},{AGENT_BUS_HOST:'claude-code'});
+  assert.equal(ccRes.status,0,ccRes.stderr);
+  assert.match(JSON.parse(ccRes.stdout).hookSpecificOutput.additionalContext,/Agent Bus session address: claude-alias-/);
+
+  const curRes=runHook('cursor',{hook_event_name:'SessionStart',session_id:'cur-hook-1',session_title:'Cursor Peer',cwd:w.cwd});
+  assert.equal(curRes.status,0,curRes.stderr);
+  assert.match(JSON.parse(curRes.stdout).hookSpecificOutput.additionalContext,/Agent Bus session address: cursor-peer-/);
+
+  const cliFail=runHook('cli',{hook_event_name:'SessionStart',session_id:'x',cwd:w.cwd});
+  assert.equal(cliFail.status,0);
+  assert.match(JSON.parse(cliFail.stdout).hookSpecificOutput.additionalContext,/Agent Bus startup failed \(startup_input\)/);
+
+  const badFail=runHook('Bad Host!',{hook_event_name:'SessionStart',session_id:'x',cwd:w.cwd});
+  assert.equal(badFail.status,0);
+  assert.match(JSON.parse(badFail.stdout).hookSpecificOutput.additionalContext,/Agent Bus startup failed \(startup_input\)/);
+});
+
+test('mcp-launch discovers verified antigravity/gemini plugin roots and rejects tampered copies',t=>{
+  const base=fs.mkdtempSync(path.join(os.tmpdir(),'bus-launch-'));
+  t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+  const manifest=JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'.mcp.json'),'utf8'));
+  const [,,version,pin]=manifest.mcpServers['agent-bus'].args;
+  const launchSrc=fs.readFileSync(path.join(REPO_ROOT,'scripts','mcp-launch.cjs'),'utf8');
+
+  const stagePlugin=(dest)=>{
+    fs.mkdirSync(path.join(dest,'scripts'),{recursive:true});
+    fs.copyFileSync(path.join(REPO_ROOT,'package.json'),path.join(dest,'package.json'));
+    fs.copyFileSync(path.join(REPO_ROOT,'scripts','agent-bus'),path.join(dest,'scripts','agent-bus'));
+    fs.cpSync(path.join(REPO_ROOT,'lib'),path.join(dest,'lib'),{recursive:true});
+  };
+  const runLaunch=(extraEnv)=>spawnSync(process.execPath,['-e',launchSrc,version,pin],{
+    input:'',
+    encoding:'utf8',
+    env:{PATH:process.env.PATH,...extraEnv},
+  });
+
+  // ~/.gemini/config/plugins/agent-bus
+  const defaultHome=path.join(base,'home-default');
+  stagePlugin(path.join(defaultHome,'.gemini','config','plugins','agent-bus'));
+  const rDefault=runLaunch({HOME:defaultHome});
+  assert.equal(rDefault.status,0,rDefault.stderr);
+
+  // $GEMINI_CONFIG_DIR/plugins/agent-bus
+  const gDirectHome=path.join(base,'home-empty');fs.mkdirSync(gDirectHome);
+  const geminiDirect=path.join(base,'gemini-direct');
+  stagePlugin(path.join(geminiDirect,'plugins','agent-bus'));
+  const rDirect=runLaunch({HOME:gDirectHome,GEMINI_CONFIG_DIR:geminiDirect});
+  assert.equal(rDirect.status,0,rDirect.stderr);
+
+  // $GEMINI_CONFIG_DIR/config/plugins/agent-bus
+  const geminiNested=path.join(base,'gemini-nested');
+  stagePlugin(path.join(geminiNested,'config','plugins','agent-bus'));
+  const rNested=runLaunch({HOME:gDirectHome,GEMINI_CONFIG_DIR:geminiNested});
+  assert.equal(rNested.status,0,rNested.stderr);
+
+  // Explicit ANTIGRAVITY_PLUGIN_ROOT
+  const explicitDir=path.join(base,'ag-explicit');
+  stagePlugin(explicitDir);
+  const rExplicit=runLaunch({HOME:gDirectHome,ANTIGRAVITY_PLUGIN_ROOT:explicitDir});
+  assert.equal(rExplicit.status,0,rExplicit.stderr);
+
+  // Tampered directory must be rejected
+  fs.appendFileSync(path.join(explicitDir,'lib','util.mjs'),'\n// tampered\n');
+  const rTampered=runLaunch({HOME:gDirectHome,ANTIGRAVITY_PLUGIN_ROOT:explicitDir});
+  assert.notEqual(rTampered.status,0);
+  assert.match(rTampered.stderr,/matching Agent Bus plugin/);
+});
+
+test('advisory session metadata persists, filters, validates bounds/secrets, and grants zero authority',async t=>{
+  const w=world(t),cfg=w.config('a'),other=w.config('b'),now=()=>1700000000000;
+  const alpha=await ensureIdentity(w.opts(cfg,'s-alpha',{title:'Alpha',now,metadata:{role:'architect',harness:'claude'}}));
+  assert.deepEqual(publicIdentity(alpha).metadata,{role:'architect',harness:'claude'});
+
+  // Preserved across re-ensure without repeating metadata
+  const reensured=await ensureIdentity(w.opts(cfg,'s-alpha',{title:'Alpha',now}));
+  assert.deepEqual(publicIdentity(reensured).metadata,{role:'architect',harness:'claude'});
+
+  const beta=await ensureIdentity(w.opts(other,'s-beta',{title:'Beta',now,metadata:{role:'backend',harness:'codex'}}));
+  assert.deepEqual(publicIdentity(beta).metadata,{role:'backend',harness:'codex'});
+
+  const archList=await listIdentitySessions({config:cfg,cwd:w.cwd,env:{HOME:path.join(w.base,'home')},now,meta:{role:'architect'}});
+  assert.deepEqual(archList.map(s=>s.address),[alpha.address]);
+
+  const codexList=await listIdentitySessions({config:cfg,cwd:w.cwd,env:{HOME:path.join(w.base,'home')},now,meta:{harness:'codex'}});
+  assert.deepEqual(codexList.map(s=>s.address),[beta.address]);
+
+  const cleared=await ensureIdentity(w.opts(cfg,'s-alpha',{title:'Alpha',now,clearMeta:true}));
+  assert.deepEqual(publicIdentity(cleared).metadata,{});
+
+  // Bounds & unsafe key validation
+  const tooMany=Object.fromEntries(Array.from({length:9},(_,i)=>[`k${i}`,'v']));
+  await assert.rejects(ensureIdentity(w.opts(cfg,'s-alpha',{metadata:tooMany})),{code:'bad_metadata'});
+  await assert.rejects(ensureIdentity(w.opts(cfg,'s-alpha',{metadata:{role:'x'.repeat(65)}})),{code:'bad_metadata'});
+  await assert.rejects(ensureIdentity(w.opts(cfg,'s-alpha',{metadata:{role:'has space'}})),{code:'bad_metadata'});
+  await assert.rejects(ensureIdentity(w.opts(cfg,'s-alpha',{metadata:JSON.parse('{"__proto__":"bad"}')})),{code:'bad_metadata'});
+
+  // Secret scanning on metadata values
+  const fakeSecret=['gh','p_','a'.repeat(34)].join('');
+  await assert.rejects(
+    ensureIdentity(w.opts(cfg,'s-alpha',{metadata:{note:fakeSecret}})),
+    (err)=>err.code==='secret_detected'&&!err.message.includes(fakeSecret),
+  );
+
+  // Zero-authority invariant: claiming role/principal in metadata confers zero lookup/registry/approver rights
+  const closedCfg=w.config('closed');
+  closedCfg.registry={roles:{},agents:{alice:{may_send:'*'}},approvers:['alice']};
+  const legitCfg=w.config('legit','alice');
+  legitCfg.registry=closedCfg.registry;
+  const alice=await ensureIdentity(w.opts(legitCfg,'legit-alice',{title:'Legit',now}));
+  const imposter=await ensureIdentity(w.opts(closedCfg,'imposter',{title:'Imposter',now,metadata:{role:'coordinator',principal:'alice'}}));
+  assert.equal(imposter.principal,null);
+  assert.equal(createContext({config:closedCfg,identity:imposter}).router.isApprover(),false);
+  await alice.refresh();
+  assert.equal(alice.ownerOf(imposter.address),null);
+  assert.equal(alice.lookup(imposter.address),null);
+  assert.deepEqual(await listIdentitySessions({config:closedCfg,cwd:w.cwd,env:{HOME:path.join(w.base,'home')},now}),[]);
 });
