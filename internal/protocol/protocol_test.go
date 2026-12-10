@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -578,5 +579,219 @@ func TestConfluenceURLErrors(t *testing.T) {
 	}
 	if !strings.Contains(fmt.Sprint(SupportedCapabilities), "message-rules-v1") {
 		t.Fatal("missing message-rules-v1")
+	}
+}
+
+func TestWireCodecValidationAndCanonicalSerialization(t *testing.T) {
+	if !slices.Contains(SupportedCapabilities, CapWireProtobufV2) {
+		t.Fatalf("SupportedCapabilities must include %q: %v", CapWireProtobufV2, SupportedCapabilities)
+	}
+
+	// BuiltinProtocol must stay bit-for-bit compatible with v1.4.0 golden baseline and omit wire_codec.
+	builtin := BuiltinProtocol()
+	if slices.Contains(builtin.Capabilities, CapWireProtobufV2) {
+		t.Fatalf("BuiltinProtocol must keep v1.4.0 baseline capabilities, got %v", builtin.Capabilities)
+	}
+	if _, hasKey := builtin.CanonicalMap()["wire_codec"]; hasKey {
+		t.Fatal("BuiltinProtocol CanonicalMap must omit empty wire_codec")
+	}
+	rawJSON, err := json.Marshal(builtin)
+	if err != nil {
+		t.Fatalf("json.Marshal(builtin): %v", err)
+	}
+	if strings.Contains(string(rawJSON), "wire_codec") {
+		t.Fatalf("BuiltinProtocol JSON must omit empty wire_codec, got %s", rawJSON)
+	}
+
+	// Empty wire_codec in raw map validates cleanly and preserves exact builtin digest.
+	withEmpty := builtin.CanonicalMap()
+	withEmpty["wire_codec"] = ""
+	parsedEmpty, err := ValidateBundle(withEmpty)
+	if err != nil {
+		t.Fatalf("ValidateBundle empty wire_codec: %v", err)
+	}
+	if parsedEmpty.WireCodec != "" {
+		t.Fatalf("expected empty WireCodec, got %q", parsedEmpty.WireCodec)
+	}
+	digBuiltin, _ := builtin.Digest()
+	digEmpty, _ := parsedEmpty.Digest()
+	if digEmpty != digBuiltin {
+		t.Fatalf("empty wire_codec changed digest: got %s want %s", digEmpty, digBuiltin)
+	}
+
+	// protobuf-v2 without wire-protobuf-v2 capability is rejected.
+	noCap := BuiltinProtocol()
+	noCap.WireCodec = WireCodecProtobufV2
+	if _, err := ValidateBundle(noCap); !buserr.HasCode(err, "invalid_protocol") {
+		t.Fatalf("expected invalid_protocol when protobuf-v2 lacks capability, got %v", err)
+	}
+
+	// protobuf-v2 with wire-protobuf-v2 capability validates cleanly, clones, and serializes wire_codec.
+	withCap := BuiltinProtocol()
+	withCap.Capabilities = append(withCap.Capabilities, CapWireProtobufV2)
+	withCap.WireCodec = WireCodecProtobufV2
+	validated, err := ValidateBundle(withCap)
+	if err != nil {
+		t.Fatalf("ValidateBundle(protobuf-v2 with cap): %v", err)
+	}
+	if validated.WireCodec != WireCodecProtobufV2 {
+		t.Fatalf("expected WireCodec=%q, got %q", WireCodecProtobufV2, validated.WireCodec)
+	}
+	if err := CheckCapabilities(validated); err != nil {
+		t.Fatalf("CheckCapabilities(protobuf-v2): %v", err)
+	}
+	cloned := validated.Clone()
+	if cloned.WireCodec != WireCodecProtobufV2 {
+		t.Fatalf("Clone() dropped WireCodec: %+v", cloned)
+	}
+	if got := validated.CanonicalMap()["wire_codec"]; got != WireCodecProtobufV2 {
+		t.Fatalf("CanonicalMap wire_codec mismatch: %v", got)
+	}
+	v2JSON, err := json.Marshal(validated)
+	if err != nil {
+		t.Fatalf("json.Marshal(validated): %v", err)
+	}
+	if !strings.Contains(string(v2JSON), `"wire_codec":"protobuf-v2"`) {
+		t.Fatalf("expected wire_codec in JSON, got %s", v2JSON)
+	}
+
+	// json-v1 and auto validate cleanly without requiring wire-protobuf-v2 capability.
+	for _, allowed := range []string{WireCodecJSONV1, WireCodecAuto} {
+		b := BuiltinProtocol()
+		b.WireCodec = allowed
+		res, err := ValidateBundle(b)
+		if err != nil || res.WireCodec != allowed {
+			t.Fatalf("ValidateBundle(%q) failed: res=%+v err=%v", allowed, res, err)
+		}
+	}
+
+	// Invalid values (unknown strings or non-strings) are rejected.
+	for _, bad := range []any{"msgpack", "protobuf-v1", "v2", "PROTOBUF-V2", 123, true} {
+		m := BuiltinProtocol().CanonicalMap()
+		m["wire_codec"] = bad
+		if _, err := ValidateBundle(m); !buserr.HasCode(err, "invalid_protocol") {
+			t.Fatalf("expected invalid_protocol for wire_codec=%#v, got %v", bad, err)
+		}
+	}
+}
+
+func TestSwitchWireCodecAndRuntimeActiveWireCodec(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	if _, err := InitKeys(root, nil); err != nil {
+		t.Fatalf("InitKeys: %v", err)
+	}
+
+	var barrierTransitions []string
+	reg, err := OpenRegistry(RegistryOptions{
+		Root:       root,
+		Publishers: []string{"admin"},
+		BeforeActivate: func(ctx context.Context, prev, next *ActivationRecord, staged map[string]any) error {
+			if staged == nil || staged["signature"] == "" {
+				return fmt.Errorf("missing signature on staged row")
+			}
+			barrierTransitions = append(barrierTransitions, fmt.Sprintf("%d:%s", next.Sequence, next.Bundle.WireCodec))
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	rt := OpenRuntime(reg, "sess-wire")
+
+	// Genesis has no wire_codec override.
+	if got := rt.ActiveWireCodec(ctx); got != "" {
+		t.Fatalf("expected empty ActiveWireCodec at genesis, got %q", got)
+	}
+	genesis, err := reg.Current(ctx)
+	if err != nil {
+		t.Fatalf("Current: %v", err)
+	}
+
+	// Invalid codec & unauthorized publisher rejected.
+	if _, err := reg.SwitchWireCodec(ctx, "bogus", false, PublishOptions{Actor: "admin"}); !buserr.HasCode(err, "invalid_protocol") {
+		t.Fatalf("expected invalid_protocol for bogus codec, got %v", err)
+	}
+	if _, err := reg.SwitchWireCodec(ctx, "", false, PublishOptions{Actor: "admin"}); !buserr.HasCode(err, "invalid_protocol") {
+		t.Fatalf("expected invalid_protocol for empty codec without clear, got %v", err)
+	}
+	if _, err := reg.SwitchWireCodec(ctx, WireCodecProtobufV2, false, PublishOptions{Actor: "intruder"}); !buserr.HasCode(err, "protocol_forbidden") {
+		t.Fatalf("expected protocol_forbidden for unauthorized actor, got %v", err)
+	}
+
+	// Switch to protobuf-v2 publishes signed activation with wire-protobuf-v2 capability.
+	v1, err := reg.SwitchWireCodec(ctx, WireCodecProtobufV2, false, PublishOptions{Actor: "admin"})
+	if err != nil {
+		t.Fatalf("SwitchWireCodec(protobuf-v2): %v", err)
+	}
+	if v1.Sequence != 1 || v1.Bundle.WireCodec != WireCodecProtobufV2 {
+		t.Fatalf("unexpected v1 activation: seq=%d codec=%q", v1.Sequence, v1.Bundle.WireCodec)
+	}
+	if !slices.Contains(v1.Bundle.Capabilities, CapWireProtobufV2) {
+		t.Fatalf("expected %q capability on v1, got %v", CapWireProtobufV2, v1.Bundle.Capabilities)
+	}
+	if got := rt.ActiveWireCodec(ctx); got != WireCodecProtobufV2 {
+		t.Fatalf("expected ActiveWireCodec=%q, got %q", WireCodecProtobufV2, got)
+	}
+
+	// Stale ExpectedRevision triggers protocol_conflict.
+	if _, err := reg.SwitchWireCodec(ctx, WireCodecJSONV1, false, PublishOptions{
+		Actor:            "admin",
+		ExpectedRevision: genesis.Revision,
+	}); !buserr.HasCode(err, "protocol_conflict") {
+		t.Fatalf("expected protocol_conflict on stale ExpectedRevision, got %v", err)
+	}
+
+	// Switch to json-v1 updates codec and removes wire-protobuf-v2 gate.
+	v2, err := reg.SwitchWireCodec(ctx, WireCodecJSONV1, false, PublishOptions{Actor: "admin"})
+	if err != nil {
+		t.Fatalf("SwitchWireCodec(json-v1): %v", err)
+	}
+	if v2.Sequence != 2 || v2.Bundle.WireCodec != WireCodecJSONV1 {
+		t.Fatalf("unexpected v2 activation: seq=%d codec=%q", v2.Sequence, v2.Bundle.WireCodec)
+	}
+	if slices.Contains(v2.Bundle.Capabilities, CapWireProtobufV2) {
+		t.Fatalf("expected %q removed when switching to json-v1, got %v", CapWireProtobufV2, v2.Bundle.Capabilities)
+	}
+	if got := rt.ActiveWireCodec(ctx); got != WireCodecJSONV1 {
+		t.Fatalf("expected ActiveWireCodec=%q, got %q", WireCodecJSONV1, got)
+	}
+
+	// Rollback to v1 restores protobuf-v2 on Runtime.ActiveWireCodec.
+	v3, err := reg.Rollback(ctx, v1.Revision, PublishOptions{Actor: "admin", ExpectedRevision: v2.Revision})
+	if err != nil {
+		t.Fatalf("Rollback to v1: %v", err)
+	}
+	if v3.Sequence != 3 || rt.ActiveWireCodec(ctx) != WireCodecProtobufV2 {
+		t.Fatalf("expected ActiveWireCodec=%q after rollback, got %q", WireCodecProtobufV2, rt.ActiveWireCodec(ctx))
+	}
+
+	// clear=true clears wire_codec and omits wire_codec from canonical serialization.
+	v4, err := reg.SwitchWireCodec(ctx, "", true, PublishOptions{Actor: "admin"})
+	if err != nil {
+		t.Fatalf("SwitchWireCodec(clear=true): %v", err)
+	}
+	if v4.Sequence != 4 || v4.Bundle.WireCodec != "" {
+		t.Fatalf("expected cleared WireCodec on v4, got seq=%d codec=%q", v4.Sequence, v4.Bundle.WireCodec)
+	}
+	if slices.Contains(v4.Bundle.Capabilities, CapWireProtobufV2) {
+		t.Fatalf("expected %q removed on clear=true, got %v", CapWireProtobufV2, v4.Bundle.Capabilities)
+	}
+	if _, hasKey := v4.Bundle.CanonicalMap()["wire_codec"]; hasKey {
+		t.Fatal("cleared bundle CanonicalMap must omit wire_codec")
+	}
+	if got := rt.ActiveWireCodec(ctx); got != "" {
+		t.Fatalf("expected empty ActiveWireCodec after clear, got %q", got)
+	}
+
+	wantTransitions := []string{"1:protobuf-v2", "2:json-v1", "3:protobuf-v2", "4:"}
+	if !reflect.DeepEqual(barrierTransitions, wantTransitions) {
+		t.Fatalf("BeforeActivate barrier transitions mismatch:\ngot:  %v\nwant: %v", barrierTransitions, wantTransitions)
+	}
+
+	// Nil runtime safety.
+	var nilRT *Runtime
+	if got := nilRT.ActiveWireCodec(ctx); got != "" {
+		t.Fatalf("expected empty ActiveWireCodec for nil runtime, got %q", got)
 	}
 }

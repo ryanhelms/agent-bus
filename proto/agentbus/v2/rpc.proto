@@ -1,0 +1,246 @@
+syntax = "proto3";
+
+package agentbus.v2;
+
+import "agentbus/v2/backbone.proto";
+import "agentbus/v2/envelope.proto";
+
+option go_package = "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2;agentbusv2";
+
+// BusError is the typed wire error returned by Authority RPCs and MCP boundaries.
+message BusError {
+  string code = 1;
+  string message = 2;
+  string category = 3;
+  bool retryable = 4;
+}
+
+// SessionProof carries a signed session RPC authentication proof.
+message SessionProof {
+  string session = 1;
+  string device = 2;
+  string principal = 3;
+  string endpoint = 4;
+  string op = 5;
+  string nonce = 6;
+  int64 ts_ms = 7;
+  bytes signature = 8;
+  string signature_b64 = 9;
+  string raw_proof_json = 10;
+}
+
+// HealthRequest queries authority readiness and supported wire codecs.
+message HealthRequest {}
+
+// HealthResponse reports authority readiness and codec capabilities.
+message HealthResponse {
+  bool ok = 1;
+  string namespace = 2;
+  repeated string wire_codecs = 3;
+  string active_wire_codec = 4;
+}
+
+// TailRequest asks for the latest JetStream cursor.
+message TailRequest {}
+
+// TailResponse returns the latest JetStream cursor.
+message TailResponse {
+  string cursor = 1;
+}
+
+// HistoryRequest fetches paginated envelopes for the authenticated endpoint.
+message HistoryRequest {
+  string since = 1;
+  uint32 limit = 2;
+  string address = 3;
+  string box = 4;
+  string thread = 5;
+  optional string room = 6;
+}
+
+// HistoryRow pairs a canonical JetStream sequence/cursor with its Envelope.
+message HistoryRow {
+  uint64 seq = 1;
+  string cursor = 2;
+  Envelope envelope = 3;
+}
+
+// HistoryResponse returns a page of authorized envelopes.
+message HistoryResponse {
+  repeated HistoryRow rows = 1;
+  string next_cursor = 2;
+  bool has_more = 3;
+}
+
+// SendRequest submits a canonical message envelope to the authority.
+message SendRequest {
+  Envelope envelope = 1;
+  repeated string recipients = 2;
+  bool system = 3;
+}
+
+// SendResponse acknowledges durable JetStream persistence of an envelope.
+message SendResponse {
+  string id = 1;
+  uint64 seq = 2;
+  string cursor = 3;
+  repeated string delivered = 4;
+  bool duplicate = 5;
+  string ref = 6;
+}
+
+// CreateRoomRequest creates or reconciles a room on the authority.
+message CreateRoomRequest {
+  string name = 1;
+  string purpose = 2;
+  optional string subject = 3;
+  bool private = 4;
+  repeated string refs = 5;
+  optional ProtocolRef protocol = 6;
+}
+
+// CreateRoomResponse returns the created or reconciled room.
+message CreateRoomResponse {
+  Room room = 1;
+  bool created = 2;
+}
+
+// UpdateRoomRequest updates metadata on an open room.
+message UpdateRoomRequest {
+  string name = 1;
+  optional string purpose = 2;
+  bool clear_subject = 3;
+  optional string subject = 4;
+  bool replace_refs = 5;
+  repeated string refs = 6;
+  optional ProtocolRef protocol = 7;
+}
+
+// UpdateRoomResponse returns the updated room.
+message UpdateRoomResponse {
+  Room room = 1;
+}
+
+// InviteRequest invites one or more targets to a room.
+message InviteRequest {
+  string room = 1;
+  repeated string targets = 2;
+  optional ProtocolRef protocol = 3;
+}
+
+// InviteFailure explains why an invite target could not be invited.
+message InviteFailure {
+  string target = 1;
+  string reason = 2;
+}
+
+// InviteResponse summarizes invited targets and partial failures.
+message InviteResponse {
+  string room = 1;
+  repeated string invited = 2;
+  repeated InviteFailure failed = 3;
+}
+
+// RoomActionRequest performs join, leave, or archive on a room.
+message RoomActionRequest {
+  string room = 1;
+  optional ProtocolRef protocol = 2;
+}
+
+// RoomActionResponse returns the updated room after join, leave, or archive.
+message RoomActionResponse {
+  Room room = 1;
+  string status = 2;
+}
+
+// MembersRequest lists members of a room.
+message MembersRequest {
+  string room = 1;
+}
+
+// MembersResponse returns the room's membership list.
+message MembersResponse {
+  string room = 1;
+  repeated RoomMember members = 2;
+}
+
+// LookupRequest looks up a single room by name.
+message LookupRequest {
+  string name = 1;
+}
+
+// LookupResponse returns the looked-up room if visible.
+message LookupResponse {
+  Room room = 1;
+  bool found = 2;
+}
+
+// ListRoomsRequest lists visible rooms optionally filtered by state.
+message ListRoomsRequest {
+  string state = 1;
+}
+
+// ListRoomsResponse returns visible rooms.
+message ListRoomsResponse {
+  repeated Room rooms = 1;
+}
+
+// ProtocolBarrierRequest instructs the authority to reload and record a protocol cutover barrier.
+message ProtocolBarrierRequest {}
+
+// ProtocolBarrierResponse confirms the installed protocol cutover barrier.
+message ProtocolBarrierResponse {
+  bool ok = 1;
+  string revision = 2;
+  uint64 sequence = 3;
+  string active_wire_codec = 4;
+}
+
+// AuthorityRPCRequest is the typed Protobuf v2 request sent over <ns>.rpc.<token>.
+message AuthorityRPCRequest {
+  uint32 wire_version = 1;
+  string op = 2;
+  string nonce = 3;
+  string endpoint = 4;
+  string response_key = 5;
+  optional SessionProof proof = 6;
+  oneof payload {
+    HealthRequest health = 10;
+    TailRequest tail = 11;
+    HistoryRequest history = 12;
+    SendRequest send = 13;
+    CreateRoomRequest create_room = 14;
+    UpdateRoomRequest update_room = 15;
+    InviteRequest invite = 16;
+    RoomActionRequest join_room = 17;
+    RoomActionRequest leave_room = 18;
+    RoomActionRequest archive_room = 19;
+    MembersRequest members = 20;
+    LookupRequest lookup = 21;
+    ListRoomsRequest list_rooms = 22;
+    ProtocolBarrierRequest protocol_barrier = 23;
+  }
+}
+
+// AuthorityRPCResponse is the typed Protobuf v2 reply sent over <ns>.reply.<token>.<id>.
+message AuthorityRPCResponse {
+  uint32 wire_version = 1;
+  optional SealedFrame sealed = 2;
+  optional BusError error = 3;
+  oneof result {
+    HealthResponse health = 10;
+    TailResponse tail = 11;
+    HistoryResponse history = 12;
+    SendResponse send = 13;
+    CreateRoomResponse create_room = 14;
+    UpdateRoomResponse update_room = 15;
+    InviteResponse invite = 16;
+    RoomActionResponse join_room = 17;
+    RoomActionResponse leave_room = 18;
+    RoomActionResponse archive_room = 19;
+    MembersResponse members = 20;
+    LookupResponse lookup = 21;
+    ListRoomsResponse list_rooms = 22;
+    ProtocolBarrierResponse protocol_barrier = 23;
+  }
+}

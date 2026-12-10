@@ -1,0 +1,114 @@
+syntax = "proto3";
+
+package agentbus.v2;
+
+import "agentbus/v2/envelope.proto";
+
+option go_package = "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2;agentbusv2";
+
+// Room describes a canonical transport channel and its opaque Claim Check refs.
+message Room {
+  string name = 1;
+  string owner = 2;
+  string purpose = 3;
+  optional string subject = 4;
+  bool private = 5;
+  RoomState state = 6;
+  repeated string refs = 7;
+  string created_at = 8;
+  optional string archived_at = 9;
+  int64 created_unix_ns = 10;
+  int64 archived_unix_ns = 11;
+}
+
+// RoomMember tracks a member or invitee of a room.
+message RoomMember {
+  string address = 1;
+  string status = 2;
+  string at = 3;
+}
+
+// RoomUpdateChanges carries partial updates to an open room.
+message RoomUpdateChanges {
+  optional string purpose = 1;
+  bool clear_subject = 2;
+  optional string subject = 3;
+  bool replace_refs = 4;
+  repeated string refs = 5;
+}
+
+// MemberChange records a single room membership state transition.
+message MemberChange {
+  string address = 1;
+  string status = 2;
+}
+
+// PostEvent appends a validated message envelope and its resolved delivery targets to ABUS_<ns>.
+message PostEvent {
+  Envelope envelope = 1;
+  repeated string targets = 2;
+}
+
+// CreateRoomEvent records room creation on ABUS_<ns>.
+message CreateRoomEvent {
+  Room room = 1;
+}
+
+// UpdateRoomEvent records room metadata updates on ABUS_<ns>.
+message UpdateRoomEvent {
+  string name = 1;
+  RoomUpdateChanges changes = 2;
+}
+
+// MembersEvent records room invitation, join, or leave transitions on ABUS_<ns>.
+message MembersEvent {
+  string name = 1;
+  repeated MemberChange changes = 2;
+}
+
+// ArchiveRoomEvent marks a room archived and read-only on ABUS_<ns>.
+message ArchiveRoomEvent {
+  string name = 1;
+  string at = 2;
+}
+
+// ProtocolBarrierEvent orders a signed protocol activation in the canonical JetStream log.
+message ProtocolBarrierEvent {
+  string previous = 1;
+  ProtocolRef ref = 2;
+}
+
+// BindingEvent binds a session endpoint to its broker principal.
+message BindingEvent {
+  string endpoint = 1;
+  string principal = 2;
+}
+
+// RuntimeEvent captures internal runtime/extension telemetry events projected onto wiretaps.
+message RuntimeEvent {
+  string id = 1;
+  string event_type = 2;
+  string tier = 3;
+  string actor = 4;
+  string data_json = 5;
+}
+
+// BackboneEvent is the discriminated canonical journal record stored in ABUS_<ns> and projected to extensions.
+message BackboneEvent {
+  uint32 v = 1;
+  uint64 seq = 2;
+  string cursor = 3;
+  string ts = 4;
+  int64 ts_unix_ns = 5;
+  string source = 6;
+  oneof body {
+    PostEvent post = 10;
+    CreateRoomEvent create_room = 11;
+    UpdateRoomEvent update_room = 12;
+    MembersEvent members = 13;
+    ArchiveRoomEvent archive_room = 14;
+    ProtocolBarrierEvent protocol_barrier = 15;
+    BindingEvent binding = 16;
+    RuntimeEvent runtime = 17;
+  }
+}

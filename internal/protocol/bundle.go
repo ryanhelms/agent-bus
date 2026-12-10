@@ -12,8 +12,26 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/markers"
 )
 
+// Wire codec capability and mode constants for fleet wire cutover governance.
+const (
+	CapWireProtobufV2   = "wire-protobuf-v2"
+	WireCodecAuto       = "auto"
+	WireCodecJSONV1     = "json-v1"
+	WireCodecProtobufV2 = "protobuf-v2"
+)
+
 // SupportedCapabilities lists grammar capabilities implemented by this runtime.
 var SupportedCapabilities = []string{
+	"message-rules-v1",
+	"instructions-v1",
+	"machine-lines-v1",
+	"routes-v1",
+	CapWireProtobufV2,
+}
+
+// builtinCapabilities preserves the v1.4.0 compatibility baseline capabilities so
+// BuiltinGenesis keeps its exact canonical digest and revision across releases.
+var builtinCapabilities = []string{
 	"message-rules-v1",
 	"instructions-v1",
 	"machine-lines-v1",
@@ -50,6 +68,7 @@ type Bundle struct {
 	Fields            map[string]FieldSpec `json:"fields"`
 	Rules             map[string]RuleSpec  `json:"rules"`
 	Routes            []string             `json:"routes,omitempty"`
+	WireCodec         string               `json:"wire_codec,omitempty"`
 	Source            map[string]any       `json:"source,omitempty"`
 }
 
@@ -61,7 +80,7 @@ func BuiltinProtocol() *Bundle {
 		Title:             "Agent Bus compatibility baseline",
 		Instructions:      "",
 		AllowOtherMarkers: true,
-		Capabilities:      slices.Clone(SupportedCapabilities),
+		Capabilities:      slices.Clone(builtinCapabilities),
 		Fields:            map[string]FieldSpec{},
 		Rules:             map[string]RuleSpec{},
 	}
@@ -141,6 +160,9 @@ func (b *Bundle) CanonicalMap() map[string]any {
 	}
 	if len(b.Routes) > 0 {
 		m["routes"] = b.Routes
+	}
+	if b.WireCodec != "" {
+		m["wire_codec"] = b.WireCodec
 	}
 	if b.Source != nil {
 		m["source"] = b.Source
@@ -334,6 +356,23 @@ func validateBundleMap(m map[string]any) (*Bundle, error) {
 		}
 	}
 
+	var wireCodec string
+	if wcv, exists := m["wire_codec"]; exists && wcv != nil {
+		ws, ok := wcv.(string)
+		if !ok {
+			return nil, errors.New("invalid_protocol", "wire_codec must be a string")
+		}
+		switch ws {
+		case "", WireCodecJSONV1, WireCodecProtobufV2, WireCodecAuto:
+			wireCodec = ws
+		default:
+			return nil, errors.New("invalid_protocol", fmt.Sprintf("Invalid wire_codec %q (expected json-v1, protobuf-v2, or auto)", ws))
+		}
+		if wireCodec == WireCodecProtobufV2 && !slices.Contains(caps, CapWireProtobufV2) {
+			return nil, errors.New("invalid_protocol", `wire_codec "protobuf-v2" requires capability "wire-protobuf-v2"`)
+		}
+	}
+
 	var source map[string]any
 	if srcv, exists := m["source"]; exists && srcv != nil {
 		sm, ok := srcv.(map[string]any)
@@ -374,6 +413,7 @@ func validateBundleMap(m map[string]any) (*Bundle, error) {
 		Fields:            fields,
 		Rules:             rules,
 		Routes:            routes,
+		WireCodec:         wireCodec,
 		Source:            source,
 	}, nil
 }

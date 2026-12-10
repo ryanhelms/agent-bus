@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/ryanhelms/agent-bus/internal/config"
@@ -163,17 +164,19 @@ func BuildStatus(ctx context.Context, bc *Context) (map[string]any, error) {
 	extSummary, _ := ExtensionSummary(ctx, bc.Config, filepath.Join(bc.Config.Root(), "state"), bc.Env, "")
 
 	info := map[string]any{
-		"profile":      nullIfBlank(bc.Config.Profile),
-		"agent":        bc.Agent,
-		"version":      bc.Version,
-		"wire_version": version.WireVersion,
-		"config_files": bc.Config.Sources,
-		"root":         bc.Config.Root(),
-		"backbone":     BackboneSummary(bc.Config),
-		"extensions":   extSummary,
-		"routes":       bc.Config.Routes(),
-		"route_source": "config",
-		"adapters":     adInfo,
+		"profile":       nullIfBlank(bc.Config.Profile),
+		"agent":         bc.Agent,
+		"version":       bc.Version,
+		"wire_version":  version.WireVersion,
+		"wire_versions": slices.Clone(version.WireVersions),
+		"wire_codec":    bc.Config.WireCodec(),
+		"config_files":  bc.Config.Sources,
+		"root":          bc.Config.Root(),
+		"backbone":      BackboneSummary(bc.Config),
+		"extensions":    extSummary,
+		"routes":        bc.Config.Routes(),
+		"route_source":  "config",
+		"adapters":      adInfo,
 		"registry": map[string]any{
 			"mode":   regMode,
 			"agents": agentNames,
@@ -184,6 +187,11 @@ func BuildStatus(ctx context.Context, bc *Context) (map[string]any, error) {
 			"archived": archRooms,
 		},
 		"service": ReadServiceDescriptor(bc.Config.Root()),
+	}
+	if bc.Protocol != nil {
+		if activeCodec := bc.Protocol.ActiveWireCodec(ctx); activeCodec != "" {
+			info["active_wire_codec"] = activeCodec
+		}
 	}
 	if bc.Identity != nil {
 		info["identity"] = identity.PublicIdentity(bc.Identity)

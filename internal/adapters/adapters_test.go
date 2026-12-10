@@ -2,14 +2,23 @@ package adapters
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+
+	"github.com/ryanhelms/agent-bus/internal/crypto"
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/natsutil"
 )
 
 func runAdapterRoomContract(t *testing.T, label string, makePair func() (Adapter, Adapter, Adapter)) {
@@ -189,5 +198,186 @@ func TestSlackAdapterHTTPAndEnroll(t *testing.T) {
 	hist, err := ad.History(context.Background(), HistoryFilter{})
 	if err != nil || len(hist) != 1 || hist[0].Envelope.From != "operator" || hist[0].Envelope.Marker != "STATUS" {
 		t.Fatalf("Slack person history mismatch: %+v err=%v", hist, err)
+	}
+}
+
+func startAdapterTestNATS(t *testing.T) (string, func()) {
+	t.Helper()
+	srv, err := natsserver.NewServer(&natsserver.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("natsserver.NewServer: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats-server not ready")
+	}
+	return srv.ClientURL(), srv.Shutdown
+}
+
+func TestNatsAdapterAutoFallbackToLegacyJSONv1(t *testing.T) {
+	url, stopBroker := startAdapterTestNATS(t)
+	defer stopBroker()
+
+	ctx := context.Background()
+	ns := "legacybus"
+	paths, err := natsutil.Subjects(ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mockConn, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mockConn.Close()
+
+	curveKP, err := crypto.NewCurveKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer curveKP.Wipe()
+	curvePub, _ := curveKP.PublicKey()
+
+	var protoAttempts atomic.Int64
+	var jsonAttempts atomic.Int64
+	var nodeErrMode atomic.Bool
+
+	sub, err := mockConn.Subscribe(paths.RPC+"*", func(m *nats.Msg) {
+		var req struct {
+			V           int            `json:"v"`
+			Op          string         `json:"op"`
+			Input       map[string]any `json:"input"`
+			ResponseKey string         `json:"response_key"`
+		}
+		if err := json.Unmarshal(m.Data, &req); err != nil {
+			protoAttempts.Add(1)
+			var errPayload map[string]any
+			if nodeErrMode.Load() {
+				errPayload = map[string]any{
+					"v":     1,
+					"error": map[string]any{"code": "nats_unavailable", "message": "NATS authority could not complete this request"},
+				}
+			} else {
+				errPayload = map[string]any{
+					"v":     1,
+					"error": map[string]any{"code": "usage", "message": "malformed NATS RPC JSON"},
+				}
+			}
+			raw, _ := json.Marshal(errPayload)
+			_ = mockConn.Publish(m.Reply, raw)
+			return
+		}
+		jsonAttempts.Add(1)
+		inner, _ := json.Marshal(map[string]any{
+			"v":      1,
+			"result": map[string]any{"ok": true, "namespace": ns},
+		})
+		if req.ResponseKey != "" {
+			sealed, sealErr := crypto.CurveSeal(curveKP, inner, req.ResponseKey)
+			if sealErr != nil {
+				return
+			}
+			outer, _ := json.Marshal(map[string]any{
+				"v":            1,
+				"response_key": curvePub,
+				"sealed":       base64.StdEncoding.EncodeToString(sealed),
+			})
+			_ = mockConn.Publish(m.Reply, outer)
+			return
+		}
+		_ = mockConn.Publish(m.Reply, inner)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	_ = mockConn.Flush()
+
+	// 1. Default "auto" adapter tries protobuf-v2 once, falls back to json-v1, caches negotiatedCodec, and succeeds.
+	autoAd, err := NewNatsAdapter(NatsOptions{
+		Agent:  "alpha",
+		Config: natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = autoAd.Close() }()
+
+	if _, err := autoAd.Health(ctx); err != nil {
+		t.Fatalf("auto Health against legacy Go v2.1 authority failed: %v", err)
+	}
+	if protoAttempts.Load() != 1 || jsonAttempts.Load() != 1 {
+		t.Fatalf("expected 1 proto probe + 1 json fallback, got proto=%d json=%d", protoAttempts.Load(), jsonAttempts.Load())
+	}
+
+	// Second call must hit cached json-v1 directly with zero extra protobuf probes.
+	if _, err := autoAd.Health(ctx); err != nil {
+		t.Fatalf("cached json-v1 Health failed: %v", err)
+	}
+	if protoAttempts.Load() != 1 || jsonAttempts.Load() != 2 {
+		t.Fatalf("expected cached json-v1 without re-probing proto, got proto=%d json=%d", protoAttempts.Load(), jsonAttempts.Load())
+	}
+
+	// 2. Authenticated (Curve-sealed) "auto" adapter also falls back cleanly and decrypts sealed JSON v1 reply.
+	dir := identity.NewFileDirectory(t.TempDir())
+	alphaID, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: t.TempDir(), CWD: t.TempDir(), Host: "claude", Principal: "alpha", Session: "s-auto", Directory: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedAutoAd, err := NewNatsAdapter(NatsOptions{
+		Agent:     alphaID.Address,
+		Principal: "alpha",
+		Config:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+		Identity:  alphaID,
+		WireCodec: wireCodecAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sealedAutoAd.Close() }()
+	if _, err := sealedAutoAd.Health(ctx); err != nil {
+		t.Fatalf("sealed auto Health against legacy JSON authority failed: %v", err)
+	}
+
+	// 3. Mock Node v1.4.0 JSON.parse catch response ("nats_unavailable") also triggers auto-fallback.
+	nodeErrMode.Store(true)
+	nodeAutoAd, err := NewNatsAdapter(NatsOptions{
+		Agent:  "beta",
+		Config: natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeAutoAd.Close() }()
+	if _, err := nodeAutoAd.Health(ctx); err != nil {
+		t.Fatalf("auto Health against legacy Node v1.4.0 authority failed: %v", err)
+	}
+
+	// 4. Explicit WireCodec: "protobuf-v2" must NOT silently downgrade to json-v1.
+	nodeErrMode.Store(false)
+	strictProtoAd, err := NewNatsAdapter(NatsOptions{
+		Agent:     "gamma",
+		Config:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+		WireCodec: wireCodecProtobufV2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = strictProtoAd.Close() }()
+	if _, err := strictProtoAd.Health(ctx); !buserr.HasCode(err, "usage") {
+		t.Fatalf("expected usage error when strict protobuf-v2 talks to JSON-only authority, got %v", err)
+	}
+
+	// 5. Protocol SetWireCodecFn overrides explicit WireCodec ("protobuf-v2" -> "json-v1").
+	strictProtoAd.SetWireCodecFn(func(context.Context) string { return wireCodecJSONV1 })
+	if _, err := strictProtoAd.Health(ctx); err != nil {
+		t.Fatalf("expected SetWireCodecFn(json-v1) override to succeed against JSON-only authority, got %v", err)
 	}
 }

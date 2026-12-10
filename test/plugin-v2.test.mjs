@@ -63,7 +63,7 @@ function mcpCall(child, req) {
   });
 }
 
-test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.1.0 manifests", () => {
+test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.2.0 manifests", () => {
   const pluginDir = resolve("plugins/agent-bus");
   const badExts = new Set([".exe", ".dll", ".so", ".dylib", ".bin", ".node", ".wasm", ".png", ".zip", ".gz"]);
   function walk(dir) {
@@ -79,7 +79,7 @@ test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.
   }
   walk(pluginDir);
 
-  assert.equal(MIN_BINARY_VERSION, "2.1.0");
+  assert.equal(MIN_BINARY_VERSION, "2.2.0");
   assert.equal(EXPECTED_WIRE_VERSION, "1.4.0");
   for (const rel of [
     ".claude-plugin/plugin.json",
@@ -87,7 +87,7 @@ test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.
     ".antigravity-plugin/plugin.json",
   ]) {
     const manifest = JSON.parse(readFileSync(join(pluginDir, rel), "utf8"));
-    assert.equal(manifest.version, "2.1.0", `${rel} must be version 2.1.0`);
+    assert.equal(manifest.version, "2.2.0", `${rel} must be version 2.2.0`);
   }
   for (const rel of [
     "hooks/pre-compact.mjs",
@@ -108,6 +108,7 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   const gitRepo = join(sandbox, "git-project");
   const badTrustedOld = join(sandbox, "home-old", ".local", "bin");
   const badTrustedV20 = join(sandbox, "home-v20", ".local", "bin");
+  const badTrustedV21 = join(sandbox, "home-v21", ".local", "bin");
   const badTrustedWire = join(sandbox, "home-wire", ".local", "bin");
   const fakeHome = join(sandbox, "fake-home");
   const goodDir = join(fakeHome, ".local", "bin");
@@ -115,11 +116,12 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   mkdirSync(join(gitRepo, ".git"), { recursive: true });
   mkdirSync(badTrustedOld, { recursive: true });
   mkdirSync(badTrustedV20, { recursive: true });
+  mkdirSync(badTrustedV21, { recursive: true });
   mkdirSync(badTrustedWire, { recursive: true });
   mkdirSync(goodDir, { recursive: true });
 
-  const wsBin = writeFakeBin(ws, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
-  const gitBin = writeFakeBin(gitRepo, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
+  const wsBin = writeFakeBin(ws, "agent-bus", { version: "2.2.0", wire_version: "1.4.0" });
+  const gitBin = writeFakeBin(gitRepo, "agent-bus", { version: "2.2.0", wire_version: "1.4.0" });
   assert.equal(isWorkspaceOrUnsafePath(wsBin, ws), true);
   assert.equal(isWorkspaceOrUnsafePath(gitBin, ws), true);
 
@@ -136,7 +138,7 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   });
   assert.equal(rejGit.ok, false);
 
-  // Old semver (< 2.1.0) rejected even in ~/.local/bin
+  // Old semver (< 2.2.0, including 2.1.0) rejected even in ~/.local/bin
   const oldBin = writeFakeBin(badTrustedOld, "agent-bus", { version: "1.4.0", wire_version: "1.4.0" });
   const rejOld = resolveTrustedBinary({
     cwd: ws,
@@ -151,8 +153,15 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   });
   assert.equal(rejV20.ok, false);
 
+  const v21Bin = writeFakeBin(badTrustedV21, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
+  const rejV21 = resolveTrustedBinary({
+    cwd: ws,
+    env: { AGENT_BUS_BIN: v21Bin, HOME: join(sandbox, "empty-home"), PATH: "" },
+  });
+  assert.equal(rejV21.ok, false);
+
   // Wire mismatch rejected
-  const wireBin = writeFakeBin(badTrustedWire, "agent-bus", { version: "2.1.0", wire_version: "9.9.9" });
+  const wireBin = writeFakeBin(badTrustedWire, "agent-bus", { version: "2.2.0", wire_version: "9.9.9" });
   const rejWire = resolveTrustedBinary({
     cwd: ws,
     env: { AGENT_BUS_BIN: wireBin, HOME: join(sandbox, "empty-home"), PATH: "" },
@@ -160,8 +169,8 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   assert.equal(rejWire.ok, false);
 
   // Valid external dir passes cleanly (including when user launches from $HOME, while direct $HOME/agent-bus is still rejected)
-  writeFakeBin(goodDir, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
-  const homeRootBin = writeFakeBin(fakeHome, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
+  writeFakeBin(goodDir, "agent-bus", { version: "2.2.0", wire_version: "1.4.0" });
+  const homeRootBin = writeFakeBin(fakeHome, "agent-bus", { version: "2.2.0", wire_version: "1.4.0" });
   assert.equal(isWorkspaceOrUnsafePath(homeRootBin, fakeHome, { HOME: fakeHome }), true);
   assert.equal(isWorkspaceOrUnsafePath(join(goodDir, "agent-bus"), fakeHome, { HOME: fakeHome }), false);
   const okFromHome = resolveTrustedBinary({
@@ -174,7 +183,7 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
     env: { HOME: fakeHome, PATH: "" },
   });
   assert.equal(ok.ok, true);
-  assert.equal(ok.version, "2.1.0");
+  assert.equal(ok.version, "2.2.0");
   assert.equal(ok.wireVersion, "1.4.0");
 });
 
@@ -279,7 +288,7 @@ function buildTarGz(entries) {
   return gzipSync(Buffer.concat(blocks));
 }
 
-async function startMockReleaseServer(binBytes, { version = "2.1.0", tamperSig = false, tamperArchive = false } = {}) {
+async function startMockReleaseServer(binBytes, { version = "2.2.0", tamperSig = false, tamperArchive = false } = {}) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const publicKeyPEM = publicKey.export({ type: "spki", format: "pem" }).toString();
   const { goos, goarch } = mapPlatformArch();
@@ -287,7 +296,7 @@ async function startMockReleaseServer(binBytes, { version = "2.1.0", tamperSig =
   const archiveName = `agent-bus_${version}_${goos}_${goarch}.tar.gz`;
   const archiveBuf = buildTarGz([{ name: exeName, content: binBytes }]);
   const manifestBuf = Buffer.from(
-    JSON.stringify({ version, channel: "stable", wire_version: "1.4.0", min_plugin_version: "2.1.0" }, null, 2) + "\n",
+    JSON.stringify({ version, channel: "stable", wire_version: "1.4.0", min_plugin_version: "2.2.0" }, null, 2) + "\n",
     "utf8",
   );
   const sha = (b) => createHash("sha256").update(b).digest("hex");
@@ -372,12 +381,12 @@ test("detectState accurately classifies all five first-run onboarding states", (
   // 1. missing_binary
   assert.equal(detectState({ env: baseEnv, cwd: ws }).state, "missing_binary");
 
-  // 2. incompatible_binary (v2.0.0 < min 2.1.0)
-  writeFakeBin(binDir, "agent-bus", { version: "2.0.0", wire_version: "1.4.0" });
+  // 2. incompatible_binary (v2.1.0 < min 2.2.0)
+  writeFakeBin(binDir, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
   assert.equal(detectState({ env: baseEnv, cwd: ws }).state, "incompatible_binary");
 
   // 3. unconfigured
-  writeFakeBin(binDir, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
+  writeFakeBin(binDir, "agent-bus", { version: "2.2.0", wire_version: "1.4.0" });
   assert.equal(detectState({ env: baseEnv, cwd: ws }).state, "unconfigured");
 
   // 4. service_stopped (local NATS configured, no healthy service.json)
@@ -681,12 +690,12 @@ test("bootstrap.mjs forwards external auth flags and refuses literal secrets", a
     fakeBin,
     `#!/bin/sh
 if [ "$1" = "--version" ]; then
-  echo '{"version":"2.1.0","wire_version":"1.4.0"}'
+  echo '{"version":"2.2.0","wire_version":"1.4.0"}'
   exit 0
 fi
 if [ "$1" = "setup" ]; then
   printf '%s\\n' "$@" > "${capturedPath}"
-  echo '{"ok":true,"ready":true,"connected":true,"mode":"external","version":"2.1.0","wire_version":"1.4.0","nats_url":"tls://broker.example.test:4222","routes":["nats"],"identity":"agent-ext","steps":["Configured external NATS broker."]}'
+  echo '{"ok":true,"ready":true,"connected":true,"mode":"external","version":"2.2.0","wire_version":"1.4.0","nats_url":"tls://broker.example.test:4222","routes":["nats"],"identity":"agent-ext","steps":["Configured external NATS broker."]}'
   exit 0
 fi
 exit 0
@@ -764,7 +773,7 @@ test("hooks/pre-compact.mjs handles missing binary, empty inbox, active question
   writeFileSync(
     fakeEmpty,
     `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '{"version":"2.1.0","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '{"version":"2.2.0","wire_version":"1.4.0"}'; exit 0; fi
 if [ "$1" = "inbox" ]; then echo '[]'; exit 0; fi
 if [ "$1" = "records" ]; then echo '[]'; exit 0; fi
 exit 0
@@ -792,7 +801,7 @@ exit 0
   writeFileSync(
     fakeBusy,
     `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '{"version":"2.1.0","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '{"version":"2.2.0","wire_version":"1.4.0"}'; exit 0; fi
 if [ "$1" = "inbox" ]; then echo '[{"id":"m1","needs":"answer","marker":"QUESTION"},{"id":"m2","needs":"answer","marker":"QUESTION"}]'; exit 0; fi
 if [ "$1" = "records" ]; then echo '[{"id":"r1","state":"claimed"},{"id":"r2","state":"pending"}]'; exit 0; fi
 exit 0
@@ -840,10 +849,10 @@ test("hooks/session-start.mjs surfaces unread actionable count and cached update
   writeFileSync(
     fakeBin,
     `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '{"version":"2.1.0","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '{"version":"2.2.0","wire_version":"1.4.0"}'; exit 0; fi
 if [ "$1" = "status" ]; then echo '{"routes":["local"],"mailbox":"agent-probe"}'; exit 0; fi
 if [ "$1" = "inbox" ]; then echo '[{"id":"a","needs":"answer","marker":"QUESTION"},{"id":"b","needs":"ack","marker":"HANDOFF"},{"id":"c","needs":"none","marker":"INVITE"},{"id":"d","needs":"none","marker":"PROGRESS"}]'; exit 0; fi
-if [ "$1" = "update" ] && [ "$2" = "status" ]; then echo '{"update_available":true,"latest_version":"2.2.0"}'; exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "status" ]; then echo '{"update_available":true,"latest_version":"2.3.0"}'; exit 0; fi
 exit 0
 `,
     "utf8",
@@ -862,7 +871,7 @@ exit 0
   const plain = await execFileAsync(process.execPath, [hookPath], { cwd: ws, env, encoding: "utf8" });
   assert.match(plain.stdout, /agent-bus is ready and connected/);
   assert.match(plain.stdout, /\| unread: 3 actionable/);
-  assert.match(plain.stdout, /Update available: v2\.2\.0/);
+  assert.match(plain.stdout, /Update available: v2\.3\.0/);
   assert.doesNotMatch(plain.stdout, /\bwire=/);
 
   const ag = await execFileAsync(process.execPath, [hookPath, "--antigravity"], { cwd: ws, env, encoding: "utf8" });
@@ -870,7 +879,7 @@ exit 0
   assert.equal(parsed.decision, "continue");
   assert.match(parsed.systemMessage, /agent-bus is ready and connected/);
   assert.match(parsed.systemMessage, /\| unread: 3 actionable/);
-  assert.match(parsed.systemMessage, /Update available: v2\.2\.0/);
+  assert.match(parsed.systemMessage, /Update available: v2\.3\.0/);
   assert.doesNotMatch(parsed.systemMessage, /\bwire=/);
 });
 

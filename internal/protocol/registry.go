@@ -647,6 +647,53 @@ func (r *Registry) Rollback(ctx context.Context, targetRevision string, opts Pub
 	return r.commitTransition(ctx, targetRec.Bundle, "rollback", &targetRevision, opts)
 }
 
+// SwitchWireCodec publishes a signed protocol revision setting or clearing the fleet wire_codec directive.
+// When clear is true, wire_codec is unset (returning peers to local config) and the wire-protobuf-v2
+// capability gate is removed. When clear is false, codec must be "json-v1", "protobuf-v2", or "auto";
+// selecting "protobuf-v2" adds the "wire-protobuf-v2" capability so older peers fence via protocol_barrier.
+func (r *Registry) SwitchWireCodec(ctx context.Context, codec string, clear bool, opts PublishOptions) (*ActivationRecord, error) {
+	if !clear {
+		switch codec {
+		case WireCodecJSONV1, WireCodecProtobufV2, WireCodecAuto:
+		default:
+			return nil, errors.New("invalid_protocol", fmt.Sprintf("Invalid wire_codec %q (expected json-v1, protobuf-v2, or auto)", codec))
+		}
+	}
+	head, err := r.Current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if opts.ExpectedRevision != "" && opts.ExpectedRevision != head.Revision {
+		return nil, errors.New("protocol_conflict", fmt.Sprintf("Expected revision %s but current head is %s", opts.ExpectedRevision, head.Revision))
+	}
+	nextB := head.Bundle.Clone()
+	if clear {
+		nextB.WireCodec = ""
+		nextB.Capabilities = slices.DeleteFunc(slices.Clone(nextB.Capabilities), func(c string) bool {
+			return c == CapWireProtobufV2
+		})
+	} else {
+		nextB.WireCodec = codec
+		if codec == WireCodecProtobufV2 {
+			if !slices.Contains(nextB.Capabilities, CapWireProtobufV2) {
+				nextB.Capabilities = append(nextB.Capabilities, CapWireProtobufV2)
+			}
+		} else {
+			nextB.Capabilities = slices.DeleteFunc(slices.Clone(nextB.Capabilities), func(c string) bool {
+				return c == CapWireProtobufV2
+			})
+		}
+	}
+	if nextB.Capabilities == nil {
+		nextB.Capabilities = []string{}
+	}
+	publishOpts := opts
+	if publishOpts.ExpectedRevision == "" {
+		publishOpts.ExpectedRevision = head.Revision
+	}
+	return r.Publish(ctx, nextB, publishOpts)
+}
+
 // Resume completes an interrupted staged transition after running BeforeActivate again.
 func (r *Registry) Resume(ctx context.Context, opts PublishOptions) (*ActivationRecord, error) {
 	if _, err := r.checkPublisherAuth(opts.Actor); err != nil {

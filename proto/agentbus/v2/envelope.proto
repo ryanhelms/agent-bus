@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package agentbus.v2;
+
+option go_package = "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2;agentbusv2";
+
+// Needs describes the reply obligation requested by an envelope sender.
+enum Needs {
+  NEEDS_UNSPECIFIED = 0;
+  NEEDS_NONE = 1;
+  NEEDS_ACK = 2;
+  NEEDS_ANSWER = 3;
+}
+
+// RoomState describes the lifecycle state of a room.
+enum RoomState {
+  ROOM_STATE_UNSPECIFIED = 0;
+  ROOM_STATE_OPEN = 1;
+  ROOM_STATE_ARCHIVED = 2;
+}
+
+// WireCodecKind selects the canonical transport wire codec.
+enum WireCodecKind {
+  WIRE_CODEC_KIND_UNSPECIFIED = 0;
+  WIRE_CODEC_KIND_JSON_V1 = 1;
+  WIRE_CODEC_KIND_PROTOBUF_V2 = 2;
+}
+
+// FieldValue represents a typed protocol_fields value (string, int64, or bool).
+message FieldValue {
+  oneof value {
+    string string_value = 1;
+    int64 int_value = 2;
+    bool bool_value = 3;
+  }
+}
+
+// ProtocolRef pins the active signed protocol revision attached to an envelope or mutation.
+message ProtocolRef {
+  string id = 1;
+  uint64 sequence = 2;
+  string revision = 3;
+  string digest = 4;
+}
+
+// SessionAuth holds the Ed25519 signature proving session origin.
+message SessionAuth {
+  string id = 1;
+  bytes signature = 2;
+  string signature_b64 = 3;
+}
+
+// Envelope is the canonical immutable transport message.
+message Envelope {
+  string id = 1;
+  optional string room = 2;
+  string thread = 3;
+  string from = 4;
+  string to = 5;
+  string marker = 6;
+  string subject = 7;
+  string body = 8;
+  repeated string refs = 9;
+  optional string reply_to = 10;
+  Needs needs = 11;
+  string ts = 12;
+  int64 ts_unix_ns = 13;
+  optional double ttl = 14;
+  repeated string via = 15;
+  optional string v = 16;
+  optional ProtocolRef protocol = 17;
+  map<string, FieldValue> protocol_fields = 18;
+  optional SessionAuth session_auth = 19;
+}
+
+// SignedFrame wraps raw serialized Protobuf bytes with a verify-before-parse Ed25519 signature.
+// Signature is computed over (domain || 0x00 || payload).
+message SignedFrame {
+  uint32 wire_version = 1;
+  string domain = 2;
+  string key_id = 3;
+  bytes payload = 4;
+  bytes signature = 5;
+}
+
+// SealedFrame wraps binary X25519 + HKDF-SHA256 + AES-256-GCM sealed payload bytes without base64 overhead.
+message SealedFrame {
+  uint32 wire_version = 1;
+  string sender_curve_pub = 2;
+  bytes ciphertext = 3;
+}

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/version"
 )
 
 func buildFakeBinaryTarGz(t *testing.T, ver, goos string, healthy bool) []byte {
@@ -203,7 +204,7 @@ func TestEmbeddedKeyParsesCleanlyAndAutoDisabledInCI(t *testing.T) {
 }
 
 func TestUpdaterFailClosedSignatureChecksumDrainSwapAndRollback(t *testing.T) {
-	nextVer := "2.2.0"
+	nextVer := "2.3.0"
 	goodArchive := buildFakeBinaryTarGz(t, nextVer, runtime.GOOS, true)
 	fix := startMockGitHubReleases(t, nextVer, goodArchive)
 	work, targetBin, env := setupUpdaterTestEnv(t, nextVer)
@@ -312,7 +313,7 @@ func TestUpdaterFailClosedSignatureChecksumDrainSwapAndRollback(t *testing.T) {
 }
 
 func TestMCPUpdateCheckAndApply(t *testing.T) {
-	nextVer := "2.2.0"
+	nextVer := "2.3.0"
 	goodArchive := buildFakeBinaryTarGz(t, nextVer, runtime.GOOS, true)
 	fix := startMockGitHubReleases(t, nextVer, goodArchive)
 	work, targetBin, env := setupUpdaterTestEnv(t, nextVer)
@@ -334,7 +335,7 @@ func TestMCPUpdateCheckAndApply(t *testing.T) {
 		t.Fatalf("MCPUpdateCheck #1 failed: %v", err)
 	}
 	chk1, ok := rawChk1.(*CheckResult)
-	if !ok || !chk1.UpdateAvailable || chk1.LatestVersion != nextVer || chk1.CurrentVersion != "2.1.0" || chk1.Policy != "notify" {
+	if !ok || !chk1.UpdateAvailable || chk1.LatestVersion != nextVer || chk1.CurrentVersion != version.Version || chk1.Policy != "notify" {
 		t.Fatalf("unexpected MCPUpdateCheck #1 result: %#v", rawChk1)
 	}
 

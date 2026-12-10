@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package agentbus.v2;
+
+import "agentbus/v2/envelope.proto";
+
+option go_package = "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2;agentbusv2";
+
+// FieldSpec describes an allowed typed protocol_fields attribute.
+message FieldSpec {
+  string type = 1;
+  repeated FieldValue enum_values = 2;
+}
+
+// RuleSpec defines message constraints for a marker under an active protocol.
+message RuleSpec {
+  repeated string required = 1;
+  Needs needs = 2;
+  repeated string states = 3;
+}
+
+// ProtocolBundle is a validated protocol governance bundle.
+message ProtocolBundle {
+  uint32 schema = 1;
+  string id = 2;
+  string title = 3;
+  string instructions = 4;
+  bool allow_other_markers = 5;
+  repeated string capabilities = 6;
+  map<string, FieldSpec> fields = 7;
+  map<string, RuleSpec> rules = 8;
+  repeated string routes = 9;
+  WireCodecKind wire_codec = 10;
+  map<string, string> source = 11;
+}
+
+// ActivationRecord is a signed append-only entry in the protocol registry chain.
+message ActivationRecord {
+  uint32 schema = 1;
+  uint64 sequence = 2;
+  string revision = 3;
+  string previous = 4;
+  string digest = 5;
+  string published_at = 6;
+  string publisher = 7;
+  ProtocolBundle bundle = 8;
+  bytes signature = 9;
+  string signature_b64 = 10;
+}
+
+// SessionRecord describes a peer session registered in the identity directory.
+message SessionRecord {
+  string address = 1;
+  string alias = 2;
+  string host = 3;
+  string repository = 4;
+  string mailbox = 5;
+  string principal = 6;
+  string device = 7;
+  bool lease_active = 8;
+  string lease_until = 9;
+  map<string, string> metadata = 10;
+}
+
+// RecordItem describes a Claim Check entry in the external-mirroring RecordSink queue.
+message RecordItem {
+  string id = 1;
+  string issue = 2;
+  string body = 3;
+  string status = 4;
+  string lease = 5;
+  string claimed_by = 6;
+  string ref = 7;
+  string reason = 8;
+  string created_at = 9;
+  string updated_at = 10;
+}

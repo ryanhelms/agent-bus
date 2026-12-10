@@ -23,10 +23,12 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/crypto"
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	"github.com/ryanhelms/agent-bus/internal/errors"
+	agentbusv2 "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2"
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/wire"
 )
 
 const PageSize = 200
@@ -40,6 +42,7 @@ type Options struct {
 	Directory       identity.Directory
 	Registry        map[string]any
 	ProtocolRuntime *protocol.Runtime
+	WireCodec       string
 	MaxPayloadBytes int
 	OnReady         func()
 }
@@ -68,6 +71,7 @@ type Authority struct {
 	protoRT   *protocol.Runtime
 	nonces    map[string]int64
 
+	publishMu   sync.Mutex
 	mu          sync.RWMutex
 	lastSeq     uint64
 	inboxes     map[string][]storedRow
@@ -207,19 +211,54 @@ func (a *Authority) replayStream(ctx context.Context) error {
 	return nil
 }
 
-func (a *Authority) publishEvent(ctx context.Context, evt map[string]any) (uint64, error) {
-	evt["v"] = 1
-	raw, err := json.Marshal(evt)
+func (a *Authority) activePublishCodec(ctx context.Context) wire.Codec {
+	if a.protoRT != nil {
+		switch strings.ToLower(strings.TrimSpace(a.protoRT.ActiveWireCodec(ctx))) {
+		case wire.CodecProtobufV2:
+			return wire.CodecTypes[wire.CodecProtobufV2]
+		case wire.CodecJSONV1:
+			return wire.CodecTypes[wire.CodecJSONV1]
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(a.opts.WireCodec)) {
+	case wire.CodecJSONV1:
+		return wire.CodecTypes[wire.CodecJSONV1]
+	default:
+		return wire.CodecTypes[wire.CodecProtobufV2]
+	}
+}
+
+func (a *Authority) publishEvent(ctx context.Context, ev *agentbusv2.BackboneEvent) (uint64, error) {
+	return a.publishTypedEvent(ctx, ev)
+}
+
+func (a *Authority) publishTypedEvent(ctx context.Context, ev *agentbusv2.BackboneEvent) (uint64, error) {
+	if ev == nil || ev.Body == nil {
+		return 0, errors.New("bad_event", "backbone event cannot be nil")
+	}
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
+
+	codec := a.activePublishCodec(ctx)
+	ev.V = codec.WireVersion()
+	raw, err := codec.MarshalBackboneEvent(ev)
 	if err != nil {
 		return 0, err
 	}
-	ack, err := a.js.JS.Publish(a.paths.Events, raw, nats.Context(ctx))
+	msg := &nats.Msg{
+		Subject: a.paths.Events,
+		Data:    raw,
+		Header: nats.Header{
+			wire.HeaderContentType: []string{codec.ContentType()},
+		},
+	}
+	ack, err := a.js.JS.PublishMsg(msg, nats.Context(ctx))
 	if err != nil {
 		return 0, errors.Wrap("nats_unavailable", "publish JetStream event", err)
 	}
 	a.mu.Lock()
 	if ack.Sequence > a.lastSeq {
-		a.applyEventLocked(ack.Sequence, raw)
+		a.applyTypedEventLocked(ack.Sequence, ev)
 		a.lastSeq = ack.Sequence
 	}
 	a.mu.Unlock()
@@ -227,99 +266,117 @@ func (a *Authority) publishEvent(ctx context.Context, evt map[string]any) (uint6
 }
 
 func (a *Authority) applyEventLocked(seq uint64, raw []byte) {
-	var evt map[string]any
-	if json.Unmarshal(raw, &evt) != nil {
+	codec := wire.Detect("", raw)
+	ev, err := codec.UnmarshalBackboneEvent(raw)
+	if err != nil || ev == nil {
 		return
 	}
-	kind, _ := evt["kind"].(string)
+	a.applyTypedEventLocked(seq, ev)
+}
+
+func (a *Authority) applyTypedEventLocked(seq uint64, ev *agentbusv2.BackboneEvent) {
+	if ev == nil || ev.Body == nil {
+		return
+	}
 	cursor := natsutil.CursorFor(seq)
 
-	switch kind {
-	case "create":
-		rBytes, _ := json.Marshal(evt["room"])
-		var rm adapters.Room
-		if json.Unmarshal(rBytes, &rm) == nil && rm.Name != "" {
-			if rm.Refs == nil {
-				rm.Refs = []string{}
-			}
-			a.rooms[rm.Name] = &roomEntry{
-				room: rm,
-				members: map[string]adapters.RoomMember{
-					rm.Owner: {Address: rm.Owner, Status: "member", At: rm.CreatedAt},
-				},
-			}
+	switch b := ev.Body.(type) {
+	case *agentbusv2.BackboneEvent_CreateRoom:
+		if b.CreateRoom == nil || b.CreateRoom.Room == nil {
+			return
 		}
-	case "update":
-		name, _ := evt["name"].(string)
-		ent := a.rooms[name]
+		rm := wire.RoomFromProto(b.CreateRoom.Room)
+		if rm.Name == "" {
+			return
+		}
+		if rm.ID == "" {
+			rm.ID = rm.Name
+		}
+		if rm.Address == "" {
+			rm.Address = fmt.Sprintf("nats:%s/%s", a.paths.Namespace, rm.Name)
+		}
+		if rm.Refs == nil {
+			rm.Refs = []string{}
+		}
+		a.rooms[rm.Name] = &roomEntry{
+			room: rm,
+			members: map[string]adapters.RoomMember{
+				rm.Owner: {Address: rm.Owner, Status: "member", At: rm.CreatedAt},
+			},
+		}
+
+	case *agentbusv2.BackboneEvent_UpdateRoom:
+		if b.UpdateRoom == nil || b.UpdateRoom.Changes == nil {
+			return
+		}
+		ent := a.rooms[b.UpdateRoom.Name]
 		if ent == nil {
 			return
 		}
-		if changes, ok := evt["changes"].(map[string]any); ok {
-			if p, ok := changes["purpose"].(string); ok {
-				ent.room.Purpose = p
-			}
-			if sub, has := changes["subject"]; has {
-				if sub == nil {
-					ent.room.Subject = nil
-				} else if ss, ok := sub.(string); ok {
-					ent.room.Subject = &ss
-				}
-			}
-			if refsRaw, has := changes["refs"].([]any); has {
-				refs := make([]string, 0, len(refsRaw))
-				for _, r := range refsRaw {
-					if rs, ok := r.(string); ok {
-						refs = append(refs, rs)
-					}
-				}
-				ent.room.Refs = refs
-			}
+		ch := b.UpdateRoom.Changes
+		if ch.Purpose != nil {
+			ent.room.Purpose = *ch.Purpose
 		}
-	case "members":
-		name, _ := evt["name"].(string)
-		ent := a.rooms[name]
+		if ch.ClearSubject {
+			ent.room.Subject = nil
+		} else if ch.Subject != nil {
+			ss := *ch.Subject
+			ent.room.Subject = &ss
+		}
+		if ch.ReplaceRefs || len(ch.Refs) > 0 {
+			refs := []string{}
+			if len(ch.Refs) > 0 {
+				refs = slices.Clone(ch.Refs)
+			}
+			ent.room.Refs = refs
+		}
+
+	case *agentbusv2.BackboneEvent_Members:
+		if b.Members == nil {
+			return
+		}
+		ent := a.rooms[b.Members.Name]
 		if ent == nil {
 			return
 		}
-		if changes, ok := evt["changes"].([]any); ok {
-			for _, item := range changes {
-				pair, ok := item.([]any)
-				if !ok || len(pair) < 2 {
-					continue
-				}
-				addr, _ := pair[0].(string)
-				st, _ := pair[1].(string)
-				if addr != "" && st != "" {
-					ent.members[addr] = adapters.RoomMember{Address: addr, Status: st}
-				}
+		for _, ch := range b.Members.Changes {
+			if ch == nil || ch.Address == "" || ch.Status == "" {
+				continue
 			}
+			ent.members[ch.Address] = adapters.RoomMember{Address: ch.Address, Status: ch.Status}
 		}
-	case "archive":
-		name, _ := evt["name"].(string)
-		at, _ := evt["at"].(string)
-		if ent := a.rooms[name]; ent != nil {
+
+	case *agentbusv2.BackboneEvent_ArchiveRoom:
+		if b.ArchiveRoom == nil {
+			return
+		}
+		if ent := a.rooms[b.ArchiveRoom.Name]; ent != nil {
 			ent.room.State = "archived"
-			if at != "" {
+			if b.ArchiveRoom.At != "" {
+				at := b.ArchiveRoom.At
 				ent.room.ArchivedAt = &at
 			}
 		}
-	case "binding":
-		ep, _ := evt["endpoint"].(string)
-		pr, _ := evt["principal"].(string)
-		if ep != "" && pr != "" {
-			a.bindings[ep] = pr
+
+	case *agentbusv2.BackboneEvent_Binding:
+		if b.Binding == nil {
+			return
 		}
-	case "protocol":
-		if refMap, ok := evt["ref"].(map[string]any); ok {
-			if rev, ok := refMap["revision"].(string); ok {
-				a.lastProtoID = rev
-			}
+		if b.Binding.Endpoint != "" && b.Binding.Principal != "" {
+			a.bindings[b.Binding.Endpoint] = b.Binding.Principal
 		}
-	case "post":
-		eBytes, _ := json.Marshal(evt["envelope"])
-		var env envelope.Envelope
-		if json.Unmarshal(eBytes, &env) != nil {
+
+	case *agentbusv2.BackboneEvent_ProtocolBarrier:
+		if b.ProtocolBarrier != nil && b.ProtocolBarrier.Ref != nil && b.ProtocolBarrier.Ref.Revision != "" {
+			a.lastProtoID = b.ProtocolBarrier.Ref.Revision
+		}
+
+	case *agentbusv2.BackboneEvent_Post:
+		if b.Post == nil || b.Post.Envelope == nil {
+			return
+		}
+		env := wire.EnvelopeFromProto(b.Post.Envelope)
+		if env == nil || env.ID == "" {
 			return
 		}
 		if env.Refs == nil {
@@ -332,13 +389,11 @@ func (a *Authority) applyEventLocked(seq uint64, raw []byte) {
 			return
 		}
 		a.seenIDs[env.ID] = struct{}{}
-		row := storedRow{seq: seq, cursor: cursor, envelope: &env}
+		row := storedRow{seq: seq, cursor: cursor, envelope: env}
 		a.outboxes[env.From] = append(a.outboxes[env.From], row)
-		if tgts, ok := evt["targets"].([]any); ok {
-			for _, t := range tgts {
-				if ts, ok := t.(string); ok && ts != "" {
-					a.inboxes[ts] = append(a.inboxes[ts], storedRow{seq: seq, cursor: cursor, envelope: env.Clone()})
-				}
+		for _, ts := range b.Post.Targets {
+			if ts != "" {
+				a.inboxes[ts] = append(a.inboxes[ts], storedRow{seq: seq, cursor: cursor, envelope: env.Clone()})
 			}
 		}
 	}
@@ -418,13 +473,83 @@ func (a *Authority) handleRPCMsg(ctx context.Context, msg *nats.Msg) {
 	if msg.Reply == "" {
 		return
 	}
+	reqCodec := wire.Detect(msg.Header.Get(wire.HeaderContentType), msg.Data)
+	respCodec := wire.Negotiate(msg.Header.Get(wire.HeaderAccept), reqCodec.Name())
+
 	actorTok := strings.TrimPrefix(msg.Subject, a.paths.RPC)
 	actor, okTok := natsutil.TokenAgent(actorTok)
 	if !okTok {
-		a.sendReply(msg.Reply, "", map[string]any{"v": 1, "error": map[string]any{"code": "bad_address", "message": "invalid actor token"}})
+		a.sendErrorReply(msg.Reply, "", respCodec, "bad_address", "invalid actor token")
 		return
 	}
 
+	if reqCodec.Name() == wire.CodecProtobufV2 {
+		a.handleProtoRPC(ctx, msg, actor, reqCodec, respCodec)
+		return
+	}
+	a.handleJSONRPC(ctx, msg, actor, reqCodec, respCodec)
+}
+
+func (a *Authority) handleProtoRPC(ctx context.Context, msg *nats.Msg, actor string, reqCodec, respCodec wire.Codec) {
+	pbReq, err := reqCodec.UnmarshalRPCRequest(msg.Data)
+	if err != nil {
+		a.sendErrorReply(msg.Reply, "", respCodec, "usage", "malformed NATS RPC protobuf")
+		return
+	}
+	op := resolveProtoRPCOp(pbReq)
+
+	endpoint := actor
+	if pbReq.ResponseKey != "" {
+		if err := crypto.ValidateCurvePublicKey(pbReq.ResponseKey); err != nil {
+			a.sendErrorReply(msg.Reply, "", respCodec, "bad_response_key", "Invalid NATS session response key")
+			return
+		}
+		if a.dir != nil && pbReq.Proof != nil {
+			proofMap, pErr := sessionProofToMap(pbReq.Proof)
+			if pErr != nil {
+				a.sendErrorReply(msg.Reply, pbReq.ResponseKey, respCodec, "identity", "NATS session proof verification failed")
+				return
+			}
+			verifyInput := canonicalInputFromProtoRequest(pbReq)
+			ok, err := identity.VerifyBusOperation(ctx, a.dir, a.registry, actor, pbReq.Endpoint, op, map[string]any{
+				"input":        verifyInput,
+				"reply":        msg.Reply,
+				"response_key": pbReq.ResponseKey,
+			}, proofMap)
+			if err != nil || !ok {
+				a.sendErrorReply(msg.Reply, pbReq.ResponseKey, respCodec, "identity", "NATS session proof verification failed")
+				return
+			}
+		}
+		if pbReq.Endpoint != "" {
+			endpoint = pbReq.Endpoint
+		}
+	}
+
+	if isMutatingRPCOp(op) {
+		if err := a.checkReplayNonce(ctx, actor, op, pbReq.Nonce); err != nil {
+			be, _ := errors.AsBusError(err)
+			a.sendErrorReply(msg.Reply, pbReq.ResponseKey, respCodec, be.Code, be.Message)
+			return
+		}
+	}
+
+	if err := a.ensurePrincipalBinding(ctx, actor, endpoint); err != nil {
+		code, msgText := classifyRPCError(err)
+		a.sendErrorReply(msg.Reply, pbReq.ResponseKey, respCodec, code, msgText)
+		return
+	}
+
+	resp, err := a.dispatchProto(ctx, endpoint, op, pbReq)
+	if err != nil {
+		code, msgText := classifyRPCError(err)
+		a.sendErrorReply(msg.Reply, pbReq.ResponseKey, respCodec, code, msgText)
+		return
+	}
+	a.sendTypedReply(msg.Reply, pbReq.ResponseKey, respCodec, resp)
+}
+
+func (a *Authority) handleJSONRPC(ctx context.Context, msg *nats.Msg, actor string, reqCodec, respCodec wire.Codec) {
 	var req struct {
 		V           int            `json:"v"`
 		Op          string         `json:"op"`
@@ -435,14 +560,14 @@ func (a *Authority) handleRPCMsg(ctx context.Context, msg *nats.Msg) {
 		Proof       map[string]any `json:"proof"`
 	}
 	if err := json.Unmarshal(msg.Data, &req); err != nil {
-		a.sendReply(msg.Reply, "", map[string]any{"v": 1, "error": map[string]any{"code": "usage", "message": "malformed NATS RPC JSON"}})
+		a.sendErrorReply(msg.Reply, "", respCodec, "usage", "malformed NATS RPC JSON")
 		return
 	}
 
 	endpoint := actor
 	if req.ResponseKey != "" {
 		if err := crypto.ValidateCurvePublicKey(req.ResponseKey); err != nil {
-			a.sendReply(msg.Reply, "", map[string]any{"v": 1, "error": map[string]any{"code": "bad_response_key", "message": "Invalid NATS session response key"}})
+			a.sendErrorReply(msg.Reply, "", respCodec, "bad_response_key", "Invalid NATS session response key")
 			return
 		}
 		if a.dir != nil && req.Proof != nil {
@@ -452,7 +577,7 @@ func (a *Authority) handleRPCMsg(ctx context.Context, msg *nats.Msg) {
 				"response_key": req.ResponseKey,
 			}, req.Proof)
 			if err != nil || !ok {
-				a.sendReply(msg.Reply, req.ResponseKey, map[string]any{"v": 1, "error": map[string]any{"code": "identity", "message": "NATS session proof verification failed"}})
+				a.sendErrorReply(msg.Reply, req.ResponseKey, respCodec, "identity", "NATS session proof verification failed")
 				return
 			}
 		}
@@ -461,45 +586,37 @@ func (a *Authority) handleRPCMsg(ctx context.Context, msg *nats.Msg) {
 		}
 	}
 
-	if req.Op != "health" && req.Op != "history" && req.Op != "tail" && req.Op != "lookup" && req.Op != "list" && req.Op != "members" {
+	if isMutatingRPCOp(req.Op) {
 		if err := a.checkReplayNonce(ctx, actor, req.Op, req.Nonce); err != nil {
 			be, _ := errors.AsBusError(err)
-			a.sendReply(msg.Reply, req.ResponseKey, map[string]any{"v": 1, "error": map[string]any{"code": be.Code, "message": be.Message}})
+			a.sendErrorReply(msg.Reply, req.ResponseKey, respCodec, be.Code, be.Message)
 			return
 		}
 	}
 
-	if endpoint != actor {
-		a.mu.RLock()
-		owner := a.bindings[endpoint]
-		a.mu.RUnlock()
-		if owner != "" && owner != actor {
-			a.sendReply(msg.Reply, req.ResponseKey, map[string]any{"v": 1, "error": map[string]any{"code": "identity", "message": "Session endpoint belongs to a different broker principal"}})
-			return
-		}
-		if owner == "" {
-			if _, bErr := a.publishEvent(ctx, map[string]any{
-				"kind":      "binding",
-				"endpoint":  endpoint,
-				"principal": actor,
-			}); bErr != nil {
-				meta := errors.Classify(bErr)
-				a.sendReply(msg.Reply, req.ResponseKey, map[string]any{"v": 1, "error": map[string]any{"code": meta.Code, "message": secrets.ScrubText(bErr.Error())}})
+	if err := a.ensurePrincipalBinding(ctx, actor, endpoint); err != nil {
+		code, msgText := classifyRPCError(err)
+		a.sendErrorReply(msg.Reply, req.ResponseKey, respCodec, code, msgText)
+		return
+	}
+
+	if respCodec.Name() == wire.CodecProtobufV2 {
+		if pbReq, err := reqCodec.UnmarshalRPCRequest(msg.Data); err == nil {
+			op := resolveProtoRPCOp(pbReq)
+			resp, dErr := a.dispatchProto(ctx, endpoint, op, pbReq)
+			if dErr != nil {
+				code, msgText := classifyRPCError(dErr)
+				a.sendErrorReply(msg.Reply, req.ResponseKey, respCodec, code, msgText)
 				return
 			}
+			a.sendTypedReply(msg.Reply, req.ResponseKey, respCodec, resp)
+			return
 		}
 	}
 
 	res, err := a.dispatch(ctx, endpoint, req.Op, req.Input)
 	if err != nil {
-		meta := errors.Classify(err)
-		code := meta.Code
-		msgText := err.Error()
-		if be, ok := errors.AsBusError(err); ok {
-			code = be.Code
-			msgText = be.Message
-		}
-		msgText = secrets.ScrubText(msgText)
+		code, msgText := classifyRPCError(err)
 		a.sendReply(msg.Reply, req.ResponseKey, map[string]any{
 			"v": 1,
 			"error": map[string]any{
@@ -515,6 +632,119 @@ func (a *Authority) handleRPCMsg(ctx context.Context, msg *nats.Msg) {
 	})
 }
 
+func isMutatingRPCOp(op string) bool {
+	return op != "health" && op != "history" && op != "tail" && op != "lookup" && op != "list" && op != "members"
+}
+
+func classifyRPCError(err error) (string, string) {
+	meta := errors.Classify(err)
+	code := meta.Code
+	msgText := err.Error()
+	if be, ok := errors.AsBusError(err); ok {
+		code = be.Code
+		msgText = be.Message
+	}
+	return code, secrets.ScrubText(msgText)
+}
+
+func (a *Authority) ensurePrincipalBinding(ctx context.Context, actor, endpoint string) error {
+	if endpoint == actor {
+		return nil
+	}
+	a.mu.RLock()
+	owner := a.bindings[endpoint]
+	a.mu.RUnlock()
+	if owner != "" && owner != actor {
+		return errors.New("identity", "Session endpoint belongs to a different broker principal")
+	}
+	if owner == "" {
+		if _, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+			Body: &agentbusv2.BackboneEvent_Binding{
+				Binding: &agentbusv2.BindingEvent{
+					Endpoint:  endpoint,
+					Principal: actor,
+				},
+			},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *Authority) sendErrorReply(replySubj, responseKey string, respCodec wire.Codec, code, message string) {
+	if respCodec != nil && respCodec.Name() == wire.CodecProtobufV2 {
+		a.sendTypedReply(replySubj, responseKey, respCodec, &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Error: &agentbusv2.BusError{
+				Code:    code,
+				Message: message,
+			},
+		})
+		return
+	}
+	a.sendReply(replySubj, responseKey, map[string]any{
+		"v": 1,
+		"error": map[string]any{
+			"code":    code,
+			"message": message,
+		},
+	})
+}
+
+func (a *Authority) sendTypedReply(replySubj, responseKey string, respCodec wire.Codec, resp *agentbusv2.AuthorityRPCResponse) {
+	if a.js.Conn.IsClosed() || resp == nil {
+		return
+	}
+	if respCodec == nil {
+		respCodec = wire.CodecTypes[wire.CodecProtobufV2]
+	}
+	resp.WireVersion = respCodec.WireVersion()
+	innerBytes, err := respCodec.MarshalRPCResponse(resp)
+	if err != nil {
+		return
+	}
+	outBytes := innerBytes
+	if responseKey != "" {
+		sf, sealErr := wire.SealFrame(a.curve, responseKey, innerBytes)
+		if sealErr != nil {
+			fallback := &agentbusv2.AuthorityRPCResponse{
+				WireVersion: respCodec.WireVersion(),
+				Error: &agentbusv2.BusError{
+					Code:    "bad_response_key",
+					Message: "Invalid NATS session response key",
+				},
+			}
+			if fbBytes, mErr := respCodec.MarshalRPCResponse(fallback); mErr == nil {
+				_ = a.js.Conn.PublishMsg(&nats.Msg{
+					Subject: replySubj,
+					Data:    fbBytes,
+					Header: nats.Header{
+						wire.HeaderContentType: []string{respCodec.ContentType()},
+					},
+				})
+			}
+			return
+		}
+		sf.WireVersion = respCodec.WireVersion()
+		outer := &agentbusv2.AuthorityRPCResponse{
+			WireVersion: respCodec.WireVersion(),
+			Sealed:      sf,
+		}
+		outBytes, err = respCodec.MarshalRPCResponse(outer)
+		if err != nil {
+			return
+		}
+	}
+	_ = a.js.Conn.PublishMsg(&nats.Msg{
+		Subject: replySubj,
+		Data:    outBytes,
+		Header: nats.Header{
+			wire.HeaderContentType: []string{respCodec.ContentType()},
+		},
+	})
+}
+
 func (a *Authority) sendReply(replySubj, responseKey string, payload map[string]any) {
 	if a.js.Conn.IsClosed() {
 		return
@@ -523,6 +753,9 @@ func (a *Authority) sendReply(replySubj, responseKey string, payload map[string]
 	if err != nil {
 		return
 	}
+	jsonHeader := nats.Header{
+		wire.HeaderContentType: []string{wire.ContentTypeJSONV1},
+	}
 	if responseKey != "" {
 		sealed, sealErr := crypto.CurveSeal(a.curve, raw, responseKey)
 		if sealErr != nil {
@@ -530,18 +763,324 @@ func (a *Authority) sendReply(replySubj, responseKey string, payload map[string]
 				"v":     1,
 				"error": map[string]any{"code": "bad_response_key", "message": "Invalid NATS session response key"},
 			})
-			_ = a.js.Conn.Publish(replySubj, fallback)
+			_ = a.js.Conn.PublishMsg(&nats.Msg{Subject: replySubj, Data: fallback, Header: jsonHeader})
 			return
 		}
-		envelope, _ := json.Marshal(map[string]any{
+		env, _ := json.Marshal(map[string]any{
 			"v":            1,
 			"response_key": a.curvePub,
 			"sealed":       base64.StdEncoding.EncodeToString(sealed),
 		})
-		_ = a.js.Conn.Publish(replySubj, envelope)
+		_ = a.js.Conn.PublishMsg(&nats.Msg{Subject: replySubj, Data: env, Header: jsonHeader})
 		return
 	}
-	_ = a.js.Conn.Publish(replySubj, raw)
+	_ = a.js.Conn.PublishMsg(&nats.Msg{Subject: replySubj, Data: raw, Header: jsonHeader})
+}
+
+func (a *Authority) dispatchProto(ctx context.Context, actor, op string, req *agentbusv2.AuthorityRPCRequest) (*agentbusv2.AuthorityRPCResponse, error) {
+	switch op {
+	case "health":
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_Health{
+				Health: &agentbusv2.HealthResponse{
+					Ok:              true,
+					Namespace:       a.paths.Namespace,
+					WireCodecs:      []string{wire.CodecJSONV1, wire.CodecProtobufV2},
+					ActiveWireCodec: a.activePublishCodec(ctx).Name(),
+				},
+			},
+		}, nil
+
+	case "tail":
+		a.mu.RLock()
+		cur := natsutil.CursorFor(a.lastSeq)
+		a.mu.RUnlock()
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_Tail{
+				Tail: &agentbusv2.TailResponse{Cursor: cur},
+			},
+		}, nil
+
+	case "history":
+		h := req.GetHistory()
+		var address, box, since, thread string
+		var limit int
+		var room *string
+		if h != nil {
+			address = h.Address
+			box = h.Box
+			since = h.Since
+			limit = int(h.Limit)
+			thread = h.Thread
+			room = h.Room
+		}
+		rows, more, nextCursor, err := a.execHistory(actor, address, box, since, limit, thread, room)
+		if err != nil {
+			return nil, err
+		}
+		pbRows := make([]*agentbusv2.HistoryRow, 0, len(rows))
+		for _, r := range rows {
+			pbRows = append(pbRows, &agentbusv2.HistoryRow{
+				Seq:      r.seq,
+				Cursor:   r.cursor,
+				Envelope: wire.EnvelopeToProto(r.envelope),
+			})
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_History{
+				History: &agentbusv2.HistoryResponse{
+					Rows:       pbRows,
+					NextCursor: nextCursor,
+					HasMore:    more,
+				},
+			},
+		}, nil
+
+	case "send":
+		s := req.GetSend()
+		if s == nil || s.Envelope == nil {
+			return nil, errors.New("invalid_envelope", "malformed envelope")
+		}
+		env := wire.EnvelopeFromProto(s.Envelope)
+		if env == nil {
+			return nil, errors.New("invalid_envelope", "malformed envelope")
+		}
+		hasRecips := len(s.Recipients) > 0
+		recips := slices.Clone(s.Recipients)
+		rcp, seq, cursor, err := a.execSend(ctx, actor, *env, recips, hasRecips, s.System)
+		if err != nil {
+			return nil, err
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_Send{
+				Send: &agentbusv2.SendResponse{
+					Id:        rcp.ID,
+					Seq:       seq,
+					Cursor:    cursor,
+					Delivered: rcp.Delivered,
+					Duplicate: rcp.Duplicate,
+					Ref:       rcp.Ref,
+				},
+			},
+		}, nil
+
+	case "create":
+		cr := req.GetCreateRoom()
+		if cr == nil {
+			return nil, errors.New("bad_room_name", "invalid room name ")
+		}
+		res, err := a.execCreateRoom(ctx, actor, cr.Name, cr.Purpose, cr.Subject, cr.Private, cr.Refs)
+		if err != nil {
+			return nil, err
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_CreateRoom{
+				CreateRoom: &agentbusv2.CreateRoomResponse{
+					Room:    wire.RoomToProto(res.Room),
+					Created: res.Created,
+				},
+			},
+		}, nil
+
+	case "update":
+		upd := req.GetUpdateRoom()
+		if upd == nil {
+			return nil, errors.New("no_room", "no room ")
+		}
+		rm, err := a.execUpdateRoom(ctx, actor, upd.Name, upd.Purpose, upd.ClearSubject, upd.Subject, upd.ReplaceRefs, upd.Refs)
+		if err != nil {
+			return nil, err
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_UpdateRoom{
+				UpdateRoom: &agentbusv2.UpdateRoomResponse{
+					Room: wire.RoomToProto(rm),
+				},
+			},
+		}, nil
+
+	case "invite":
+		inv := req.GetInvite()
+		if inv == nil {
+			return nil, errors.New("no_room", "no room ")
+		}
+		outcomes, err := a.execInvite(ctx, actor, inv.Room, inv.Targets)
+		if err != nil {
+			return nil, err
+		}
+		pbInv := &agentbusv2.InviteResponse{Room: inv.Room}
+		for _, o := range outcomes {
+			if o.Status == "invited" {
+				pbInv.Invited = append(pbInv.Invited, o.Address)
+			} else {
+				pbInv.Failed = append(pbInv.Failed, &agentbusv2.InviteFailure{
+					Target: o.Address,
+					Reason: o.Status,
+				})
+			}
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result:      &agentbusv2.AuthorityRPCResponse_Invite{Invite: pbInv},
+		}, nil
+
+	case "join":
+		ra := req.GetJoinRoom()
+		roomName := ""
+		if ra != nil {
+			roomName = ra.Room
+		}
+		rm, err := a.execJoin(ctx, actor, roomName)
+		if err != nil {
+			return nil, err
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_JoinRoom{
+				JoinRoom: &agentbusv2.RoomActionResponse{
+					Room:   wire.RoomToProto(rm),
+					Status: "member",
+				},
+			},
+		}, nil
+
+	case "leave":
+		ra := req.GetLeaveRoom()
+		roomName := ""
+		if ra != nil {
+			roomName = ra.Room
+		}
+		rm, err := a.execLeave(ctx, actor, roomName)
+		if err != nil {
+			return nil, err
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_LeaveRoom{
+				LeaveRoom: &agentbusv2.RoomActionResponse{
+					Room:   wire.RoomToProto(rm),
+					Status: "left",
+				},
+			},
+		}, nil
+
+	case "archive":
+		ra := req.GetArchiveRoom()
+		roomName := ""
+		if ra != nil {
+			roomName = ra.Room
+		}
+		rm, err := a.execArchive(ctx, actor, roomName)
+		if err != nil {
+			return nil, err
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_ArchiveRoom{
+				ArchiveRoom: &agentbusv2.RoomActionResponse{
+					Room:   wire.RoomToProto(rm),
+					Status: "archived",
+				},
+			},
+		}, nil
+
+	case "members":
+		mr := req.GetMembers()
+		roomName := ""
+		if mr != nil {
+			roomName = mr.Room
+		}
+		members, err := a.execMembers(roomName)
+		if err != nil {
+			return nil, err
+		}
+		pbMembers := make([]*agentbusv2.RoomMember, 0, len(members))
+		for _, m := range members {
+			pbMembers = append(pbMembers, &agentbusv2.RoomMember{
+				Address: m.Address,
+				Status:  m.Status,
+				At:      m.At,
+			})
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_Members{
+				Members: &agentbusv2.MembersResponse{
+					Room:    roomName,
+					Members: pbMembers,
+				},
+			},
+		}, nil
+
+	case "lookup":
+		lk := req.GetLookup()
+		roomName := ""
+		if lk != nil {
+			roomName = lk.Name
+		}
+		rm := a.execLookup(actor, roomName)
+		if rm == nil {
+			return &agentbusv2.AuthorityRPCResponse{
+				WireVersion: 2,
+				Result: &agentbusv2.AuthorityRPCResponse_Lookup{
+					Lookup: &agentbusv2.LookupResponse{Found: false},
+				},
+			}, nil
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_Lookup{
+				Lookup: &agentbusv2.LookupResponse{
+					Room:  wire.RoomToProto(*rm),
+					Found: true,
+				},
+			},
+		}, nil
+
+	case "list":
+		lr := req.GetListRooms()
+		state := ""
+		if lr != nil {
+			state = lr.State
+		}
+		rooms := a.execList(actor, state)
+		pbRooms := make([]*agentbusv2.Room, 0, len(rooms))
+		for _, rm := range rooms {
+			pbRooms = append(pbRooms, wire.RoomToProto(rm))
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_ListRooms{
+				ListRooms: &agentbusv2.ListRoomsResponse{Rooms: pbRooms},
+			},
+		}, nil
+
+	case "protocol_barrier":
+		rev, seq, activeCodec, err := a.execProtocolBarrier(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &agentbusv2.AuthorityRPCResponse{
+			WireVersion: 2,
+			Result: &agentbusv2.AuthorityRPCResponse_ProtocolBarrier{
+				ProtocolBarrier: &agentbusv2.ProtocolBarrierResponse{
+					Ok:              true,
+					Revision:        rev,
+					Sequence:        uint64(seq),
+					ActiveWireCodec: activeCodec,
+				},
+			},
+		}, nil
+
+	default:
+		return nil, errors.New("usage", fmt.Sprintf("unknown authority RPC op %q", op))
+	}
 }
 
 func (a *Authority) dispatch(ctx context.Context, actor, op string, input map[string]any) (any, error) {
@@ -550,7 +1089,12 @@ func (a *Authority) dispatch(ctx context.Context, actor, op string, input map[st
 	}
 	switch op {
 	case "health":
-		return map[string]any{"ok": true, "namespace": a.paths.Namespace}, nil
+		return map[string]any{
+			"ok":                true,
+			"namespace":         a.paths.Namespace,
+			"wire_codecs":       []string{wire.CodecJSONV1, wire.CodecProtobufV2},
+			"active_wire_codec": a.activePublishCodec(ctx).Name(),
+		}, nil
 	case "tail":
 		a.mu.RLock()
 		cur := natsutil.CursorFor(a.lastSeq)
@@ -585,61 +1129,71 @@ func (a *Authority) dispatch(ctx context.Context, actor, op string, input map[st
 	}
 }
 
-func (a *Authority) opProtocolBarrier(ctx context.Context) (any, error) {
+func (a *Authority) execProtocolBarrier(ctx context.Context) (string, int, string, error) {
 	if a.protoRT == nil {
-		return map[string]any{"ok": true}, nil
+		return "", 0, a.activePublishCodec(ctx).Name(), nil
 	}
 	head, err := a.protoRT.Reload(ctx)
 	if err != nil {
-		return nil, err
+		return "", 0, "", err
 	}
 	a.mu.RLock()
 	prev := a.lastProtoID
 	a.mu.RUnlock()
 	if head.Sequence > 0 && prev != head.Revision {
-		_, err := a.publishEvent(ctx, map[string]any{
-			"kind":     "protocol",
-			"previous": prev,
-			"ref": map[string]any{
-				"id":       head.Bundle.ID,
-				"sequence": head.Sequence,
-				"revision": head.Revision,
-				"digest":   head.Digest,
+		_, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+			Body: &agentbusv2.BackboneEvent_ProtocolBarrier{
+				ProtocolBarrier: &agentbusv2.ProtocolBarrierEvent{
+					Previous: prev,
+					Ref: &agentbusv2.ProtocolRef{
+						Id:       head.Bundle.ID,
+						Sequence: uint64(head.Sequence),
+						Revision: head.Revision,
+						Digest:   head.Digest,
+					},
+				},
 			},
 		})
 		if err != nil {
-			return nil, err
+			return "", 0, "", err
 		}
 	}
+	return head.Revision, head.Sequence, a.activePublishCodec(ctx).Name(), nil
+}
+
+func (a *Authority) opProtocolBarrier(ctx context.Context) (any, error) {
+	rev, seq, activeCodec, err := a.execProtocolBarrier(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if a.protoRT == nil {
+		return map[string]any{
+			"ok":                true,
+			"active_wire_codec": activeCodec,
+		}, nil
+	}
 	return map[string]any{
-		"ok":       true,
-		"revision": head.Revision,
-		"sequence": head.Sequence,
+		"ok":                true,
+		"revision":          rev,
+		"sequence":          seq,
+		"active_wire_codec": activeCodec,
 	}, nil
 }
 
-func (a *Authority) opHistory(actor string, input map[string]any) (any, error) {
-	if addr, ok := input["address"].(string); ok && addr != "" && addr != actor {
-		return nil, errors.New("forbidden", "a connection can read only its own mailbox")
+func (a *Authority) execHistory(actor, address, box, sinceStr string, limit int, threadFilter string, roomFilter *string) ([]storedRow, bool, string, error) {
+	if address != "" && address != actor {
+		return nil, false, "", errors.New("forbidden", "a connection can read only its own mailbox")
 	}
-	box, _ := input["box"].(string)
 	since := uint64(0)
-	if s, ok := input["since"].(string); ok && s != "" {
-		n, ok := natsutil.ParseCursor(s)
+	if sinceStr != "" {
+		n, ok := natsutil.ParseCursor(sinceStr)
 		if !ok {
-			return nil, errors.New("bad_cursor", "invalid history cursor")
+			return nil, false, "", errors.New("bad_cursor", "invalid history cursor")
 		}
 		since = n
 	}
-	limit := PageSize
-	if lv, ok := input["limit"].(float64); ok && int(lv) > 0 && int(lv) < limit {
-		limit = int(lv)
-	}
-	threadFilter, _ := input["thread"].(string)
-	var roomFilter *string
-	if r, has := input["room"]; has && r != nil {
-		rs, _ := r.(string)
-		roomFilter = &rs
+	if limit <= 0 || limit > PageSize {
+		limit = PageSize
 	}
 
 	a.mu.RLock()
@@ -649,7 +1203,7 @@ func (a *Authority) opHistory(actor string, input map[string]any) (any, error) {
 	} else {
 		rows = a.inboxes[actor]
 	}
-	chosen := make([]map[string]any, 0, limit+1)
+	chosen := make([]storedRow, 0, limit+1)
 	for _, r := range rows {
 		if r.seq <= since {
 			continue
@@ -660,10 +1214,7 @@ func (a *Authority) opHistory(actor string, input map[string]any) (any, error) {
 		if roomFilter != nil && (r.envelope.Room == nil || *r.envelope.Room != *roomFilter) {
 			continue
 		}
-		chosen = append(chosen, map[string]any{
-			"cursor":   r.cursor,
-			"envelope": r.envelope,
-		})
+		chosen = append(chosen, r)
 		if len(chosen) > limit {
 			break
 		}
@@ -674,18 +1225,42 @@ func (a *Authority) opHistory(actor string, input map[string]any) (any, error) {
 	if more {
 		chosen = chosen[:limit]
 	}
+	nextCursor := ""
+	if len(chosen) > 0 {
+		nextCursor = chosen[len(chosen)-1].cursor
+	}
+	return chosen, more, nextCursor, nil
+}
+
+func (a *Authority) opHistory(actor string, input map[string]any) (any, error) {
+	addr, _ := input["address"].(string)
+	box, _ := input["box"].(string)
+	sinceStr, _ := input["since"].(string)
+	limit := PageSize
+	if lv, ok := input["limit"].(float64); ok && int(lv) > 0 && int(lv) < limit {
+		limit = int(lv)
+	}
+	threadFilter, _ := input["thread"].(string)
+	var roomFilter *string
+	if r, has := input["room"]; has && r != nil {
+		rs, _ := r.(string)
+		roomFilter = &rs
+	}
+	rows, more, _, err := a.execHistory(actor, addr, box, sinceStr, limit, threadFilter, roomFilter)
+	if err != nil {
+		return nil, err
+	}
+	chosen := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		chosen = append(chosen, map[string]any{
+			"cursor":   r.cursor,
+			"envelope": r.envelope,
+		})
+	}
 	return map[string]any{"messages": chosen, "more": more}, nil
 }
 
-func (a *Authority) opSend(ctx context.Context, actor string, input map[string]any) (any, error) {
-	envBytes, err := json.Marshal(input["envelope"])
-	if err != nil {
-		return nil, errors.New("invalid_envelope", "malformed envelope")
-	}
-	var env envelope.Envelope
-	if err := json.Unmarshal(envBytes, &env); err != nil {
-		return nil, errors.New("invalid_envelope", "malformed envelope JSON")
-	}
+func (a *Authority) execSend(ctx context.Context, actor string, env envelope.Envelope, recipients []string, hasRecipients, system bool) (adapters.SendReceipt, uint64, string, error) {
 	if env.Refs == nil {
 		env.Refs = []string{}
 	}
@@ -693,26 +1268,25 @@ func (a *Authority) opSend(ctx context.Context, actor string, input map[string]a
 		env.Via = []string{}
 	}
 	if err := envelope.Validate(&env); err != nil {
-		return nil, err
+		return adapters.SendReceipt{}, 0, "", err
 	}
 	if env.From != actor {
-		return nil, errors.New("identity", fmt.Sprintf("connection is bound to %s, not %s", actor, env.From))
+		return adapters.SendReceipt{}, 0, "", errors.New("identity", fmt.Sprintf("connection is bound to %s, not %s", actor, env.From))
 	}
 	if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body}); len(hits) > 0 {
-		return nil, errors.New("secret_detected", "message blocked: secret pattern "+hits[0].Rule)
+		return adapters.SendReceipt{}, 0, "", errors.New("secret_detected", "message blocked: secret pattern "+hits[0].Rule)
 	}
 	if a.protoRT != nil {
 		if _, err := a.protoRT.Accept(ctx, &env); err != nil {
-			return nil, err
+			return adapters.SendReceipt{}, 0, "", err
 		}
 	}
 
-	system, _ := input["system"].(bool)
 	var targets []string
-	if recipsRaw, hasRecips := input["recipients"].([]any); hasRecips {
-		targets = []string{}
-		for _, r := range recipsRaw {
-			if rs, ok := r.(string); ok && rs != "" {
+	if hasRecipients {
+		targets = make([]string, 0, len(recipients))
+		for _, rs := range recipients {
+			if rs != "" {
 				targets = append(targets, rs)
 			}
 		}
@@ -725,16 +1299,16 @@ func (a *Authority) opSend(ctx context.Context, actor string, input map[string]a
 		ent := a.rooms[*env.Room]
 		if ent == nil {
 			a.mu.RUnlock()
-			return nil, errors.New("no_room", "no room "+*env.Room)
+			return adapters.SendReceipt{}, 0, "", errors.New("no_room", "no room "+*env.Room)
 		}
 		if !system {
 			if ent.room.State != "open" {
 				a.mu.RUnlock()
-				return nil, errors.New("room_archived", "the room is archived")
+				return adapters.SendReceipt{}, 0, "", errors.New("room_archived", "the room is archived")
 			}
 			if ent.members[actor].Status != "member" {
 				a.mu.RUnlock()
-				return nil, errors.New("not_member", "sender is not a room member")
+				return adapters.SendReceipt{}, 0, "", errors.New("not_member", "sender is not a room member")
 			}
 		}
 		for _, t := range targets {
@@ -742,24 +1316,33 @@ func (a *Authority) opSend(ctx context.Context, actor string, input map[string]a
 			isInvite := system && env.Marker == "INVITE" && st == "invited"
 			if (env.To != ent.room.Name && t != env.To) || (st != "member" && !isInvite) {
 				a.mu.RUnlock()
-				return nil, errors.New("not_member", "a recipient is not eligible for this room")
+				return adapters.SendReceipt{}, 0, "", errors.New("not_member", "a recipient is not eligible for this room")
 			}
 		}
 	}
 	_, duplicate := a.seenIDs[env.ID]
 	a.mu.RUnlock()
 
+	var seq uint64
+	var cursor string
 	if !duplicate {
 		if !slices.Contains(env.Via, "nats") {
 			env.Via = append(env.Via, "nats")
 		}
-		if _, err := a.publishEvent(ctx, map[string]any{
-			"kind":     "post",
-			"envelope": &env,
-			"targets":  targets,
-		}); err != nil {
-			return nil, err
+		var err error
+		seq, err = a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+			Ts: env.TS,
+			Body: &agentbusv2.BackboneEvent_Post{
+				Post: &agentbusv2.PostEvent{
+					Envelope: wire.EnvelopeToProto(&env),
+					Targets:  slices.Clone(targets),
+				},
+			},
+		})
+		if err != nil {
+			return adapters.SendReceipt{}, 0, "", err
 		}
+		cursor = natsutil.CursorFor(seq)
 		a.mu.RLock()
 		wakeSet := map[string]struct{}{}
 		for _, t := range targets {
@@ -782,25 +1365,43 @@ func (a *Authority) opSend(ctx context.Context, actor string, input map[string]a
 		Ref:       fmt.Sprintf("nats:%s/%s", a.paths.Namespace, env.ID),
 		Duplicate: duplicate,
 		Delivered: targets,
-	}, nil
+	}, seq, cursor, nil
 }
 
-func (a *Authority) opCreateRoom(ctx context.Context, actor string, input map[string]any) (any, error) {
-	name, _ := input["name"].(string)
-	if !envelope.RoomRe.MatchString(name) {
-		return nil, errors.New("bad_room_name", "invalid room name "+name)
+func (a *Authority) opSend(ctx context.Context, actor string, input map[string]any) (any, error) {
+	envBytes, err := json.Marshal(input["envelope"])
+	if err != nil {
+		return nil, errors.New("invalid_envelope", "malformed envelope")
 	}
-	var refs []string
-	if rawRefs, ok := input["refs"].([]any); ok {
-		for _, r := range rawRefs {
-			if rs, ok := r.(string); ok {
-				refs = append(refs, rs)
+	var env envelope.Envelope
+	if err := json.Unmarshal(envBytes, &env); err != nil {
+		return nil, errors.New("invalid_envelope", "malformed envelope JSON")
+	}
+	system, _ := input["system"].(bool)
+	var targets []string
+	recipsRaw, hasRecips := input["recipients"].([]any)
+	if hasRecips {
+		targets = make([]string, 0, len(recipsRaw))
+		for _, r := range recipsRaw {
+			if rs, ok := r.(string); ok && rs != "" {
+				targets = append(targets, rs)
 			}
 		}
 	}
+	rcp, _, _, err := a.execSend(ctx, actor, env, targets, hasRecips, system)
+	if err != nil {
+		return nil, err
+	}
+	return rcp, nil
+}
+
+func (a *Authority) execCreateRoom(ctx context.Context, actor, name, purpose string, subject *string, priv bool, refs []string) (adapters.CreateRoomResult, error) {
+	if !envelope.RoomRe.MatchString(name) {
+		return adapters.CreateRoomResult{}, errors.New("bad_room_name", "invalid room name "+name)
+	}
 	cleanRefs, err := envelope.ValidateRefs(refs)
 	if err != nil {
-		return nil, errors.New("bad_room_refs", "refs must be a list of links with no whitespace")
+		return adapters.CreateRoomResult{}, errors.New("bad_room_refs", "refs must be a list of links with no whitespace")
 	}
 
 	a.mu.RLock()
@@ -810,18 +1411,17 @@ func (a *Authority) opCreateRoom(ctx context.Context, actor string, input map[st
 		return adapters.CreateRoomResult{Room: ex.room, Created: false}, nil
 	}
 
-	purpose, _ := input["purpose"].(string)
-	var subject *string
-	if s, ok := input["subject"].(string); ok && s != "" {
-		subject = &s
+	var subPtr *string
+	if subject != nil && *subject != "" {
+		s := *subject
+		subPtr = &s
 	}
-	priv, _ := input["private"].(bool)
 	nowISO := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	rm := adapters.Room{
 		ID:        name,
 		Name:      name,
 		Purpose:   purpose,
-		Subject:   subject,
+		Subject:   subPtr,
 		Private:   priv,
 		Owner:     actor,
 		State:     "open",
@@ -829,13 +1429,36 @@ func (a *Authority) opCreateRoom(ctx context.Context, actor string, input map[st
 		Address:   fmt.Sprintf("nats:%s/%s", a.paths.Namespace, name),
 		Refs:      cleanRefs,
 	}
-	if _, err := a.publishEvent(ctx, map[string]any{
-		"kind": "create",
-		"room": rm,
+	if _, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+		Ts: nowISO,
+		Body: &agentbusv2.BackboneEvent_CreateRoom{
+			CreateRoom: &agentbusv2.CreateRoomEvent{
+				Room: wire.RoomToProto(rm),
+			},
+		},
 	}); err != nil {
-		return nil, err
+		return adapters.CreateRoomResult{}, err
 	}
 	return adapters.CreateRoomResult{Room: rm, Created: true}, nil
+}
+
+func (a *Authority) opCreateRoom(ctx context.Context, actor string, input map[string]any) (any, error) {
+	name, _ := input["name"].(string)
+	var refs []string
+	if rawRefs, ok := input["refs"].([]any); ok {
+		for _, r := range rawRefs {
+			if rs, ok := r.(string); ok {
+				refs = append(refs, rs)
+			}
+		}
+	}
+	purpose, _ := input["purpose"].(string)
+	var subject *string
+	if s, ok := input["subject"].(string); ok && s != "" {
+		subject = &s
+	}
+	priv, _ := input["private"].(bool)
+	return a.execCreateRoom(ctx, actor, name, purpose, subject, priv, refs)
 }
 
 func (a *Authority) isAdmin(actor string) bool {
@@ -843,47 +1466,48 @@ func (a *Authority) isAdmin(actor string) bool {
 	return ok
 }
 
-func (a *Authority) opUpdateRoom(ctx context.Context, actor string, input map[string]any) (any, error) {
-	name, _ := input["name"].(string)
+func (a *Authority) execUpdateRoom(ctx context.Context, actor, name string, purpose *string, clearSubject bool, subject *string, replaceRefs bool, refs []string) (adapters.Room, error) {
 	a.mu.RLock()
 	ent := a.rooms[name]
 	a.mu.RUnlock()
 	if ent == nil {
-		return nil, errors.New("no_room", "no room "+name)
+		return adapters.Room{}, errors.New("no_room", "no room "+name)
 	}
 	if ent.room.State != "open" {
-		return nil, errors.New("room_archived", "the room is archived")
+		return adapters.Room{}, errors.New("room_archived", "the room is archived")
 	}
 	if ent.room.Owner != actor && !a.isAdmin(actor) {
-		return nil, errors.New("forbidden", "only the owner or an admin may update "+name)
+		return adapters.Room{}, errors.New("forbidden", "only the owner or an admin may update "+name)
 	}
 
-	changes := map[string]any{}
-	if p, has := input["purpose"]; has {
-		changes["purpose"] = p
+	pbChanges := &agentbusv2.RoomUpdateChanges{}
+	if purpose != nil {
+		p := *purpose
+		pbChanges.Purpose = &p
 	}
-	if s, has := input["subject"]; has {
-		changes["subject"] = s
+	if clearSubject {
+		pbChanges.ClearSubject = true
+	} else if subject != nil {
+		s := *subject
+		pbChanges.Subject = &s
 	}
-	if rRaw, has := input["refs"].([]any); has {
-		refs := make([]string, 0, len(rRaw))
-		for _, r := range rRaw {
-			if rs, ok := r.(string); ok {
-				refs = append(refs, rs)
-			}
-		}
+	if replaceRefs {
 		cleanRefs, err := envelope.ValidateRefs(refs)
 		if err != nil {
-			return nil, errors.New("bad_room_refs", "refs must be a list of links with no whitespace")
+			return adapters.Room{}, errors.New("bad_room_refs", "refs must be a list of links with no whitespace")
 		}
-		changes["refs"] = cleanRefs
+		pbChanges.ReplaceRefs = true
+		pbChanges.Refs = cleanRefs
 	}
-	if _, err := a.publishEvent(ctx, map[string]any{
-		"kind":    "update",
-		"name":    name,
-		"changes": changes,
+	if _, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+		Body: &agentbusv2.BackboneEvent_UpdateRoom{
+			UpdateRoom: &agentbusv2.UpdateRoomEvent{
+				Name:    name,
+				Changes: pbChanges,
+			},
+		},
 	}); err != nil {
-		return nil, err
+		return adapters.Room{}, err
 	}
 	a.mu.RLock()
 	updated := a.rooms[name].room
@@ -891,8 +1515,36 @@ func (a *Authority) opUpdateRoom(ctx context.Context, actor string, input map[st
 	return updated, nil
 }
 
-func (a *Authority) opInvite(ctx context.Context, actor string, input map[string]any) (any, error) {
+func (a *Authority) opUpdateRoom(ctx context.Context, actor string, input map[string]any) (any, error) {
 	name, _ := input["name"].(string)
+	var purpose *string
+	if p, ok := input["purpose"].(string); ok {
+		purpose = &p
+	}
+	var clearSubject bool
+	var subject *string
+	if s, has := input["subject"]; has {
+		if s == nil {
+			clearSubject = true
+		} else if ss, ok := s.(string); ok {
+			subject = &ss
+		}
+	}
+	var replaceRefs bool
+	var refs []string
+	if rRaw, has := input["refs"].([]any); has {
+		replaceRefs = true
+		refs = make([]string, 0, len(rRaw))
+		for _, r := range rRaw {
+			if rs, ok := r.(string); ok {
+				refs = append(refs, rs)
+			}
+		}
+	}
+	return a.execUpdateRoom(ctx, actor, name, purpose, clearSubject, subject, replaceRefs, refs)
+}
+
+func (a *Authority) execInvite(ctx context.Context, actor, name string, addrs []string) ([]adapters.InviteOutcome, error) {
 	a.mu.RLock()
 	ent := a.rooms[name]
 	if ent == nil {
@@ -907,6 +1559,39 @@ func (a *Authority) opInvite(ctx context.Context, actor string, input map[string
 		a.mu.RUnlock()
 		return nil, errors.New("not_member", actor+" is not a member of "+name)
 	}
+	var outcomes []adapters.InviteOutcome
+	var changes []*agentbusv2.MemberChange
+	for _, addr := range addrs {
+		if addr == "" {
+			continue
+		}
+		st := ent.members[addr].Status
+		if st == "member" || st == "invited" {
+			outcomes = append(outcomes, adapters.InviteOutcome{Address: addr, Status: "already_" + st})
+			continue
+		}
+		outcomes = append(outcomes, adapters.InviteOutcome{Address: addr, Status: "invited"})
+		changes = append(changes, &agentbusv2.MemberChange{Address: addr, Status: "invited"})
+	}
+	a.mu.RUnlock()
+
+	if len(changes) > 0 {
+		if _, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+			Body: &agentbusv2.BackboneEvent_Members{
+				Members: &agentbusv2.MembersEvent{
+					Name:    name,
+					Changes: changes,
+				},
+			},
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return outcomes, nil
+}
+
+func (a *Authority) opInvite(ctx context.Context, actor string, input map[string]any) (any, error) {
+	name, _ := input["name"].(string)
 	var addrs []string
 	if arr, ok := input["addresses"].([]any); ok {
 		for _, v := range arr {
@@ -915,42 +1600,19 @@ func (a *Authority) opInvite(ctx context.Context, actor string, input map[string
 			}
 		}
 	}
-	var outcomes []adapters.InviteOutcome
-	var changes [][]string
-	for _, addr := range addrs {
-		st := ent.members[addr].Status
-		if st == "member" || st == "invited" {
-			outcomes = append(outcomes, adapters.InviteOutcome{Address: addr, Status: "already_" + st})
-			continue
-		}
-		outcomes = append(outcomes, adapters.InviteOutcome{Address: addr, Status: "invited"})
-		changes = append(changes, []string{addr, "invited"})
-	}
-	a.mu.RUnlock()
-
-	if len(changes) > 0 {
-		if _, err := a.publishEvent(ctx, map[string]any{
-			"kind":    "members",
-			"name":    name,
-			"changes": changes,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return outcomes, nil
+	return a.execInvite(ctx, actor, name, addrs)
 }
 
-func (a *Authority) opJoin(ctx context.Context, actor string, input map[string]any) (any, error) {
-	name, _ := input["name"].(string)
+func (a *Authority) execJoin(ctx context.Context, actor, name string) (adapters.Room, error) {
 	a.mu.RLock()
 	ent := a.rooms[name]
 	if ent == nil {
 		a.mu.RUnlock()
-		return nil, errors.New("no_room", "no room "+name)
+		return adapters.Room{}, errors.New("no_room", "no room "+name)
 	}
 	if ent.room.State != "open" {
 		a.mu.RUnlock()
-		return nil, errors.New("room_archived", "the room is archived")
+		return adapters.Room{}, errors.New("room_archived", "the room is archived")
 	}
 	st := ent.members[actor].Status
 	priv := ent.room.Private
@@ -959,14 +1621,48 @@ func (a *Authority) opJoin(ctx context.Context, actor string, input map[string]a
 
 	if st != "member" {
 		if st != "invited" && priv {
-			return nil, errors.New("not_invited", name+" is private")
+			return adapters.Room{}, errors.New("not_invited", name+" is private")
 		}
-		if _, err := a.publishEvent(ctx, map[string]any{
-			"kind":    "members",
-			"name":    name,
-			"changes": [][]string{{actor, "member"}},
+		if _, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+			Body: &agentbusv2.BackboneEvent_Members{
+				Members: &agentbusv2.MembersEvent{
+					Name:    name,
+					Changes: []*agentbusv2.MemberChange{{Address: actor, Status: "member"}},
+				},
+			},
 		}); err != nil {
-			return nil, err
+			return adapters.Room{}, err
+		}
+	}
+	return rm, nil
+}
+
+func (a *Authority) opJoin(ctx context.Context, actor string, input map[string]any) (any, error) {
+	name, _ := input["name"].(string)
+	return a.execJoin(ctx, actor, name)
+}
+
+func (a *Authority) execLeave(ctx context.Context, actor, name string) (adapters.Room, error) {
+	a.mu.RLock()
+	ent := a.rooms[name]
+	if ent == nil {
+		a.mu.RUnlock()
+		return adapters.Room{}, errors.New("no_room", "no room "+name)
+	}
+	st := ent.members[actor].Status
+	rm := ent.room
+	a.mu.RUnlock()
+
+	if st == "member" {
+		if _, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+			Body: &agentbusv2.BackboneEvent_Members{
+				Members: &agentbusv2.MembersEvent{
+					Name:    name,
+					Changes: []*agentbusv2.MemberChange{{Address: actor, Status: "left"}},
+				},
+			},
+		}); err != nil {
+			return adapters.Room{}, err
 		}
 	}
 	return rm, nil
@@ -974,39 +1670,19 @@ func (a *Authority) opJoin(ctx context.Context, actor string, input map[string]a
 
 func (a *Authority) opLeave(ctx context.Context, actor string, input map[string]any) (any, error) {
 	name, _ := input["name"].(string)
-	a.mu.RLock()
-	ent := a.rooms[name]
-	if ent == nil {
-		a.mu.RUnlock()
-		return nil, errors.New("no_room", "no room "+name)
-	}
-	st := ent.members[actor].Status
-	rm := ent.room
-	a.mu.RUnlock()
-
-	if st == "member" {
-		if _, err := a.publishEvent(ctx, map[string]any{
-			"kind":    "members",
-			"name":    name,
-			"changes": [][]string{{actor, "left"}},
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return rm, nil
+	return a.execLeave(ctx, actor, name)
 }
 
-func (a *Authority) opArchive(ctx context.Context, actor string, input map[string]any) (any, error) {
-	name, _ := input["name"].(string)
+func (a *Authority) execArchive(ctx context.Context, actor, name string) (adapters.Room, error) {
 	a.mu.RLock()
 	ent := a.rooms[name]
 	if ent == nil {
 		a.mu.RUnlock()
-		return nil, errors.New("no_room", "no room "+name)
+		return adapters.Room{}, errors.New("no_room", "no room "+name)
 	}
 	if ent.room.Owner != actor && !a.isAdmin(actor) {
 		a.mu.RUnlock()
-		return nil, errors.New("forbidden", "only owner or admin may archive "+name)
+		return adapters.Room{}, errors.New("forbidden", "only owner or admin may archive "+name)
 	}
 	state := ent.room.State
 	rm := ent.room
@@ -1014,12 +1690,16 @@ func (a *Authority) opArchive(ctx context.Context, actor string, input map[strin
 
 	if state == "open" {
 		nowISO := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-		if _, err := a.publishEvent(ctx, map[string]any{
-			"kind": "archive",
-			"name": name,
-			"at":   nowISO,
+		if _, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+			Ts: nowISO,
+			Body: &agentbusv2.BackboneEvent_ArchiveRoom{
+				ArchiveRoom: &agentbusv2.ArchiveRoomEvent{
+					Name: name,
+					At:   nowISO,
+				},
+			},
 		}); err != nil {
-			return nil, err
+			return adapters.Room{}, err
 		}
 		a.mu.RLock()
 		rm = a.rooms[name].room
@@ -1028,8 +1708,12 @@ func (a *Authority) opArchive(ctx context.Context, actor string, input map[strin
 	return rm, nil
 }
 
-func (a *Authority) opMembers(actor string, input map[string]any) (any, error) {
+func (a *Authority) opArchive(ctx context.Context, actor string, input map[string]any) (any, error) {
 	name, _ := input["name"].(string)
+	return a.execArchive(ctx, actor, name)
+}
+
+func (a *Authority) execMembers(name string) ([]adapters.RoomMember, error) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	ent := a.rooms[name]
@@ -1044,23 +1728,36 @@ func (a *Authority) opMembers(actor string, input map[string]any) (any, error) {
 	return out, nil
 }
 
-func (a *Authority) opLookup(actor string, input map[string]any) (any, error) {
+func (a *Authority) opMembers(_ string, input map[string]any) (any, error) {
 	name, _ := input["name"].(string)
+	return a.execMembers(name)
+}
+
+func (a *Authority) execLookup(actor, name string) *adapters.Room {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	ent := a.rooms[name]
 	if ent == nil {
-		return nil, nil
+		return nil
 	}
 	st := ent.members[actor].Status
 	if ent.room.Private && st != "member" && st != "invited" && !a.isAdmin(actor) {
-		return nil, nil
+		return nil
 	}
-	return ent.room, nil
+	cp := ent.room
+	return &cp
 }
 
-func (a *Authority) opList(actor string, input map[string]any) (any, error) {
-	want, _ := input["state"].(string)
+func (a *Authority) opLookup(actor string, input map[string]any) (any, error) {
+	name, _ := input["name"].(string)
+	rm := a.execLookup(actor, name)
+	if rm == nil {
+		return nil, nil
+	}
+	return *rm, nil
+}
+
+func (a *Authority) execList(actor, want string) []adapters.Room {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	out := []adapters.Room{}
@@ -1075,5 +1772,232 @@ func (a *Authority) opList(actor string, input map[string]any) (any, error) {
 		out = append(out, ent.room)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, nil
+	return out
+}
+
+func (a *Authority) opList(actor string, input map[string]any) (any, error) {
+	want, _ := input["state"].(string)
+	return a.execList(actor, want), nil
+}
+
+func resolveProtoRPCOp(req *agentbusv2.AuthorityRPCRequest) string {
+	if req == nil {
+		return ""
+	}
+	switch req.Op {
+	case "create_room":
+		return "create"
+	case "update_room":
+		return "update"
+	case "join_room":
+		return "join"
+	case "leave_room":
+		return "leave"
+	case "archive_room":
+		return "archive"
+	case "list_rooms":
+		return "list"
+	case "":
+	default:
+		return req.Op
+	}
+	switch req.Payload.(type) {
+	case *agentbusv2.AuthorityRPCRequest_Health:
+		return "health"
+	case *agentbusv2.AuthorityRPCRequest_Tail:
+		return "tail"
+	case *agentbusv2.AuthorityRPCRequest_History:
+		return "history"
+	case *agentbusv2.AuthorityRPCRequest_Send:
+		return "send"
+	case *agentbusv2.AuthorityRPCRequest_CreateRoom:
+		return "create"
+	case *agentbusv2.AuthorityRPCRequest_UpdateRoom:
+		return "update"
+	case *agentbusv2.AuthorityRPCRequest_Invite:
+		return "invite"
+	case *agentbusv2.AuthorityRPCRequest_JoinRoom:
+		return "join"
+	case *agentbusv2.AuthorityRPCRequest_LeaveRoom:
+		return "leave"
+	case *agentbusv2.AuthorityRPCRequest_ArchiveRoom:
+		return "archive"
+	case *agentbusv2.AuthorityRPCRequest_Members:
+		return "members"
+	case *agentbusv2.AuthorityRPCRequest_Lookup:
+		return "lookup"
+	case *agentbusv2.AuthorityRPCRequest_ListRooms:
+		return "list"
+	case *agentbusv2.AuthorityRPCRequest_ProtocolBarrier:
+		return "protocol_barrier"
+	default:
+		return ""
+	}
+}
+
+func sessionProofToMap(p *agentbusv2.SessionProof) (map[string]any, error) {
+	if p == nil {
+		return nil, nil
+	}
+	sig := p.SignatureB64
+	if sig == "" && len(p.Signature) > 0 {
+		sig = base64.StdEncoding.EncodeToString(p.Signature)
+	}
+	if p.Session != "" && p.Device != "" && sig != "" {
+		return map[string]any{
+			"id":    p.Session,
+			"lease": p.Device,
+			"at":    p.TsMs,
+			"sig":   sig,
+		}, nil
+	}
+	if p.RawProofJson != "" {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(p.RawProofJson), &m); err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+	return map[string]any{}, nil
+}
+
+func protoRefToMap(p *agentbusv2.ProtocolRef) map[string]any {
+	if p == nil {
+		return nil
+	}
+	return map[string]any{
+		"id":       p.Id,
+		"sequence": p.Sequence,
+		"revision": p.Revision,
+		"digest":   p.Digest,
+	}
+}
+
+func canonicalInputFromProtoRequest(req *agentbusv2.AuthorityRPCRequest) map[string]any {
+	input := map[string]any{}
+	if req == nil {
+		return input
+	}
+	switch p := req.Payload.(type) {
+	case *agentbusv2.AuthorityRPCRequest_History:
+		if p.History != nil {
+			if p.History.Since != "" {
+				input["since"] = p.History.Since
+			}
+			if p.History.Limit > 0 {
+				input["limit"] = p.History.Limit
+			}
+			if p.History.Address != "" {
+				input["address"] = p.History.Address
+			}
+			if p.History.Box != "" {
+				input["box"] = p.History.Box
+			}
+			if p.History.Thread != "" {
+				input["thread"] = p.History.Thread
+			}
+			if p.History.Room != nil {
+				input["room"] = *p.History.Room
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_Send:
+		if p.Send != nil {
+			if p.Send.Envelope != nil {
+				input["envelope"] = wire.EnvelopeFromProto(p.Send.Envelope)
+			}
+			if len(p.Send.Recipients) > 0 {
+				input["recipients"] = slices.Clone(p.Send.Recipients)
+			}
+			if p.Send.System {
+				input["system"] = true
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_CreateRoom:
+		if p.CreateRoom != nil {
+			input["name"] = p.CreateRoom.Name
+			input["purpose"] = p.CreateRoom.Purpose
+			if p.CreateRoom.Subject != nil {
+				input["subject"] = *p.CreateRoom.Subject
+			} else {
+				input["subject"] = nil
+			}
+			input["private"] = p.CreateRoom.Private
+			refs := []string{}
+			if len(p.CreateRoom.Refs) > 0 {
+				refs = slices.Clone(p.CreateRoom.Refs)
+			}
+			input["refs"] = refs
+			if p.CreateRoom.Protocol != nil {
+				input["protocol"] = protoRefToMap(p.CreateRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_UpdateRoom:
+		if p.UpdateRoom != nil {
+			input["name"] = p.UpdateRoom.Name
+			if p.UpdateRoom.Purpose != nil {
+				input["purpose"] = *p.UpdateRoom.Purpose
+			}
+			if p.UpdateRoom.ClearSubject {
+				input["subject"] = nil
+			} else if p.UpdateRoom.Subject != nil {
+				input["subject"] = *p.UpdateRoom.Subject
+			}
+			if p.UpdateRoom.ReplaceRefs || len(p.UpdateRoom.Refs) > 0 {
+				refs := []string{}
+				if len(p.UpdateRoom.Refs) > 0 {
+					refs = slices.Clone(p.UpdateRoom.Refs)
+				}
+				input["refs"] = refs
+			}
+			if p.UpdateRoom.Protocol != nil {
+				input["protocol"] = protoRefToMap(p.UpdateRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_Invite:
+		if p.Invite != nil {
+			input["name"] = p.Invite.Room
+			addrs := []string{}
+			if len(p.Invite.Targets) > 0 {
+				addrs = slices.Clone(p.Invite.Targets)
+			}
+			input["addresses"] = addrs
+			if p.Invite.Protocol != nil {
+				input["protocol"] = protoRefToMap(p.Invite.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_JoinRoom:
+		if p.JoinRoom != nil {
+			input["name"] = p.JoinRoom.Room
+			if p.JoinRoom.Protocol != nil {
+				input["protocol"] = protoRefToMap(p.JoinRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_LeaveRoom:
+		if p.LeaveRoom != nil {
+			input["name"] = p.LeaveRoom.Room
+			if p.LeaveRoom.Protocol != nil {
+				input["protocol"] = protoRefToMap(p.LeaveRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_ArchiveRoom:
+		if p.ArchiveRoom != nil {
+			input["name"] = p.ArchiveRoom.Room
+			if p.ArchiveRoom.Protocol != nil {
+				input["protocol"] = protoRefToMap(p.ArchiveRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_Members:
+		if p.Members != nil {
+			input["name"] = p.Members.Room
+		}
+	case *agentbusv2.AuthorityRPCRequest_Lookup:
+		if p.Lookup != nil {
+			input["name"] = p.Lookup.Name
+		}
+	case *agentbusv2.AuthorityRPCRequest_ListRooms:
+		if p.ListRooms != nil && p.ListRooms.State != "" {
+			input["state"] = p.ListRooms.State
+		}
+	}
+	return input
 }

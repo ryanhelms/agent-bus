@@ -308,6 +308,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 				Admins:    admins,
 				Env:       env,
 				Pool:      pool,
+				WireCodec: cfg.WireCodec(),
 			})
 			if aErr != nil {
 				return nil, aErr
@@ -356,6 +357,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 						Digest:   head.Digest,
 					}, nil
 				})
+				na.SetWireCodecFn(rtProto.ActiveWireCodec)
 			}
 		}
 	}
@@ -468,6 +470,7 @@ type adapterDeps struct {
 	Admins    []string
 	Env       map[string]string
 	Pool      *natsutil.ConnectionPool
+	WireCodec string
 }
 
 // AdapterFactory instantiates an Adapter from the fixed type table (local, slack, nats, fake).
@@ -491,6 +494,7 @@ func AdapterFactory(cfg *config.Config, env map[string]string, name, adType, age
 		Root:      cfg.Root(),
 		Admins:    resolveRoomAdmins(cfg.Raw),
 		Env:       env,
+		WireCodec: cfg.WireCodec(),
 	})
 }
 
@@ -534,6 +538,10 @@ func createAdapter(name string, cfg map[string]any, deps adapterDeps) (adapters.
 		maxSz, _ := intFromAny(cfg["max_size"])
 		pollMS, _ := intFromAny(cfg["poll_ms"])
 		enrollDir, _ := cfg["enrollment_credentials_dir"].(string)
+		wireCodec := deps.WireCodec
+		if adWC, ok := cfg["wire_codec"].(string); ok && strings.TrimSpace(adWC) != "" {
+			wireCodec = strings.TrimSpace(adWC)
+		}
 		return adapters.NewNatsAdapter(adapters.NatsOptions{
 			Name:                     name,
 			Agent:                    deps.Agent,
@@ -545,6 +553,7 @@ func createAdapter(name string, cfg map[string]any, deps adapterDeps) (adapters.
 			PollMS:                   pollMS,
 			Pool:                     deps.Pool,
 			EnrollmentCredentialsDir: enrollDir,
+			WireCodec:                wireCodec,
 		})
 	case "fake":
 		return adapters.NewFakeAdapter(adapters.FakeOptions{

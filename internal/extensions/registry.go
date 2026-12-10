@@ -53,6 +53,7 @@ func CreateExtension(name string, cfg map[string]any, deps FactoryDeps) (Extensi
 			Name:         name,
 			Mode:         mode,
 			Path:         strVal(cfg["path"]),
+			Format:       strVal(cfg["format"]),
 			OnRecord:     deps.OnTapRecord,
 			IncludeKinds: strSliceVal(cfg["include_kinds"]),
 			MaxEvents:    intVal(cfg["max_events"]),

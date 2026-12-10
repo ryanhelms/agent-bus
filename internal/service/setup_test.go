@@ -12,7 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ryanhelms/agent-bus/internal/bus"
+	"github.com/ryanhelms/agent-bus/internal/cli"
+	"github.com/ryanhelms/agent-bus/internal/config"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/version"
 )
 
 func TestSetupAutoServiceInstallStartAndIdempotentRerun(t *testing.T) {
@@ -988,6 +992,7 @@ func TestServiceConfigPropagatesAuthAndCAFlags(t *testing.T) {
 		UserEnv:      "TEAM_USR",
 		PasswordEnv:  "TEAM_PW",
 		CredsFile:    "/etc/nats/team.creds",
+		WireCodec:    "protobuf-v2",
 		WriteProfile: true,
 	})
 	joined := strings.Join(cfg.Arguments, " ")
@@ -997,10 +1002,306 @@ func TestServiceConfigPropagatesAuthAndCAFlags(t *testing.T) {
 		"--user-env TEAM_USR",
 		"--password-env TEAM_PW",
 		"--creds-file /etc/nats/team.creds",
+		"--wire-codec protobuf-v2",
 		"--write-profile",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("serviceConfig arguments missing %q: %v", want, cfg.Arguments)
 		}
+	}
+}
+
+func TestWriteTrustedProfileWireCodecPersistenceAndSetupFlags(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_AGENT": "agent-wc",
+	}
+
+	// 1. Default WriteTrustedProfile (empty WireCodec) must NOT write "wire_codec" key into user config.
+	cfgPath, err := WriteTrustedProfile(Options{
+		Env:       env,
+		Root:      root,
+		Namespace: "default",
+	}, "tls://127.0.0.1:4222", "")
+	if err != nil {
+		t.Fatalf("WriteTrustedProfile(empty wire_codec): %v", err)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := doc["wire_codec"]; exists {
+		t.Fatalf("expected wire_codec omitted when not explicitly passed, got: %s", string(raw))
+	}
+
+	// 2. Explicit WireCodec writes "wire_codec" into user config cleanly.
+	_, err = WriteTrustedProfile(Options{
+		Env:       env,
+		Root:      root,
+		Namespace: "default",
+		WireCodec: "protobuf-v2",
+	}, "tls://127.0.0.1:4222", "")
+	if err != nil {
+		t.Fatalf("WriteTrustedProfile(protobuf-v2): %v", err)
+	}
+	raw2, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc2 map[string]any
+	_ = json.Unmarshal(raw2, &doc2)
+	if doc2["wire_codec"] != "protobuf-v2" {
+		t.Fatalf("expected wire_codec=protobuf-v2, got %v (%s)", doc2["wire_codec"], string(raw2))
+	}
+
+	// 3. Subsequent call without explicit WireCodec preserves existing wire_codec.
+	_, err = WriteTrustedProfile(Options{
+		Env:       env,
+		Root:      root,
+		Namespace: "default",
+	}, "tls://127.0.0.1:4222", "")
+	if err != nil {
+		t.Fatalf("WriteTrustedProfile(preserve): %v", err)
+	}
+	raw3, _ := os.ReadFile(cfgPath)
+	var doc3 map[string]any
+	_ = json.Unmarshal(raw3, &doc3)
+	if doc3["wire_codec"] != "protobuf-v2" {
+		t.Fatalf("expected existing wire_codec preserved, got %v", doc3["wire_codec"])
+	}
+
+	// 4. Invalid wire_codec fails with usage error.
+	if _, err := WriteTrustedProfile(Options{
+		Env:       env,
+		Root:      root,
+		Namespace: "default",
+		WireCodec: "cbor-v9",
+	}, "tls://127.0.0.1:4222", ""); !buserr.HasCode(err, "usage") {
+		t.Fatalf("expected usage error for invalid wire_codec, got %v", err)
+	}
+
+	// 5. SetupCLIHandler forwards --wire-codec cleanly into local profile.
+	var outBuf, errBuf bytes.Buffer
+	code := cli.Run(ctx, []string{"setup", "--mode", "local", "--root", root, "--wire-codec", "json-v1", "--json"}, cli.Runtime{
+		CWD:          tmp,
+		Env:          env,
+		Stdout:       &outBuf,
+		Stderr:       &errBuf,
+		SetupHandler: SetupCLIHandler,
+	})
+	if code != cli.ExitOK {
+		t.Fatalf("SetupCLIHandler(--wire-codec json-v1) failed code=%d out=%s err=%s", code, outBuf.String(), errBuf.String())
+	}
+	raw4, _ := os.ReadFile(cfgPath)
+	var doc4 map[string]any
+	_ = json.Unmarshal(raw4, &doc4)
+	if doc4["wire_codec"] != "json-v1" {
+		t.Fatalf("expected SetupCLIHandler to persist wire_codec=json-v1, got %v", doc4["wire_codec"])
+	}
+
+	// 6. MCPSetup forwards wire_codec cleanly.
+	if _, err := MCPSetup(ctx, tmp, env, map[string]any{
+		"mode":       "local",
+		"root":       root,
+		"wire_codec": "auto",
+	}); err != nil {
+		t.Fatalf("MCPSetup(wire_codec=auto): %v", err)
+	}
+	raw5, _ := os.ReadFile(cfgPath)
+	var doc5 map[string]any
+	_ = json.Unmarshal(raw5, &doc5)
+	if doc5["wire_codec"] != "auto" {
+		t.Fatalf("expected MCPSetup to persist wire_codec=auto, got %v", doc5["wire_codec"])
+	}
+
+	// 7. Descriptor JSON exposes wire_codec and wire_versions cleanly.
+	d := Descriptor{
+		Version:      version.Version,
+		WireVersion:  version.WireVersion,
+		WireVersions: version.WireVersions,
+		WireCodec:    "protobuf-v2",
+	}
+	db, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dm map[string]any
+	_ = json.Unmarshal(db, &dm)
+	if dm["wire_codec"] != "protobuf-v2" {
+		t.Fatalf("Descriptor missing wire_codec: %s", string(db))
+	}
+	wvs, _ := dm["wire_versions"].([]any)
+	if len(wvs) != 2 || wvs[0] != "1.4.0" || wvs[1] != "2.0.0" {
+		t.Fatalf("Descriptor wire_versions mismatch: %s", string(db))
+	}
+}
+
+func TestCLIProtocolSwitchWireCodecAndRoutePreservation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	_ = os.MkdirAll(repo, 0o755)
+	_ = os.MkdirAll(cfgDir, 0o700)
+
+	env := map[string]string{
+		"HOME":                 home,
+		"XDG_CONFIG_HOME":      filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":       filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_CONFIG":     filepath.Join(cfgDir, "config.json"),
+		"AGENT_BUS_ROOT":       root,
+		"AGENT_BUS_AGENT":      "agent-proto",
+		"AGENT_BUS_HOST":       "claude",
+		"AGENT_BUS_SESSION_ID": "proto-cli-sess",
+	}
+	runCLI := func(args ...string) (int, string, string) {
+		var outBuf, errBuf bytes.Buffer
+		code := cli.Run(ctx, args, cli.Runtime{
+			CWD:    repo,
+			Env:    env,
+			Stdout: &outBuf,
+			Stderr: &errBuf,
+		})
+		return code, outBuf.String(), errBuf.String()
+	}
+
+	// Usage text includes protocol switch --wire note.
+	code, helpOut, errOut := runCLI("--help")
+	if code != cli.ExitOK || !strings.Contains(helpOut, "protocol switch [--wire protobuf-v2|json-v1]") {
+		t.Fatalf("expected --help to mention protocol switch [--wire protobuf-v2|json-v1], code=%d out=%s err=%s", code, helpOut, errOut)
+	}
+
+	// Initialize local config and protocol publisher keys.
+	if code, _, errOut = runCLI("init", "--agent", "agent-proto", "--root", root, "--json"); code != cli.ExitOK {
+		t.Fatalf("init failed: %d %s", code, errOut)
+	}
+	if code, _, errOut = runCLI("protocol", "init", "--json"); code != cli.ExitOK {
+		t.Fatalf("protocol init failed: %d %s", code, errOut)
+	}
+
+	// 1. Switch wire codec to protobuf-v2 via --wire flag (--json).
+	code, out, errOut := runCLI("protocol", "switch", "--wire", "protobuf-v2", "--json")
+	if code != cli.ExitOK {
+		t.Fatalf("protocol switch --wire protobuf-v2 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rec1 map[string]any
+	if err := json.Unmarshal([]byte(out), &rec1); err != nil {
+		t.Fatalf("parse rec1: %v (%s)", err, out)
+	}
+	rev1, _ := rec1["revision"].(string)
+	b1, _ := rec1["bundle"].(map[string]any)
+	if rev1 == "" || int(rec1["sequence"].(float64)) != 1 || b1["wire_codec"] != "protobuf-v2" {
+		t.Fatalf("unexpected protobuf-v2 activation: %+v", rec1)
+	}
+	if !strings.Contains(out, `"wire-protobuf-v2"`) {
+		t.Fatalf("expected wire-protobuf-v2 capability in activation: %s", out)
+	}
+
+	// 2. Mismatched --expected fails with protocol_conflict.
+	code, _, errOut = runCLI("protocol", "switch", "--wire", "json-v1", "--expected", "wrong-revision", "--json")
+	if code == cli.ExitOK || !strings.Contains(errOut, "protocol_conflict") {
+		t.Fatalf("expected protocol_conflict on wrong --expected, got code=%d err=%s", code, errOut)
+	}
+
+	// 3. Switch wire codec to json-v1 in text mode with matching --expected.
+	code, out, errOut = runCLI("protocol", "switch", "--wire", "json-v1", "--expected", rev1)
+	if code != cli.ExitOK || !strings.Contains(out, "json-v1") || !strings.Contains(out, "seq=2") || !strings.Contains(out, "revision=") {
+		t.Fatalf("protocol switch --wire json-v1 text output mismatch: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 4. --clear-wire parses as a boolean flag (no value needed) and unsets wire_codec.
+	code, out, errOut = runCLI("protocol", "switch", "--clear-wire", "--json")
+	if code != cli.ExitOK {
+		t.Fatalf("protocol switch --clear-wire failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rec3 map[string]any
+	if err := json.Unmarshal([]byte(out), &rec3); err != nil {
+		t.Fatalf("parse rec3: %v (%s)", err, out)
+	}
+	b3, _ := rec3["bundle"].(map[string]any)
+	if int(rec3["sequence"].(float64)) != 3 || b3["wire_codec"] != nil {
+		t.Fatalf("expected cleared wire_codec at seq=3, got %+v", rec3)
+	}
+
+	// 5. Combining --wire with --clear-wire fails with usage exit code.
+	code, _, _ = runCLI("protocol", "switch", "--wire", "auto", "--clear-wire")
+	if code != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage combining --wire and --clear-wire, got %d", code)
+	}
+
+	// 6. Existing route switching (<routes...> and --clear) remains 100% intact.
+	code, out, errOut = runCLI("protocol", "switch", "local", "--json")
+	if code != cli.ExitOK || !strings.Contains(out, `"local"`) {
+		t.Fatalf("route switch local failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runCLI("protocol", "switch", "--clear", "--json")
+	if code != cli.ExitOK {
+		t.Fatalf("route switch --clear failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestCreateExtensionHostForwardsWiretapFormat(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	sinkPath := filepath.Join(tmp, "tap.ab2")
+
+	cfgGood := &config.Config{
+		Raw: map[string]any{
+			"agent": "agent-tap",
+			"root":  tmp,
+			"extensions": map[string]any{
+				"tap": map[string]any{
+					"type":   "wiretap",
+					"mode":   "tap",
+					"path":   sinkPath,
+					"format": "protobuf",
+				},
+			},
+		},
+	}
+	host, err := bus.CreateExtensionHost(ctx, cfgGood, nil, nil, nil, nil, "")
+	if err != nil {
+		t.Fatalf("CreateExtensionHost(format=protobuf): %v", err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+	h, err := host.Health(ctx)
+	if err != nil {
+		t.Fatalf("host.Health: %v", err)
+	}
+	exts, _ := h["extensions"].(map[string]any)
+	tapHealth, _ := exts["tap"].(map[string]any)
+	if tapHealth["format"] != "protobuf" {
+		t.Fatalf("expected CreateExtensionHost to forward format=protobuf, got %+v", tapHealth)
+	}
+
+	// Invalid format fails closed with bad_config.
+	cfgBad := &config.Config{
+		Raw: map[string]any{
+			"agent": "agent-tap",
+			"root":  tmp,
+			"extensions": map[string]any{
+				"tap": map[string]any{
+					"type":   "wiretap",
+					"mode":   "tap",
+					"path":   sinkPath,
+					"format": "xml",
+				},
+			},
+		},
+	}
+	if _, err := bus.CreateExtensionHost(ctx, cfgBad, nil, nil, nil, nil, ""); !buserr.HasCode(err, "bad_config") {
+		t.Fatalf("expected bad_config for invalid wiretap format in CreateExtensionHost, got %v", err)
 	}
 }

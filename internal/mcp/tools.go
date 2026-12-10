@@ -546,10 +546,12 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 	})
 	reg.Register(ToolDef{
 		Name:        "protocol_switch",
-		Description: "Switch every agent that follows this protocol to the named routes (adapters each machine already has configured), or return to each machine's own routes with clear. Needs the publisher key.",
+		Description: "Switch every agent that follows this protocol to the named routes (adapters each machine already has configured) or fleet wire_codec (auto, protobuf-v2, json-v1), or return to each machine's local routes/codec with clear / clear_wire. Needs the publisher key.",
 		InputSchema: objSchema(map[string]any{
-			"routes": map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"}},
-			"clear":  boolProp(""),
+			"routes":     map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"}},
+			"clear":      boolProp("Clear protocol routes and return each machine to its own configured routes."),
+			"wire_codec": map[string]any{"type": "string", "enum": []string{"auto", "protobuf-v2", "json-v1"}, "description": "Switch fleet-wide wire serialization codec via a signed protocol revision."},
+			"clear_wire": boolProp("Clear the protocol wire_codec directive and return each machine to its local wire_codec configuration."),
 		}),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			bc, err := openBus(ctx, env)
@@ -560,28 +562,64 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 			if bc.Identity == nil || !bc.Identity.Writable {
 				return nil, false, buserr.New("protocol_forbidden", "A writable session must switch protocol routes.")
 			}
-			head, err := bc.Protocol.Registry().Current(ctx)
+
+			wireCodec := strVal(args["wire_codec"])
+			clearWire := boolArg(args["clear_wire"])
+			hasWire := wireCodec != "" || clearWire
+			clr := boolArg(args["clear"])
+			rs := strSliceFromAny(args["routes"])
+			hasRoutes := clr || len(rs) > 0
+
+			if wireCodec != "" && clearWire {
+				return nil, false, buserr.New("usage", "Specify either wire_codec or clear_wire, not both.")
+			}
+
+			protoReg := bc.Registry
+			if protoReg == nil && bc.Protocol != nil {
+				protoReg = bc.Protocol.Registry()
+			}
+			if protoReg == nil {
+				return nil, false, buserr.New("unavailable", "protocol registry unavailable")
+			}
+			head, err := protoReg.Current(ctx)
 			if err != nil {
 				return nil, false, err
 			}
+
+			if hasWire && !hasRoutes {
+				rec, err := protoReg.SwitchWireCodec(ctx, wireCodec, clearWire, protocol.PublishOptions{
+					Actor:            bc.Principal,
+					ExpectedRevision: head.Revision,
+				})
+				return rec, false, err
+			}
+
+			if !hasRoutes {
+				return nil, false, buserr.New("usage", "Name at least one route, pass clear: true, or specify wire_codec / clear_wire.")
+			}
+
 			nextB := head.Bundle.Clone()
 			if !slices.Contains(nextB.Capabilities, "routes-v1") {
 				nextB.Capabilities = append(nextB.Capabilities, "routes-v1")
 			}
-			clr, _ := args["clear"].(bool)
 			if clr {
 				nextB.Routes = nil
 			} else {
-				rs := strSliceFromAny(args["routes"])
-				if len(rs) == 0 {
-					return nil, false, buserr.New("usage", "Name at least one route or pass clear: true.")
-				}
 				nextB.Routes = rs
 			}
-			rec, err := bc.Protocol.Registry().Publish(ctx, nextB, protocol.PublishOptions{
+			rec, err := protoReg.Publish(ctx, nextB, protocol.PublishOptions{
 				Actor:            bc.Principal,
 				ExpectedRevision: head.Revision,
 			})
+			if err != nil {
+				return nil, false, err
+			}
+			if hasWire {
+				rec, err = protoReg.SwitchWireCodec(ctx, wireCodec, clearWire, protocol.PublishOptions{
+					Actor:            bc.Principal,
+					ExpectedRevision: rec.Revision,
+				})
+			}
 			return rec, false, err
 		},
 	})

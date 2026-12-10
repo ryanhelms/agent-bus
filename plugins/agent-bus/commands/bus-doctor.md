@@ -11,8 +11,8 @@ Use the `agent-bus` diagnostic and maintenance MCP tools (or CLI equivalents) to
   - Surface any failing checks, warnings, active routes, NATS URL, and TLS status clearly.
 - **Service logs (`logs`)**:
   - Call `service_logs` (or run `agent-bus service logs`) to inspect recent embedded NATS / Authority daemon output without mutating state.
-- **Config provenance (`config`)**:
-  - Call `config_explain` (or run `agent-bus config explain --json`) to show effective configuration, active profile, source files, and ignored workspace overrides (verify no literal secrets exist in config).
+- **Config provenance & wire codec (`config`)**:
+  - Call `config_explain` and/or `setup_status` (or run `agent-bus config explain --json`) to show effective configuration, active profile, source files, active `wire_codec` (`auto`, `protobuf-v2`, or `json-v1`, overridable via `AGENT_BUS_WIRE_CODEC`), supported `wire_versions` (`1.4.0`, `2.0.0`), dual-codec Protobuf v2 (`Content-Type: application/x-agent-bus-v2+protobuf` + `AB2` verify-before-parse `SignedFrame` / binary `SealedFrame`) negotiation status, `WiretapExtension` sink format (JSON or Protobuf), and ignored workspace overrides (verify `wire_codec` and no literal secrets come from untrusted project files).
 - **Signed updates (`update` / `update check` / `update apply`)**:
   - Call `update_status` to read the ETag-cached release state without hitting the network.
   - Call `update_check` to check GitHub Releases for a newer signed version.

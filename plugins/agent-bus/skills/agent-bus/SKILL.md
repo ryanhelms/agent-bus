@@ -2,7 +2,7 @@
 name: agent-bus
 description: Send and receive messages between agents across Claude Code, Codex, Antigravity, Cursor, OpenCode, scripts, and humans using the single-binary Go agent-bus runtime and NATS JetStream, manage rooms, protocol barriers, records, extensions, and service lifecycle. Strictly transport-only; never for talking directly to the user or managing tickets.
 ---
-# Agent Bus v2.1 Transport Plugin
+# Agent Bus v2.2 Transport Plugin
 
 Use `agent-bus` as the inter-agent communication transport via its **in-process MCP stdio server** (`agent-bus mcp`) or the installed **`agent-bus` CLI**. This thin plugin ships zero compiled binaries: on first run, it detects missing components, downloads and verifies the signed Go `agent-bus` binary (Ed25519 `checksums.txt.sig` + SHA-256 fail-closed) into a trusted user directory (`~/.local/bin`, `%LOCALAPPDATA%\agent-bus\bin`), runs `agent-bus setup --mode auto` (embedded NATS JetStream + pure-Go TLS + OS service with automatic `local` fallback), verifies connectivity, and hands off seamlessly to live MCP tools.
 
@@ -60,7 +60,7 @@ agent-bus setup --mode external \
 ```
 
 ### 4. Multi-Machine NATS + Backbone Extensions & DLQ Recovery
-Attach `ExtensionHost` pipelines (`wiretap`, `slack`, `webhook`, `subprocess`) to the canonical NATS backbone (`ABUS_<ns>`) with durable per-extension sequence checkpoints, pause kill switches, secret scrubbing, and dead-letter queues.
+Attach `ExtensionHost` pipelines (`wiretap`, `slack`, `webhook`, `subprocess`) to the canonical NATS backbone (`ABUS_<ns>`) with durable per-extension sequence checkpoints, pause kill switches, secret scrubbing, and dead-letter queues. `WiretapExtension` supports dual JSON (NDJSON) and Protobuf v2 binary sink formats so audit/UI consumers can ingest either representation without mutating backbone state.
 
 ```sh
 # Provision streams/KV buckets & inspect least-privilege subject grants
@@ -87,16 +87,29 @@ agent-bus enroll accept --in grant.blob
 # Human approver (CLI only after confirming screen fingerprint out-of-band):
 #   agent-bus enroll approve "<fingerprint words>" --in request.blob --out grant.blob
 
-# Protocol governance: compile, validate, publish, switch routes, rollback, or resume
+# Protocol governance: compile, validate, publish, switch routes or wire codec, rollback, or resume
 agent-bus protocol status --agents --json
 agent-bus protocol compile --title "Team Protocol" --markdown protocol.md --out bundle.json
 agent-bus protocol validate --file bundle.json
 agent-bus protocol publish --file bundle.json --expected-revision <sha256>
+agent-bus protocol switch --wire protobuf-v2
 # Live MCP: enroll_key, enroll_request, enroll_pending, enroll_accept, enroll_auto_status
 #           protocol_show, protocol_reload, protocol_versions, protocol_export, protocol_init,
 #           protocol_status, protocol_compile, protocol_validate, protocol_publish,
-#           protocol_switch, protocol_rollback, protocol_resume
+#           protocol_switch (routes/clear, wire_codec/clear_wire), protocol_rollback, protocol_resume
 ```
+
+## Protobuf v2 Wire Codec & Dual-Codec Cutover
+
+`agent-bus` v2.2 introduces a high-performance typed **Protobuf v2 wire codec** alongside full backwards-compatible JSON v1 support (`wire_versions: ["1.4.0", "2.0.0"]`):
+
+- **Configuration (`wire_codec`):** Trusted user config or `AGENT_BUS_WIRE_CODEC` selects `auto` (default), `protobuf-v2`, or `json-v1` (never overridable from untrusted project `.agent-bus.json`). Inspect effective codec and supported wire versions via `config_explain` or `setup_status`; pass optional `wire_codec` to `setup_configure`.
+- **Automatic dual-codec negotiation:** NATS JetStream frames negotiate wire format automatically via `Content-Type: application/x-agent-bus-v2+protobuf` and the `AB2` binary frame prefix, seamlessly interoperating across mixed v1/v2 peers during rolling upgrades.
+- **Verify-before-parse security framing:** Typed Protobuf v2 wire traffic wraps authenticated messages in a verify-before-parse `SignedFrame` (signature validated over raw payload bytes before unmarshaling) and encrypted payloads in a binary `SealedFrame`.
+- **Fleet-wide signed cutover:** Publishers can atomically switch the entire fleet via a signed protocol revision gated by the `wire-protobuf-v2` capability (`protocol_barrier` fences older peers that lack v2 support):
+  - MCP: `protocol_switch { wire_codec: "protobuf-v2" }` (or `{ clear_wire: true }` to return each machine to its local `wire_codec`)
+  - CLI: `agent-bus protocol switch --wire protobuf-v2` (or `--clear-wire`)
+- **Wiretap dual sink format:** `WiretapExtension` supports projecting secret-scrubbed backbone events in either NDJSON (`json`) or binary Protobuf v2 (`protobuf`) sink format.
 
 ## Live MCP Surface Reference
 
@@ -119,8 +132,8 @@ agent-bus protocol publish --file bundle.json --expected-revision <sha256>
 - **Messaging & Delivery:** `send` (`to`, `marker`, `subject`, `body`, `fields`, `submission_id`, `thread`, `room`, `needs`, `reply_to`, `refs`, `ttl`, `record`), `reply`, `inbox` (`thread`, `room`, `markers`, `needs`, `info_only`, `metadata_only`, `all`, `limit`, `peek`), `ack` (`id`, `all`, `info_only`, `markers`, `needs`, `thread`, `room`, `no_reply`), `wait`, `requests`, `threads`, `timeouts`, `retry`, `retry_acks`, `compact`, `adapter_pause`, `adapter_resume`
 - **Rooms:** `room_list`, `room_create`, `room_show`, `room_update`, `room_invite`, `room_join`, `room_members`, `room_leave`, `room_archive`, `room_sync`
 - **Records (Claim Check):** `records` (`action`: `list`, `claim`, `next`, `done`, `fail`, `skip`, `get` with lease tokens)
-- **Protocol Governance:** `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch`, `protocol_rollback`, `protocol_resume`
-- **Setup, Service, Config & Updates:** `status`, `doctor`, `config_explain`, `setup_status`, `setup_configure` (Bootstrap Mode: `setup_install`), `service_status`, `service_control`, `service_logs`, `update_status`, `update_check`, `update_apply`
+- **Protocol Governance:** `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch` (`routes`/`clear`, `wire_codec`/`clear_wire`), `protocol_rollback`, `protocol_resume`
+- **Setup, Service, Config & Updates:** `status`, `doctor`, `config_explain` (reports `wire_codec` & `wire_versions`), `setup_status` (reports `wire_codec` & `wire_versions`), `setup_configure` (accepts optional `wire_codec`; Bootstrap Mode: `setup_install`), `service_status`, `service_control`, `service_logs`, `update_status`, `update_check`, `update_apply`
 - **Backbone Extensions:** `extension_list`, `extension_status`, `extension_health`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq` (`list`, `replay`, `purge`)
 - **Safe Enrollment:** `enroll_key`, `enroll_request`, `enroll_pending`, `enroll_accept`, `enroll_auto_status`
 - **NATS Provisioning:** `nats_provision`, `nats_provision_mailbox`, `nats_grants`

@@ -2,6 +2,7 @@ package extensions
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,8 +12,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	agentbusv2 "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/wire"
+)
+
+const (
+	WiretapFormatJSON     = "json"
+	WiretapFormatProtobuf = "protobuf"
+
+	maxWiretapProtoFrameBytes = 16 * 1024 * 1024
 )
 
 var WiretapKinds = []string{"post", "create", "update", "members", "archive", "protocol", "binding", "runtime"}
@@ -22,6 +33,7 @@ type WiretapOptions struct {
 	Name         string
 	Mode         string
 	Path         string
+	Format       string // "" / "json" (NDJSON) or "protobuf" (length-prefixed AB2 frames)
 	OnRecord     func(record map[string]any) error
 	IncludeKinds []string
 	MaxEvents    int
@@ -30,11 +42,12 @@ type WiretapOptions struct {
 	Enabled      *bool
 }
 
-// WiretapExtension projects secret-scrubbed canonical backbone events to an NDJSON file and/or callback.
+// WiretapExtension projects secret-scrubbed canonical backbone events to an NDJSON or Protobuf v2 sink file and/or callback.
 type WiretapExtension struct {
 	mu           sync.Mutex
 	name         string
 	mode         string
+	format       string
 	enabled      bool
 	rooms        []string
 	markers      []string
@@ -46,6 +59,18 @@ type WiretapExtension struct {
 	seenOrder    []string
 	records      []map[string]any
 	writtenCount int
+}
+
+func normalizeWiretapFormat(name, raw string) (string, error) {
+	f := strings.ToLower(strings.TrimSpace(raw))
+	switch f {
+	case "", WiretapFormatJSON:
+		return WiretapFormatJSON, nil
+	case WiretapFormatProtobuf:
+		return WiretapFormatProtobuf, nil
+	default:
+		return "", buserr.New("bad_config", fmt.Sprintf("wiretap extension %q invalid format %q (expected json or protobuf)", name, raw))
+	}
 }
 
 // NewWiretapExtension constructs a read-only WiretapExtension (mode must be tap).
@@ -60,6 +85,10 @@ func NewWiretapExtension(opts WiretapOptions) (*WiretapExtension, error) {
 	}
 	if mode != ModeTap {
 		return nil, buserr.New("bad_config", fmt.Sprintf("wiretap extension %q only supports mode tap", name))
+	}
+	format, err := normalizeWiretapFormat(name, opts.Format)
+	if err != nil {
+		return nil, err
 	}
 	if opts.IncludeKinds != nil {
 		for _, k := range opts.IncludeKinds {
@@ -83,6 +112,7 @@ func NewWiretapExtension(opts WiretapOptions) (*WiretapExtension, error) {
 	w := &WiretapExtension{
 		name:         name,
 		mode:         mode,
+		format:       format,
 		enabled:      enabled,
 		rooms:        slices.Clone(opts.Rooms),
 		markers:      upperMarkers,
@@ -108,6 +138,25 @@ func (w *WiretapExtension) MarkerFilters() []string {
 }
 func (w *WiretapExtension) Capabilities() Capabilities {
 	return Capabilities{Rooms: true, Tap: true, UIEnhance: true}
+}
+
+// Format returns the configured wiretap sink format ("json" or "protobuf").
+func (w *WiretapExtension) Format() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.format
+}
+
+// SetFormat updates and validates the wiretap sink format ("", "json", or "protobuf").
+func (w *WiretapExtension) SetFormat(format string) error {
+	norm, err := normalizeWiretapFormat(w.name, format)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.format = norm
+	w.mu.Unlock()
+	return nil
 }
 
 func (w *WiretapExtension) remember(key string) {
@@ -137,32 +186,65 @@ func (w *WiretapExtension) Start(_ context.Context, _ ExtensionContext) error {
 		if err := os.MkdirAll(filepath.Dir(w.sinkPath), 0o700); err != nil {
 			return err
 		}
-		if b, err := os.ReadFile(w.sinkPath); err == nil {
-			for _, line := range strings.Split(string(b), "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-				var parsed map[string]any
-				if json.Unmarshal([]byte(line), &parsed) == nil && parsed != nil {
-					if seqNum, ok := parsed["seq"].(float64); ok {
-						w.remember(fmt.Sprintf("seq:%d", uint64(seqNum)))
-					} else if parsed["kind"] == "post" {
-						if envMap, _ := parsed["envelope"].(map[string]any); envMap != nil {
-							if id, ok := envMap["id"].(string); ok && id != "" {
-								w.remember("post:" + id)
-							}
-						}
-					} else if parsed["kind"] == "runtime" {
-						if id, ok := parsed["id"].(string); ok && id != "" {
-							w.remember("evt:" + id)
-						}
-					}
-				}
+		if b, err := os.ReadFile(w.sinkPath); err == nil && len(b) > 0 {
+			if w.format == WiretapFormatProtobuf || isProtobufSinkData(b) {
+				w.recoverProtobufSeenLocked(b)
+			} else {
+				w.recoverJSONSeenLocked(b)
 			}
 		}
 	}
 	return nil
+}
+
+func (w *WiretapExtension) recoverJSONSeenLocked(b []byte) {
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var parsed map[string]any
+		if json.Unmarshal([]byte(line), &parsed) == nil && parsed != nil {
+			if seqNum, ok := parsed["seq"].(float64); ok {
+				w.remember(fmt.Sprintf("seq:%d", uint64(seqNum)))
+			} else if parsed["kind"] == "post" {
+				if envMap, _ := parsed["envelope"].(map[string]any); envMap != nil {
+					if id, ok := envMap["id"].(string); ok && id != "" {
+						w.remember("post:" + id)
+					}
+				}
+			} else if parsed["kind"] == "runtime" {
+				if id, ok := parsed["id"].(string); ok && id != "" {
+					w.remember("evt:" + id)
+				}
+			}
+		}
+	}
+}
+
+func (w *WiretapExtension) recoverProtobufSeenLocked(data []byte) {
+	codec := wire.NewProtobufV2Codec()
+	off := 0
+	for off+4 <= len(data) {
+		frameLen := binary.BigEndian.Uint32(data[off : off+4])
+		off += 4
+		if frameLen == 0 || int(frameLen) > maxWiretapProtoFrameBytes || len(data)-off < int(frameLen) {
+			break
+		}
+		frame := data[off : off+int(frameLen)]
+		off += int(frameLen)
+		pbEv, err := codec.UnmarshalBackboneEvent(frame)
+		if err != nil || pbEv == nil {
+			continue
+		}
+		if pbEv.Seq > 0 {
+			w.remember(fmt.Sprintf("seq:%d", pbEv.Seq))
+		} else if post := pbEv.GetPost(); post != nil && post.Envelope != nil && post.Envelope.Id != "" {
+			w.remember("post:" + post.Envelope.Id)
+		} else if rt := pbEv.GetRuntime(); rt != nil && rt.Id != "" {
+			w.remember("evt:" + rt.Id)
+		}
+	}
 }
 
 func projectTapRecord(ev BackboneEvent) map[string]any {
@@ -266,8 +348,25 @@ func (w *WiretapExtension) OnEvent(_ context.Context, ev BackboneEvent, _ Extens
 	record := projectTapRecord(ev)
 	if w.sinkPath != "" {
 		_ = os.MkdirAll(filepath.Dir(w.sinkPath), 0o700)
-		b, _ := json.Marshal(record)
-		b = append(b, '\n')
+		var b []byte
+		if w.format == WiretapFormatProtobuf {
+			pbEv, pErr := backboneEventToProtoScrubbed(ev)
+			if pErr != nil {
+				w.mu.Unlock()
+				return nil, pErr
+			}
+			payload, mErr := wire.NewProtobufV2Codec().MarshalBackboneEvent(pbEv)
+			if mErr != nil {
+				w.mu.Unlock()
+				return nil, mErr
+			}
+			b = make([]byte, 4+len(payload))
+			binary.BigEndian.PutUint32(b[:4], uint32(len(payload)))
+			copy(b[4:], payload)
+		} else {
+			b, _ = json.Marshal(record)
+			b = append(b, '\n')
+		}
 		fd, err := os.OpenFile(w.sinkPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			w.mu.Unlock()
@@ -299,7 +398,7 @@ func (w *WiretapExtension) OnEvent(_ context.Context, ev BackboneEvent, _ Extens
 	return map[string]any{"tapped": true, "seq": record["seq"], "kind": ev.Kind}, nil
 }
 
-// ReadSink reads the NDJSON sink file or in-memory ring buffer.
+// ReadSink reads the NDJSON or Protobuf v2 sink file, or the in-memory ring buffer.
 func (w *WiretapExtension) ReadSink() ([]map[string]any, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -316,6 +415,12 @@ func (w *WiretapExtension) ReadSink() ([]map[string]any, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if len(b) == 0 {
+		return nil, nil
+	}
+	if w.format == WiretapFormatProtobuf || isProtobufSinkData(b) {
+		return readProtobufSink(b)
 	}
 	var out []map[string]any
 	for _, line := range strings.Split(string(b), "\n") {
@@ -351,6 +456,7 @@ func (w *WiretapExtension) Health(context.Context) (map[string]any, error) {
 	res := map[string]any{
 		"ok":           true,
 		"mode":         w.mode,
+		"format":       w.format,
 		"capabilities": w.Capabilities(),
 		"written":      w.writtenCount,
 	}
@@ -358,6 +464,375 @@ func (w *WiretapExtension) Health(context.Context) (map[string]any, error) {
 		res["path"] = w.sinkPath
 	}
 	return res, nil
+}
+
+func isProtobufSinkData(data []byte) bool {
+	return len(data) >= 8 && wire.IsProtobufV2(data[4:8])
+}
+
+func readProtobufSink(data []byte) ([]map[string]any, error) {
+	codec := wire.NewProtobufV2Codec()
+	var out []map[string]any
+	off := 0
+	for off < len(data) {
+		if len(data)-off < 4 {
+			return nil, buserr.New("bad_event", "truncated wiretap protobuf frame length header")
+		}
+		frameLen := binary.BigEndian.Uint32(data[off : off+4])
+		off += 4
+		if frameLen == 0 || int(frameLen) > maxWiretapProtoFrameBytes {
+			return nil, buserr.New("bad_event", fmt.Sprintf("invalid wiretap protobuf frame length %d", frameLen))
+		}
+		if len(data)-off < int(frameLen) {
+			return nil, buserr.New("bad_event", "truncated wiretap protobuf frame body")
+		}
+		frame := data[off : off+int(frameLen)]
+		off += int(frameLen)
+		pbEv, err := codec.UnmarshalBackboneEvent(frame)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tapRecordFromProto(pbEv))
+	}
+	return out, nil
+}
+
+func tapRecordFromProto(pbEv *agentbusv2.BackboneEvent) map[string]any {
+	rec := wire.BackboneEventToMap(pbEv)
+	if rec == nil {
+		return map[string]any{}
+	}
+	if envObj, ok := rec["envelope"].(*envelope.Envelope); ok && envObj != nil {
+		rec["envelope"] = envelopeToMap(envObj)
+	}
+	return rec
+}
+
+func envelopeToMap(e *envelope.Envelope) map[string]any {
+	if e == nil {
+		return nil
+	}
+	var room any
+	if e.Room != nil {
+		room = *e.Room
+	}
+	var replyTo any
+	if e.ReplyTo != nil {
+		replyTo = *e.ReplyTo
+	}
+	var ttl any
+	if e.TTL != nil {
+		ttl = *e.TTL
+	}
+	refs := e.Refs
+	if refs == nil {
+		refs = []string{}
+	}
+	via := e.Via
+	if via == nil {
+		via = []string{}
+	}
+	m := map[string]any{
+		"id":       e.ID,
+		"room":     room,
+		"thread":   e.Thread,
+		"from":     e.From,
+		"to":       e.To,
+		"marker":   e.Marker,
+		"subject":  e.Subject,
+		"body":     e.Body,
+		"refs":     refs,
+		"reply_to": replyTo,
+		"needs":    e.Needs,
+		"ts":       e.TS,
+		"ttl":      ttl,
+		"via":      via,
+	}
+	if e.V != nil {
+		m["v"] = *e.V
+	}
+	if e.Protocol != nil {
+		m["protocol"] = map[string]any{
+			"id":       e.Protocol.ID,
+			"sequence": e.Protocol.Sequence,
+			"revision": e.Protocol.Revision,
+			"digest":   e.Protocol.Digest,
+		}
+	}
+	if len(e.ProtocolFields) > 0 {
+		m["protocol_fields"] = e.ProtocolFields
+	}
+	if e.SessionAuth != nil {
+		m["session_auth"] = map[string]any{
+			"id":  e.SessionAuth.ID,
+			"sig": e.SessionAuth.Sig,
+		}
+	}
+	return m
+}
+
+func backboneEventToProtoScrubbed(ev BackboneEvent) (*agentbusv2.BackboneEvent, error) {
+	clean := ScrubEvent(ev)
+	ts := clean.TS
+	if ts == "" {
+		ts = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	src := clean.Source
+	if src == "" {
+		src = "nats"
+	}
+	var seq uint64
+	if clean.Seq != nil {
+		seq = *clean.Seq
+	}
+	pb := &agentbusv2.BackboneEvent{
+		V:      1,
+		Seq:    seq,
+		Cursor: clean.Cursor,
+		Ts:     ts,
+		Source: src,
+	}
+	if parsedT, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+		pb.TsUnixNs = parsedT.UTC().UnixNano()
+	}
+
+	switch clean.Kind {
+	case "post":
+		var envProto *agentbusv2.Envelope
+		if clean.Envelope != nil {
+			scrubbed := clean.Envelope.Clone()
+			scrubbed.Subject = secrets.ScrubText(scrubbed.Subject)
+			scrubbed.Body = secrets.ScrubText(scrubbed.Body)
+			scrubbed.Thread = secrets.ScrubText(scrubbed.Thread)
+			for i, r := range scrubbed.Refs {
+				scrubbed.Refs[i] = secrets.ScrubText(r)
+			}
+			if scrubbed.ProtocolFields != nil {
+				if rm, ok := secrets.RedactDeep(scrubbed.ProtocolFields).(map[string]any); ok {
+					scrubbed.ProtocolFields = rm
+				}
+			}
+			envProto = wire.EnvelopeToProto(scrubbed)
+		}
+		pb.Body = &agentbusv2.BackboneEvent_Post{
+			Post: &agentbusv2.PostEvent{
+				Envelope: envProto,
+				Targets:  slices.Clone(clean.Targets),
+			},
+		}
+	case "create":
+		pb.Body = &agentbusv2.BackboneEvent_CreateRoom{
+			CreateRoom: &agentbusv2.CreateRoomEvent{
+				Room: roomMapToProto(clean.Room),
+			},
+		}
+	case "update":
+		chProto := &agentbusv2.RoomUpdateChanges{}
+		if chMap, ok := clean.Changes.(map[string]any); ok {
+			if p, ok := chMap["purpose"].(string); ok {
+				sc := secrets.ScrubText(p)
+				chProto.Purpose = &sc
+			}
+			if sub, hasSub := chMap["subject"]; hasSub {
+				if sub == nil {
+					chProto.ClearSubject = true
+				} else if s, ok := sub.(string); ok {
+					sc := secrets.ScrubText(s)
+					chProto.Subject = &sc
+				}
+			}
+			if rawRefs, hasRefs := chMap["refs"]; hasRefs {
+				chProto.ReplaceRefs = true
+				refs := strSliceVal(rawRefs)
+				for i, r := range refs {
+					refs[i] = secrets.ScrubText(r)
+				}
+				chProto.Refs = refs
+			}
+		}
+		pb.Body = &agentbusv2.BackboneEvent_UpdateRoom{
+			UpdateRoom: &agentbusv2.UpdateRoomEvent{
+				Name:    secrets.ScrubText(clean.Name),
+				Changes: chProto,
+			},
+		}
+	case "members":
+		pb.Body = &agentbusv2.BackboneEvent_Members{
+			Members: &agentbusv2.MembersEvent{
+				Name:    secrets.ScrubText(clean.Name),
+				Changes: memberChangesToProto(clean.Changes),
+			},
+		}
+	case "archive":
+		at := clean.At
+		if at == "" {
+			at = ts
+		}
+		pb.Body = &agentbusv2.BackboneEvent_ArchiveRoom{
+			ArchiveRoom: &agentbusv2.ArchiveRoomEvent{
+				Name: secrets.ScrubText(clean.Name),
+				At:   at,
+			},
+		}
+	case "protocol":
+		pb.Body = &agentbusv2.BackboneEvent_ProtocolBarrier{
+			ProtocolBarrier: &agentbusv2.ProtocolBarrierEvent{
+				Previous: secrets.ScrubText(strVal(clean.Previous)),
+				Ref:      protocolRefAnyToProto(clean.Ref),
+			},
+		}
+	case "binding":
+		pb.Body = &agentbusv2.BackboneEvent_Binding{
+			Binding: &agentbusv2.BindingEvent{
+				Endpoint:  secrets.ScrubText(strVal(clean.Endpoint)),
+				Principal: secrets.ScrubText(strVal(clean.Principal)),
+			},
+		}
+	case "runtime":
+		tier := clean.Tier
+		if tier == "" {
+			tier = "runtime"
+		}
+		actor := ""
+		if clean.Actor != nil {
+			actor = secrets.ScrubText(*clean.Actor)
+		}
+		dataObj := clean.Data
+		if dataObj == nil {
+			dataObj = map[string]any{}
+		}
+		dataBytes, _ := json.Marshal(secrets.RedactDeep(dataObj))
+		pb.Body = &agentbusv2.BackboneEvent_Runtime{
+			Runtime: &agentbusv2.RuntimeEvent{
+				Id:        clean.ID,
+				EventType: clean.EventType,
+				Tier:      tier,
+				Actor:     actor,
+				DataJson:  string(dataBytes),
+			},
+		}
+	default:
+		dataBytes, _ := json.Marshal(secrets.RedactDeep(cloneEventJSON(clean)))
+		pb.Body = &agentbusv2.BackboneEvent_Runtime{
+			Runtime: &agentbusv2.RuntimeEvent{
+				Id:        clean.ID,
+				EventType: clean.Kind,
+				Tier:      "custom",
+				DataJson:  string(dataBytes),
+			},
+		}
+	}
+	return pb, nil
+}
+
+func roomMapToProto(rm map[string]any) *agentbusv2.Room {
+	if rm == nil {
+		return nil
+	}
+	out := &agentbusv2.Room{
+		Name:      secrets.ScrubText(strVal(rm["name"])),
+		Owner:     secrets.ScrubText(strVal(rm["owner"])),
+		Purpose:   secrets.ScrubText(strVal(rm["purpose"])),
+		Private:   boolVal(rm["private"]),
+		State:     wire.RoomStateToProto(strVal(rm["state"])),
+		CreatedAt: strVal(rm["created_at"]),
+	}
+	if s, ok := rm["subject"].(string); ok {
+		sc := secrets.ScrubText(s)
+		out.Subject = &sc
+	}
+	if s, ok := rm["archived_at"].(string); ok && s != "" {
+		out.ArchivedAt = &s
+		if parsedT, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			out.ArchivedUnixNs = parsedT.UTC().UnixNano()
+		}
+	}
+	if out.CreatedAt != "" {
+		if parsedT, err := time.Parse(time.RFC3339Nano, out.CreatedAt); err == nil {
+			out.CreatedUnixNs = parsedT.UTC().UnixNano()
+		}
+	}
+	if refs := strSliceVal(rm["refs"]); len(refs) > 0 {
+		scrubbed := make([]string, len(refs))
+		for i, r := range refs {
+			scrubbed[i] = secrets.ScrubText(r)
+		}
+		out.Refs = scrubbed
+	}
+	return out
+}
+
+func memberChangesToProto(raw any) []*agentbusv2.MemberChange {
+	var out []*agentbusv2.MemberChange
+	add := func(addr, status string) {
+		if addr != "" && status != "" {
+			out = append(out, &agentbusv2.MemberChange{
+				Address: secrets.ScrubText(addr),
+				Status:  secrets.ScrubText(status),
+			})
+		}
+	}
+	switch v := raw.(type) {
+	case [][]string:
+		for _, pair := range v {
+			if len(pair) >= 2 {
+				add(pair[0], pair[1])
+			}
+		}
+	case []any:
+		for _, item := range v {
+			switch it := item.(type) {
+			case []any:
+				if len(it) >= 2 {
+					add(strVal(it[0]), strVal(it[1]))
+				}
+			case []string:
+				if len(it) >= 2 {
+					add(it[0], it[1])
+				}
+			case map[string]any:
+				add(strVal(it["address"]), strVal(it["status"]))
+			}
+		}
+	}
+	return out
+}
+
+func protocolRefAnyToProto(raw any) *agentbusv2.ProtocolRef {
+	switch v := raw.(type) {
+	case *envelope.ProtocolRef:
+		return wire.ProtocolRefToProto(v)
+	case map[string]any:
+		var seq uint64
+		switch sv := v["sequence"].(type) {
+		case uint64:
+			seq = sv
+		case int:
+			if sv > 0 {
+				seq = uint64(sv)
+			}
+		case int64:
+			if sv > 0 {
+				seq = uint64(sv)
+			}
+		case float64:
+			if sv > 0 {
+				seq = uint64(sv)
+			}
+		case json.Number:
+			if n, err := sv.Int64(); err == nil && n > 0 {
+				seq = uint64(n)
+			}
+		}
+		return &agentbusv2.ProtocolRef{
+			Id:       strVal(v["id"]),
+			Sequence: seq,
+			Revision: strVal(v["revision"]),
+			Digest:   strVal(v["digest"]),
+		}
+	default:
+		return nil
+	}
 }
 
 func nullIfEmpty(s string) any {

@@ -2,8 +2,10 @@ package extensions
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -23,9 +25,11 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/events"
+	agentbusv2 "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2"
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
+	"github.com/ryanhelms/agent-bus/internal/wire"
 )
 
 func startExtTestNats(t *testing.T) (string, func()) {
@@ -513,5 +517,531 @@ func TestExtensionHostNatsTailCircuitDLQAndBridge(t *testing.T) {
 	st, err := host.Status(ctx)
 	if err != nil || st["running"] != true {
 		t.Fatalf("unexpected status: %+v err=%v", st, err)
+	}
+}
+
+func TestDecodeNatsBackboneMsgDualCodec(t *testing.T) {
+	pbCodec := wire.NewProtobufV2Codec()
+	msgTime := time.Date(2026, 6, 1, 12, 30, 0, 0, time.UTC)
+
+	subj := "release-room"
+	updPurpose := "updated purpose"
+	envObj := makeTestEnv(t, "post-ev-1", "agent-a", "agent-b", "dual codec subject", "dual codec body")
+	envObj.Protocol = &envelope.ProtocolRef{
+		ID:       "agent-bus",
+		Sequence: 3,
+		Revision: "rev-abc",
+		Digest:   "dig-123",
+	}
+	envObj.ProtocolFields = map[string]any{"priority": int64(2), "ready": true}
+
+	pbCases := []struct {
+		name  string
+		seq   uint64
+		pb    *agentbusv2.BackboneEvent
+		jsonV map[string]any
+		check func(t *testing.T, ev BackboneEvent)
+	}{
+		{
+			name: "post",
+			seq:  11,
+			pb: &agentbusv2.BackboneEvent{
+				V:      2,
+				Seq:    11,
+				Ts:     envObj.TS,
+				Source: "nats",
+				Body: &agentbusv2.BackboneEvent_Post{
+					Post: &agentbusv2.PostEvent{
+						Envelope: wire.EnvelopeToProto(envObj),
+						Targets:  []string{"agent-b", "agent-c"},
+					},
+				},
+			},
+			jsonV: map[string]any{
+				"v":        1,
+				"kind":     "post",
+				"envelope": envObj,
+				"targets":  []string{"agent-b", "agent-c"},
+			},
+			check: func(t *testing.T, ev BackboneEvent) {
+				if ev.Kind != "post" || ev.Seq == nil || *ev.Seq != 11 || ev.Cursor != natsutil.CursorFor(11) {
+					t.Fatalf("post metadata mismatch: %+v", ev)
+				}
+				if ev.Envelope == nil || ev.Envelope.ID != "post-ev-1" || ev.Envelope.Body != "dual codec body" {
+					t.Fatalf("post envelope mismatch: %+v", ev.Envelope)
+				}
+				if ev.Envelope.Protocol == nil || ev.Envelope.Protocol.Revision != "rev-abc" {
+					t.Fatalf("post envelope protocol ref mismatch: %+v", ev.Envelope.Protocol)
+				}
+				if len(ev.Targets) != 2 || ev.Targets[0] != "agent-b" || ev.Targets[1] != "agent-c" {
+					t.Fatalf("post targets mismatch: %v", ev.Targets)
+				}
+			},
+		},
+		{
+			name: "create",
+			seq:  12,
+			pb: &agentbusv2.BackboneEvent{
+				V:   2,
+				Seq: 12,
+				Body: &agentbusv2.BackboneEvent_CreateRoom{
+					CreateRoom: &agentbusv2.CreateRoomEvent{
+						Room: &agentbusv2.Room{
+							Name:      "ops-room",
+							Owner:     "agent-a",
+							Purpose:   "incident coordination",
+							Subject:   &subj,
+							Private:   true,
+							State:     agentbusv2.RoomState_ROOM_STATE_OPEN,
+							Refs:      []string{"https://example.test/doc/1"},
+							CreatedAt: "2026-06-01T12:00:00.000Z",
+						},
+					},
+				},
+			},
+			jsonV: map[string]any{
+				"v":    1,
+				"kind": "create",
+				"room": map[string]any{
+					"name":       "ops-room",
+					"owner":      "agent-a",
+					"purpose":    "incident coordination",
+					"subject":    subj,
+					"private":    true,
+					"state":      "open",
+					"refs":       []string{"https://example.test/doc/1"},
+					"created_at": "2026-06-01T12:00:00.000Z",
+				},
+			},
+			check: func(t *testing.T, ev BackboneEvent) {
+				if ev.Kind != "create" || ev.Room == nil || ev.Room["name"] != "ops-room" || ev.Room["owner"] != "agent-a" {
+					t.Fatalf("create room mismatch: %+v", ev)
+				}
+				if ev.TS != "2026-06-01T12:00:00.000Z" {
+					t.Fatalf("create TS = %q, want 2026-06-01T12:00:00.000Z", ev.TS)
+				}
+				refs, ok := ev.Room["refs"].([]any)
+				if !ok || len(refs) != 1 || refs[0] != "https://example.test/doc/1" {
+					t.Fatalf("create room refs mismatch: %#v", ev.Room["refs"])
+				}
+			},
+		},
+		{
+			name: "update",
+			seq:  13,
+			pb: &agentbusv2.BackboneEvent{
+				V:   2,
+				Seq: 13,
+				Body: &agentbusv2.BackboneEvent_UpdateRoom{
+					UpdateRoom: &agentbusv2.UpdateRoomEvent{
+						Name: "ops-room",
+						Changes: &agentbusv2.RoomUpdateChanges{
+							Purpose:      &updPurpose,
+							ClearSubject: true,
+							ReplaceRefs:  true,
+							Refs:         []string{"https://example.test/doc/2"},
+						},
+					},
+				},
+			},
+			jsonV: map[string]any{
+				"v":    1,
+				"kind": "update",
+				"name": "ops-room",
+				"changes": map[string]any{
+					"purpose": updPurpose,
+					"subject": nil,
+					"refs":    []string{"https://example.test/doc/2"},
+				},
+			},
+			check: func(t *testing.T, ev BackboneEvent) {
+				if ev.Kind != "update" || ev.Name != "ops-room" {
+					t.Fatalf("update mismatch: %+v", ev)
+				}
+				ch, ok := ev.Changes.(map[string]any)
+				if !ok || ch["purpose"] != updPurpose {
+					t.Fatalf("update changes mismatch: %#v", ev.Changes)
+				}
+				if v, hasSub := ch["subject"]; !hasSub || v != nil {
+					t.Fatalf("expected subject=nil on ClearSubject, got %#v", ch)
+				}
+				refs, ok := ch["refs"].([]any)
+				if !ok || len(refs) != 1 || refs[0] != "https://example.test/doc/2" {
+					t.Fatalf("update refs mismatch: %#v", ch["refs"])
+				}
+			},
+		},
+		{
+			name: "members",
+			seq:  14,
+			pb: &agentbusv2.BackboneEvent{
+				V:   2,
+				Seq: 14,
+				Body: &agentbusv2.BackboneEvent_Members{
+					Members: &agentbusv2.MembersEvent{
+						Name: "ops-room",
+						Changes: []*agentbusv2.MemberChange{
+							{Address: "agent-b", Status: "invited"},
+							{Address: "agent-c", Status: "member"},
+						},
+					},
+				},
+			},
+			jsonV: map[string]any{
+				"v":       1,
+				"kind":    "members",
+				"name":    "ops-room",
+				"changes": [][]string{{"agent-b", "invited"}, {"agent-c", "member"}},
+			},
+			check: func(t *testing.T, ev BackboneEvent) {
+				if ev.Kind != "members" || ev.Name != "ops-room" {
+					t.Fatalf("members mismatch: %+v", ev)
+				}
+				rows, ok := ev.Changes.([]any)
+				if !ok || len(rows) != 2 {
+					t.Fatalf("members changes mismatch: %#v", ev.Changes)
+				}
+				p0, ok0 := rows[0].([]any)
+				p1, ok1 := rows[1].([]any)
+				if !ok0 || !ok1 || p0[0] != "agent-b" || p0[1] != "invited" || p1[0] != "agent-c" || p1[1] != "member" {
+					t.Fatalf("members change pairs mismatch: %#v", rows)
+				}
+			},
+		},
+		{
+			name: "archive",
+			seq:  15,
+			pb: &agentbusv2.BackboneEvent{
+				V:   2,
+				Seq: 15,
+				Body: &agentbusv2.BackboneEvent_ArchiveRoom{
+					ArchiveRoom: &agentbusv2.ArchiveRoomEvent{
+						Name: "ops-room",
+						At:   "2026-06-01T14:00:00.000Z",
+					},
+				},
+			},
+			jsonV: map[string]any{
+				"v":    1,
+				"kind": "archive",
+				"name": "ops-room",
+				"at":   "2026-06-01T14:00:00.000Z",
+			},
+			check: func(t *testing.T, ev BackboneEvent) {
+				if ev.Kind != "archive" || ev.Name != "ops-room" || ev.At != "2026-06-01T14:00:00.000Z" || ev.TS != "2026-06-01T14:00:00.000Z" {
+					t.Fatalf("archive mismatch: %+v", ev)
+				}
+			},
+		},
+		{
+			name: "protocol",
+			seq:  16,
+			pb: &agentbusv2.BackboneEvent{
+				V:   2,
+				Seq: 16,
+				Body: &agentbusv2.BackboneEvent_ProtocolBarrier{
+					ProtocolBarrier: &agentbusv2.ProtocolBarrierEvent{
+						Previous: "rev-0",
+						Ref: &agentbusv2.ProtocolRef{
+							Id:       "agent-bus",
+							Sequence: 4,
+							Revision: "rev-1",
+							Digest:   "dig-4",
+						},
+					},
+				},
+			},
+			jsonV: map[string]any{
+				"v":        1,
+				"kind":     "protocol",
+				"previous": "rev-0",
+				"ref": map[string]any{
+					"id":       "agent-bus",
+					"sequence": 4,
+					"revision": "rev-1",
+					"digest":   "dig-4",
+				},
+			},
+			check: func(t *testing.T, ev BackboneEvent) {
+				if ev.Kind != "protocol" || ev.Previous != "rev-0" {
+					t.Fatalf("protocol mismatch: %+v", ev)
+				}
+				refMap, ok := ev.Ref.(map[string]any)
+				if !ok || refMap["id"] != "agent-bus" || refMap["revision"] != "rev-1" || refMap["digest"] != "dig-4" {
+					t.Fatalf("protocol ref mismatch: %#v", ev.Ref)
+				}
+			},
+		},
+		{
+			name: "binding",
+			seq:  17,
+			pb: &agentbusv2.BackboneEvent{
+				V:   2,
+				Seq: 17,
+				Body: &agentbusv2.BackboneEvent_Binding{
+					Binding: &agentbusv2.BindingEvent{
+						Endpoint:  "agent-a@host",
+						Principal: "agent-a",
+					},
+				},
+			},
+			jsonV: map[string]any{
+				"v":         1,
+				"kind":      "binding",
+				"endpoint":  "agent-a@host",
+				"principal": "agent-a",
+			},
+			check: func(t *testing.T, ev BackboneEvent) {
+				if ev.Kind != "binding" || ev.Endpoint != "agent-a@host" || ev.Principal != "agent-a" {
+					t.Fatalf("binding mismatch: %+v", ev)
+				}
+			},
+		},
+	}
+
+	for _, tc := range pbCases {
+		t.Run("protobuf_"+tc.name, func(t *testing.T) {
+			raw, err := pbCodec.MarshalBackboneEvent(tc.pb)
+			if err != nil {
+				t.Fatalf("MarshalBackboneEvent: %v", err)
+			}
+			if !wire.IsProtobufV2(raw) {
+				t.Fatalf("expected AB2 magic header, got %x", raw[:min(4, len(raw))])
+			}
+			ev, err := decodeNatsBackboneMsg(tc.seq, raw, msgTime, "nats")
+			if err != nil {
+				t.Fatalf("decodeNatsBackboneMsg(protobuf %s): %v", tc.name, err)
+			}
+			if ev.Source != "nats" {
+				t.Fatalf("expected source=nats, got %q", ev.Source)
+			}
+			tc.check(t, ev)
+		})
+
+		t.Run("json_"+tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.jsonV)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			ev, err := decodeNatsBackboneMsg(tc.seq, raw, msgTime, "nats")
+			if err != nil {
+				t.Fatalf("decodeNatsBackboneMsg(json %s): %v", tc.name, err)
+			}
+			if ev.Source != "nats" {
+				t.Fatalf("expected source=nats, got %q", ev.Source)
+			}
+			tc.check(t, ev)
+		})
+	}
+
+	// Corrupt protobuf payload with valid magic prefix fails cleanly.
+	corrupt := append([]byte{}, wire.MagicV2[:]...)
+	corrupt = append(corrupt, 0xff, 0xff, 0xff, 0xff)
+	if _, err := decodeNatsBackboneMsg(99, corrupt, msgTime, "nats"); err == nil {
+		t.Fatal("expected error decoding corrupt protobuf-v2 backbone payload")
+	}
+}
+
+func TestWiretapExtensionProtobufFormatScrubbingAndRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	// Format validation
+	if _, err := NewWiretapExtension(WiretapOptions{Name: "bad-fmt", Format: "xml"}); !buserr.HasCode(err, "bad_config") {
+		t.Fatalf("expected bad_config for invalid wiretap format, got %v", err)
+	}
+
+	sinkPath := filepath.Join(t.TempDir(), "wiretap.ab2")
+	wt, err := NewWiretapExtension(WiretapOptions{
+		Name:   "tap-proto",
+		Mode:   ModeTap,
+		Path:   sinkPath,
+		Format: WiretapFormatProtobuf,
+	})
+	if err != nil {
+		t.Fatalf("NewWiretapExtension(protobuf): %v", err)
+	}
+	if wt.Format() != WiretapFormatProtobuf {
+		t.Fatalf("Format() = %q, want protobuf", wt.Format())
+	}
+	if err := wt.SetFormat("invalid"); !buserr.HasCode(err, "bad_config") {
+		t.Fatalf("expected bad_config from SetFormat(invalid), got %v", err)
+	}
+	if err := wt.Start(ctx, ExtensionContext{Backbone: "nats"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Construct secret-shaped token dynamically (hygiene-safe) to assert scrubbing BEFORE protobuf encoding!
+	fakeSecret := "ghp" + "_" + strings.Repeat("Q", 36)
+	envWithSecret := makeTestEnv(t, "secret-msg-1", "agent-a", "agent-b", "leak "+fakeSecret, "body with "+fakeSecret)
+	envWithSecret.ProtocolFields = map[string]any{"note": "pf " + fakeSecret}
+
+	seq1 := uint64(1)
+	seq2 := uint64(2)
+	seq3 := uint64(3)
+	actor := "agent-a"
+
+	eventsToTap := []BackboneEvent{
+		{
+			Seq:      &seq1,
+			Cursor:   natsutil.CursorFor(seq1),
+			Kind:     "post",
+			TS:       envWithSecret.TS,
+			Source:   "nats",
+			Envelope: envWithSecret,
+			Targets:  []string{"agent-b"},
+		},
+		{
+			Seq:    &seq2,
+			Cursor: natsutil.CursorFor(seq2),
+			Kind:   "create",
+			TS:     "2026-06-01T12:01:00.000Z",
+			Source: "nats",
+			Room: map[string]any{
+				"name":       "sec-room",
+				"owner":      "agent-a",
+				"purpose":    "purpose " + fakeSecret,
+				"private":    true,
+				"state":      "open",
+				"created_at": "2026-06-01T12:01:00.000Z",
+				"refs":       []string{"https://example.test/r/1"},
+			},
+		},
+		{
+			Seq:    &seq3,
+			Cursor: natsutil.CursorFor(seq3),
+			Kind:   "binding",
+			TS:     "2026-06-01T12:02:00.000Z",
+			Source: "nats",
+			Endpoint:  "agent-a@host",
+			Principal: "agent-a",
+		},
+		{
+			// Seq-less runtime event tests evt:<id> dedupe recovery across restarts
+			ID:        "rt-evt-99",
+			Kind:      "runtime",
+			EventType: "extension.started",
+			Tier:      "runtime",
+			TS:        "2026-06-01T12:03:00.000Z",
+			Source:    "extension-host",
+			Actor:     &actor,
+			Data:      map[string]any{"detail": "seen " + fakeSecret},
+		},
+	}
+
+	for _, ev := range eventsToTap {
+		res, err := wt.OnEvent(ctx, ev, ExtensionContext{Backbone: "nats"})
+		if err != nil || res["tapped"] != true {
+			t.Fatalf("OnEvent(%s): res=%+v err=%v", ev.Kind, res, err)
+		}
+	}
+
+	// Verify exact binary framing on disk: [4-byte big-endian uint32 len][AB2\x00 + BackboneEvent MarshalVT]
+	rawDisk, err := os.ReadFile(sinkPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", sinkPath, err)
+	}
+	if bytes.Contains(rawDisk, []byte(fakeSecret)) {
+		t.Fatalf("raw secret leaked into binary protobuf wiretap sink!")
+	}
+	frameCount := 0
+	off := 0
+	for off < len(rawDisk) {
+		if len(rawDisk)-off < 4 {
+			t.Fatalf("truncated length header at offset %d", off)
+		}
+		fLen := int(binary.BigEndian.Uint32(rawDisk[off : off+4]))
+		off += 4
+		if fLen < 4 || len(rawDisk)-off < fLen {
+			t.Fatalf("invalid frame length %d at offset %d (remaining %d)", fLen, off, len(rawDisk)-off)
+		}
+		frame := rawDisk[off : off+fLen]
+		if !wire.IsProtobufV2(frame) {
+			t.Fatalf("frame %d missing AB2\\x00 magic prefix: %x", frameCount, frame[:4])
+		}
+		off += fLen
+		frameCount++
+	}
+	if frameCount != len(eventsToTap) {
+		t.Fatalf("expected %d framed protobuf records on disk, got %d", len(eventsToTap), frameCount)
+	}
+
+	// Verify ReadSink round-trips all frames cleanly with secrets redacted.
+	recs, err := wt.ReadSink()
+	if err != nil {
+		t.Fatalf("ReadSink(protobuf): %v", err)
+	}
+	if len(recs) != len(eventsToTap) {
+		t.Fatalf("ReadSink returned %d records, want %d", len(recs), len(eventsToTap))
+	}
+	if recs[0]["kind"] != "post" {
+		t.Fatalf("recs[0].kind = %v, want post", recs[0]["kind"])
+	}
+	envMap, ok := recs[0]["envelope"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected recs[0].envelope to be map[string]any, got %T", recs[0]["envelope"])
+	}
+	bodyStr, _ := envMap["body"].(string)
+	if strings.Contains(bodyStr, fakeSecret) || !strings.Contains(bodyStr, "[redacted") {
+		t.Fatalf("expected scrubbed envelope body in ReadSink, got %q", bodyStr)
+	}
+	roomMap, _ := recs[1]["room"].(map[string]any)
+	if purp, _ := roomMap["purpose"].(string); strings.Contains(purp, fakeSecret) || !strings.Contains(purp, "[redacted") {
+		t.Fatalf("expected scrubbed room purpose in ReadSink, got %q", purp)
+	}
+	if recs[2]["kind"] != "binding" || recs[2]["endpoint"] != "agent-a@host" {
+		t.Fatalf("unexpected binding record: %+v", recs[2])
+	}
+	if recs[3]["kind"] != "runtime" || recs[3]["id"] != "rt-evt-99" {
+		t.Fatalf("unexpected runtime record: %+v", recs[3])
+	}
+
+	// Restart recovery: new WiretapExtension pointing at same protobuf sink recovers seen keys and dedupes!
+	wtRestarted, err := NewWiretapExtension(WiretapOptions{
+		Name:   "tap-proto",
+		Mode:   ModeTap,
+		Path:   sinkPath,
+		Format: WiretapFormatProtobuf,
+	})
+	if err != nil {
+		t.Fatalf("NewWiretapExtension(restarted): %v", err)
+	}
+	if err := wtRestarted.Start(ctx, ExtensionContext{Backbone: "nats"}); err != nil {
+		t.Fatalf("restarted Start: %v", err)
+	}
+	sizeBefore := len(rawDisk)
+	for _, ev := range eventsToTap {
+		res, err := wtRestarted.OnEvent(ctx, ev, ExtensionContext{Backbone: "nats"})
+		if err != nil || res["skipped"] != true || res["duplicate"] != true {
+			t.Fatalf("expected duplicate skip after restart for %s, got res=%+v err=%v", ev.Kind, res, err)
+		}
+	}
+	afterDupBytes, err := os.ReadFile(sinkPath)
+	if err != nil || len(afterDupBytes) != sizeBefore {
+		t.Fatalf("duplicate events after restart mutated sink size: before=%d after=%d err=%v", sizeBefore, len(afterDupBytes), err)
+	}
+
+	// New seq event appends cleanly after restart.
+	seq4 := uint64(4)
+	resNew, err := wtRestarted.OnEvent(ctx, BackboneEvent{
+		Seq:       &seq4,
+		Cursor:    natsutil.CursorFor(seq4),
+		Kind:      "binding",
+		TS:        "2026-06-01T12:04:00.000Z",
+		Source:    "nats",
+		Endpoint:  "agent-b@host",
+		Principal: "agent-b",
+	}, ExtensionContext{Backbone: "nats"})
+	if err != nil || resNew["tapped"] != true {
+		t.Fatalf("expected new event after restart to tap cleanly, got res=%+v err=%v", resNew, err)
+	}
+	recsAfter, err := wtRestarted.ReadSink()
+	if err != nil || len(recsAfter) != len(eventsToTap)+1 {
+		t.Fatalf("expected %d records after restart append, got %d (err=%v)", len(eventsToTap)+1, len(recsAfter), err)
+	}
+
+	// Health exposes format=protobuf.
+	h, err := wtRestarted.Health(ctx)
+	if err != nil || h["format"] != WiretapFormatProtobuf {
+		t.Fatalf("expected Health format=protobuf, got %+v err=%v", h, err)
 	}
 }
