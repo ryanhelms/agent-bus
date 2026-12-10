@@ -1,0 +1,285 @@
+export type UiMode = 'readonly' | 'operator';
+export type ActorKind = 'operator' | 'agent';
+export type SignatureState = 'none' | 'signed' | 'verified';
+export type EnvelopeNeeds = 'none' | 'answer' | 'ack';
+export type RecordState = 'pending' | 'claimed' | 'done' | 'failed' | 'skipped';
+export type ExtensionState = 'running' | 'paused' | 'failing' | 'idle';
+export type DoctorLevel = 'ok' | 'warn' | 'fail';
+
+export interface OperatorAttribution {
+  readonly handle: string;
+  readonly name: string;
+  readonly email?: string | undefined;
+}
+
+export interface IdentityRecord {
+  readonly address: string;
+  readonly agentName: string | null;
+  readonly alias: string;
+  readonly host: string;
+  readonly actorKind: ActorKind;
+  readonly operator: OperatorAttribution | null;
+  readonly repository: string | null;
+  readonly active: boolean;
+  readonly leaseUntil: string | null;
+  readonly presence: string | null;
+  readonly viewingRoom: string | null;
+  readonly collisionPolicy: string | null;
+  readonly sessionFingerprint: string | null;
+  readonly metadata: Readonly<Record<string, string>>;
+}
+
+export interface RoomMember {
+  readonly address: string;
+  readonly actorKind: ActorKind;
+  readonly status: string;
+  readonly at: string | null;
+}
+
+export interface RoomViewer {
+  readonly address: string;
+  readonly alias: string;
+  readonly actorKind: ActorKind;
+  readonly operator: OperatorAttribution | null;
+  readonly presence: string;
+  readonly since: string | null;
+}
+
+export interface RoomRecord {
+  readonly name: string;
+  readonly owner: string;
+  readonly purpose: string | null;
+  readonly isPrivate: boolean;
+  readonly state: 'open' | 'archived';
+  readonly archivedAt: string | null;
+  readonly refs: readonly string[];
+  readonly members: readonly RoomMember[];
+  readonly viewers: readonly RoomViewer[];
+}
+
+export interface EnvelopeProtocolMeta {
+  readonly id: string;
+  readonly sequence: number;
+  readonly revision: string;
+}
+
+export interface EnvelopeRecord {
+  readonly id: string;
+  readonly seq: number;
+  readonly ts: string;
+  readonly from: string;
+  readonly fromAlias: string;
+  readonly actorKind: ActorKind;
+  readonly operator: OperatorAttribution | null;
+  readonly signatureState: SignatureState;
+  readonly to: string;
+  readonly room: string | null;
+  readonly thread: string | null;
+  readonly marker: string;
+  readonly subject: string;
+  readonly body: string;
+  readonly needs: EnvelopeNeeds;
+  readonly replyTo: string | null;
+  readonly refs: readonly string[];
+  readonly ttl: number | null;
+  readonly expiresAt: string | null;
+  readonly via: readonly string[];
+  readonly protocol: EnvelopeProtocolMeta | null;
+  readonly fields: Readonly<Record<string, string>>;
+  readonly handled: boolean;
+  readonly timedOut: boolean;
+}
+
+export interface BusRecordItem {
+  readonly id: string;
+  readonly sink: string;
+  readonly state: RecordState;
+  readonly claimedBy: string | null;
+  readonly leaseUntil: string | null;
+  readonly updatedAt: string | null;
+  readonly refs: readonly string[];
+  readonly attempts: number;
+  readonly lastError: string | null;
+}
+
+export interface ProtocolRuleItem {
+  readonly marker: string;
+  readonly summary: string;
+}
+
+export interface ProtocolHead {
+  readonly id: string;
+  readonly title: string;
+  readonly revision: string;
+  readonly sequence: number;
+  readonly activatedAt: string | null;
+  readonly source: string;
+  readonly markers: readonly string[];
+  readonly rules: readonly ProtocolRuleItem[];
+}
+
+export interface ProtocolVersion {
+  readonly sequence: number;
+  readonly revision: string;
+  readonly publishedBy: string | null;
+  readonly at: string | null;
+  readonly state: 'active' | 'superseded';
+}
+
+export interface ProtocolAdoptionRow {
+  readonly identity: string;
+  readonly sequenceHeld: number | null;
+  readonly lagging: boolean;
+}
+
+export interface ExtensionRecord {
+  readonly name: string;
+  readonly type: string;
+  readonly mode: string;
+  readonly state: ExtensionState;
+  readonly checkpoint: number;
+  readonly lag: number;
+  readonly dlqCount: number;
+}
+
+export interface ExtensionDlqEntry {
+  readonly seq: number;
+  readonly error: string;
+  readonly at: string | null;
+  readonly attempts: number;
+}
+
+export interface ExtensionDetailPayload {
+  readonly name: string;
+  readonly health: Readonly<Record<string, string>>;
+  readonly dlq: readonly ExtensionDlqEntry[];
+}
+
+export interface EnrollRequest {
+  readonly id: string;
+  readonly requester: string;
+  readonly host: string;
+  readonly fingerprint: string;
+  readonly requestedAt: string | null;
+  readonly expiresAt: string | null;
+}
+
+export interface EnrollAutoStatus {
+  readonly enabled: boolean;
+  readonly until: string | null;
+}
+
+export interface AdapterState {
+  readonly adapter: string;
+  readonly paused: boolean;
+  readonly pausedSince: string | null;
+  readonly pausedBy: string | null;
+  readonly reason: string | null;
+}
+
+export interface DoctorCheck {
+  readonly id: string;
+  readonly level: DoctorLevel;
+  readonly detail: string;
+  readonly fix: string | null;
+}
+
+export interface DoctorReport {
+  readonly ranAt: string | null;
+  readonly ok: number;
+  readonly warn: number;
+  readonly fail: number;
+  readonly checks: readonly DoctorCheck[];
+}
+
+export interface ConfigExplainRow {
+  readonly key: string;
+  readonly value: string;
+  readonly source: string;
+}
+
+export interface ServiceStatus {
+  readonly state: string;
+  readonly uptime: string | null;
+  readonly healthy: boolean;
+}
+
+export interface UpdateStatus {
+  readonly currentVersion: string | null;
+  readonly latestVersion: string | null;
+  readonly updateAvailable: boolean;
+}
+
+export interface NatsBucket {
+  readonly name: string;
+  readonly kind: string;
+}
+
+export interface NatsGrant {
+  readonly subject: string;
+  readonly publish: boolean;
+  readonly subscribe: boolean;
+  readonly broad: boolean;
+}
+
+export interface NatsTopology {
+  readonly stream: string | null;
+  readonly buckets: readonly NatsBucket[];
+  readonly grants: readonly NatsGrant[];
+}
+
+export interface StatusSummary {
+  readonly version: string | null;
+  readonly busMode: string;
+  readonly routes: readonly string[];
+  readonly endpointHost: string | null;
+  readonly identity: string | null;
+}
+
+export interface UiSnapshot {
+  readonly ts: string;
+  readonly ready: boolean;
+  readonly connected: boolean;
+  readonly lastSyncAt: string | null;
+  readonly lastError: string | null;
+  readonly mode: UiMode;
+  readonly actingOperator: OperatorAttribution | null;
+  readonly sourceKind: 'mcp' | 'cli';
+  readonly status: StatusSummary;
+  readonly adapters: readonly AdapterState[];
+  readonly service: ServiceStatus;
+  readonly updates: UpdateStatus;
+  readonly identities: readonly IdentityRecord[];
+  readonly rooms: readonly RoomRecord[];
+  readonly envelopes: readonly EnvelopeRecord[];
+  readonly openRequestIds: readonly string[];
+  readonly timeoutIds: readonly string[];
+  readonly records: readonly BusRecordItem[];
+  readonly protocol: {
+    readonly head: ProtocolHead | null;
+    readonly versions: readonly ProtocolVersion[];
+    readonly adoption: readonly ProtocolAdoptionRow[];
+  };
+  readonly extensions: readonly ExtensionRecord[];
+  readonly enrollment: {
+    readonly autoRelease: EnrollAutoStatus;
+    readonly pending: readonly EnrollRequest[];
+  };
+  readonly doctor: DoctorReport | null;
+}
+
+export interface HealthPayload {
+  readonly ok: boolean;
+  readonly ready: boolean;
+  readonly mode: UiMode;
+  readonly source: 'mcp' | 'cli';
+  readonly version: string | null;
+  readonly bootedAt: string;
+  readonly lastSyncAt: string | null;
+  readonly lastError: string | null;
+  readonly eventSeq: number;
+  readonly envelopes: number;
+  readonly rooms: number;
+  readonly identities: number;
+  readonly clients: number;
+}

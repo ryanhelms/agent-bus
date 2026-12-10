@@ -18,7 +18,7 @@ okf_version: "0.2"
 
 ## Architecture & Extensibility
 
-- [Architecture & Extending](architecture/index.md) — Go v2.3 runtime package layout, thin multi-harness plugin, three-tier pluggability, out-of-process JSON-RPC sidecars, signed webhooks, and interceptors
+- [Architecture & Extending](architecture/index.md) — Go v2.3 runtime package layout, thin multi-harness plugin, three-tier pluggability, out-of-process JSON-RPC sidecars, signed webhooks, interceptors, and the Portable Web UI
 
 ## Reference
 

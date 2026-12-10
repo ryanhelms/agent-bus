@@ -1,0 +1,13 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: custom (kept from v2.3.0) · idea: "the bus drawn as one vertical datum every envelope taps onto"
+ * signature: bus datum, tap colour = actor_kind (operator yellow, agent ice), tap weight = priority (Control, Actionable, Info) · states: loading, empty, error, full
+ * paper: deep-water slate · accent: signal yellow for a person · cool: ice blue for an agent · faces: Barlow, Martian Mono · posture: restrained
+ * nav: top bar of seven text tabs, room rail on Trace only, inspector on selection · contrast: pass · redesign: full · v2.0.0 */
+/* Hallmark · pre-emit critique: P4 H5 E4 S5 R5 V3 · weakest: V, the shell is a familiar mail-client frame on purpose (earned familiarity), so variety comes from the datum signature alone */
+/* Hallmark · dropped lifecycle stepper, playback, data-state toggle, ACP, AG-UI, live logs, identicons, scroll gauge · transport-only boundary and Rule 1: none expresses a live bus fact */
+
+@import url("./tokens.css");
+@import url("./base.css");
+@import url("./atoms.css");
+@import url("./molecules.css");
+@import url("./organisms.css");
+@import url("./templates.css");

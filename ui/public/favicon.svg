@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <style>
+    rect { fill: oklch(17.5% 0.02 255); }
+    path { stroke: oklch(82% 0.1 215); stroke-width: 1.5; stroke-linecap: round; }
+    circle { fill: oklch(87% 0.17 95); }
+  </style>
+  <rect width="16" height="16" rx="3"/>
+  <path d="M4.5 2.5v11M4.5 5h7M4.5 8h5M4.5 11h7"/>
+  <circle cx="4.5" cy="8" r="1.6"/>
+</svg>
