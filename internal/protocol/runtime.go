@@ -76,9 +76,7 @@ func (rt *Runtime) ReadyForWork(ctx context.Context) (*ActivationRecord, error) 
 	return head, nil
 }
 
-// Prepare enforces active bundle rules, checks whether this session has reloaded into a new non-builtin revision,
-// and attaches envelope.Protocol metadata.
-func (rt *Runtime) Prepare(ctx context.Context, env *envelope.Envelope) (*envelope.Envelope, error) {
+func (rt *Runtime) currentHeadForOutbound(ctx context.Context) (*ActivationRecord, error) {
 	head, err := rt.registry.Current(ctx)
 	if err != nil {
 		return nil, err
@@ -99,6 +97,30 @@ func (rt *Runtime) Prepare(ctx context.Context, env *envelope.Envelope) (*envelo
 	// If a session previously loaded an older revision and a new revision was published, require explicit reload.
 	if loaded != nil && loaded.Revision != head.Revision && head.Sequence > 0 {
 		return nil, errors.New("protocol_context_required", "Active protocol changed; run `agent-bus protocol reload` before sending")
+	}
+	return head, nil
+}
+
+// PrecheckRef enforces session reload barriers and returns the active ProtocolRef for envelope creation.
+func (rt *Runtime) PrecheckRef(ctx context.Context) (*envelope.ProtocolRef, error) {
+	head, err := rt.currentHeadForOutbound(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &envelope.ProtocolRef{
+		ID:       head.Bundle.ID,
+		Sequence: head.Sequence,
+		Revision: head.Revision,
+		Digest:   head.Digest,
+	}, nil
+}
+
+// Prepare enforces active bundle rules, checks whether this session has reloaded into a new non-builtin revision,
+// and attaches envelope.Protocol metadata.
+func (rt *Runtime) Prepare(ctx context.Context, env *envelope.Envelope) (*envelope.Envelope, error) {
+	head, err := rt.currentHeadForOutbound(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if err := EnforceBundle(head.Bundle, env); err != nil {
 		return nil, err

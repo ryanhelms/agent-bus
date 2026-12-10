@@ -12,6 +12,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/adapters"
 	"github.com/ryanhelms/agent-bus/internal/canonical"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/state"
 )
 
@@ -209,5 +210,133 @@ func TestRouterSendReceiveRoomsAndTimeouts(t *testing.T) {
 	recB2, _ := b.Receive(ctx, ReceiveFilter{})
 	if len(recB2.Messages) != 1 || recB2.Messages[0].Envelope.Marker != "TIMEOUT" {
 		t.Fatalf("expected only TIMEOUT remaining unread, got %+v", recB2.Messages)
+	}
+}
+
+func TestRouterSendWithProtocolFieldsAndReloadBarrier(t *testing.T) {
+	ctx := context.Background()
+	hub := adapters.NewFakeHub()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	protoRoot := t.TempDir()
+	if _, err := protocol.InitKeys(protoRoot, nil); err != nil {
+		t.Fatal(err)
+	}
+	regAdmin, err := protocol.OpenRegistry(protocol.RegistryOptions{
+		Root:       protoRoot,
+		Publishers: []string{"admin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, err := regAdmin.Current(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b1 := protocol.BuiltinProtocol()
+	b1.Fields = map[string]protocol.FieldSpec{
+		"scope": {Type: "string"},
+	}
+	b1.Rules = map[string]protocol.RuleSpec{
+		"HANDOFF": {Required: []string{"body", "fields.scope"}},
+	}
+	v1, err := regAdmin.Publish(ctx, b1, protocol.PublishOptions{
+		Actor:            "admin",
+		ExpectedRevision: gen.Revision,
+	})
+	if err != nil {
+		t.Fatalf("Publish v1: %v", err)
+	}
+
+	makeWithProto := func(agent string) (*Router, *protocol.Runtime) {
+		dir := t.TempDir()
+		rt := protocol.OpenRuntime(regAdmin, agent+"-sess")
+		ad := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: agent, Hub: hub})
+		return New(Options{
+			Adapters: map[string]adapters.Adapter{"fake": ad},
+			Routes:   []string{"fake"},
+			Self:     agent,
+			State:    state.NewFileState(filepath.Join(dir, "state"), clock),
+			Sink:     state.NewRecordSink(filepath.Join(dir, "records"), "", clock),
+			Protocol: rt,
+			Now:      clock,
+		}), rt
+	}
+
+	alpha, rtAlpha := makeWithProto("agent-alpha")
+	beta, rtBeta := makeWithProto("agent-beta")
+	if _, err := rtAlpha.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rtBeta.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := alpha.Send(ctx, SendRequest{
+		To:             "agent-beta",
+		Thread:         "PROJ-1",
+		Marker:         "HANDOFF",
+		Subject:        "PROJ-1 Spec ready",
+		Body:           "Implement feature",
+		ProtocolFields: map[string]any{"scope": "catalyst-app"},
+	})
+	if err != nil {
+		t.Fatalf("Send with ProtocolFields failed: %v", err)
+	}
+	if res.Envelope.Protocol == nil || res.Envelope.Protocol.Revision != v1.Revision {
+		t.Fatalf("unexpected stamped protocol: %+v, want rev %s", res.Envelope.Protocol, v1.Revision)
+	}
+	if got := res.Envelope.ProtocolFields["scope"]; got != "catalyst-app" {
+		t.Fatalf("protocol_fields.scope = %v, want catalyst-app", got)
+	}
+
+	rec, err := beta.Receive(ctx, ReceiveFilter{})
+	if err != nil || len(rec.Messages) != 1 {
+		t.Fatalf("beta Receive failed: %+v err=%v", rec, err)
+	}
+	if rec.Messages[0].Envelope.ProtocolFields["scope"] != "catalyst-app" {
+		t.Fatalf("received protocol_fields mismatch: %+v", rec.Messages[0].Envelope.ProtocolFields)
+	}
+
+	// Publish v2 -> stale sender must hit protocol_context_required before sending ProtocolFields.
+	b2 := protocol.BuiltinProtocol()
+	b2.Title = "Protocol v2"
+	b2.Fields = map[string]protocol.FieldSpec{
+		"scope": {Type: "string"},
+	}
+	v2, err := regAdmin.Publish(ctx, b2, protocol.PublishOptions{
+		Actor:            "admin",
+		ExpectedRevision: v1.Revision,
+	})
+	if err != nil {
+		t.Fatalf("Publish v2: %v", err)
+	}
+	if _, err := alpha.Send(ctx, SendRequest{
+		To:             "agent-beta",
+		Thread:         "PROJ-1",
+		Marker:         "HANDOFF",
+		Subject:        "PROJ-1 Stale send",
+		ProtocolFields: map[string]any{"scope": "catalyst-app"},
+	}); !buserr.HasCode(err, "protocol_context_required") {
+		t.Fatalf("expected protocol_context_required on stale session, got %v", err)
+	}
+
+	if _, err := rtAlpha.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := alpha.Send(ctx, SendRequest{
+		To:             "agent-beta",
+		Thread:         "PROJ-1",
+		Marker:         "HANDOFF",
+		Subject:        "PROJ-1 Reloaded send",
+		ProtocolFields: map[string]any{"scope": "catalyst-app"},
+	})
+	if err != nil {
+		t.Fatalf("Send after reload failed: %v", err)
+	}
+	if res2.Envelope.Protocol == nil || res2.Envelope.Protocol.Revision != v2.Revision {
+		t.Fatalf("expected v2 revision %s, got %+v", v2.Revision, res2.Envelope.Protocol)
 	}
 }

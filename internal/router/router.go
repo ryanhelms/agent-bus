@@ -406,6 +406,14 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		vp := r.Version
 		verPtr = &vp
 	}
+	var protoRef *envelope.ProtocolRef
+	if r.Protocol != nil && req.ProtocolFields != nil {
+		pr, pErr := r.Protocol.PrecheckRef(ctx)
+		if pErr != nil {
+			return nil, pErr
+		}
+		protoRef = pr
+	}
 	env, err = envelope.CreateEnvelope(envelope.CreateInput{
 		From:           sender,
 		To:             to,
@@ -420,6 +428,7 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		TS:             r.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 		TTL:            req.TTL,
 		V:              verPtr,
+		Protocol:       protoRef,
 		ProtocolFields: req.ProtocolFields,
 	})
 	if err != nil {
