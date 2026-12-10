@@ -1399,6 +1399,77 @@ func cloneDescriptorMap(desc map[string]any) map[string]any {
 	return out
 }
 
+func hydrateDetachedOptionsFromDescriptor(opts Options, desc map[string]any) Options {
+	if desc == nil {
+		return opts
+	}
+	descMode, _ := desc["mode"].(string)
+	descURL, _ := desc["nats_url"].(string)
+	if opts.Port <= 0 && descURL != "" {
+		if p := parseURLPort(descURL); p > 0 {
+			opts.Port = p
+		}
+	}
+	if opts.ExternalNATS == "" && descMode == "external" && strings.TrimSpace(descURL) != "" {
+		opts.ExternalNATS = strings.TrimSpace(descURL)
+	}
+	if !opts.NoTLS {
+		if tlsVal, ok := desc["tls"].(bool); ok && !tlsVal {
+			opts.NoTLS = true
+		}
+	}
+	if opts.Namespace == "" || opts.Namespace == natsutil.DefaultNamespace {
+		if ns, _ := desc["namespace"].(string); strings.TrimSpace(ns) != "" {
+			opts.Namespace = strings.TrimSpace(ns)
+		}
+	}
+	if opts.WireCodec == "" {
+		if wc, _ := desc["wire_codec"].(string); strings.TrimSpace(wc) != "" {
+			opts.WireCodec = strings.TrimSpace(wc)
+		}
+	}
+	return opts
+}
+
+func waitDetachedStarted(root string, spawnedPID int, readFn func(string) map[string]any, timeout time.Duration) (map[string]any, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		desc := cloneDescriptorMap(readFn(root))
+		if descriptorPID(desc) == spawnedPID && isDescriptorHealthy(desc) {
+			return desc, nil
+		}
+		if spawnedPID > 0 && !isPIDAlive(spawnedPID) {
+			time.Sleep(50 * time.Millisecond)
+			desc = cloneDescriptorMap(readFn(root))
+			if descriptorPID(desc) == spawnedPID && isDescriptorHealthy(desc) {
+				return desc, nil
+			}
+			detail := strings.TrimSpace(strOrNone(desc["last_error"]))
+			if detail == "none" || detail == "" {
+				detail = lastErrorFromServiceLog(filepath.Join(root, "logs", "service.log"))
+			}
+			if detail != "" {
+				return desc, buserr.New("service_start_failed", fmt.Sprintf("detached service exited during startup: %s", detail))
+			}
+			return desc, buserr.New("service_start_failed", fmt.Sprintf("detached service pid %d exited during startup", spawnedPID))
+		}
+		if time.Now().After(deadline) {
+			detail := strings.TrimSpace(strOrNone(desc["last_error"]))
+			if detail == "none" || detail == "" {
+				detail = lastErrorFromServiceLog(filepath.Join(root, "logs", "service.log"))
+			}
+			if detail != "" {
+				return desc, buserr.New("service_unhealthy", fmt.Sprintf("detached service did not become healthy before timeout: %s", detail))
+			}
+			return desc, buserr.New("service_unhealthy", "detached service did not become healthy before timeout")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func runServiceControl(opts Options, action string, hooks controlHooks) (map[string]any, error) {
 	switch action {
 	case "install", "uninstall", "start", "stop", "restart":
@@ -1448,11 +1519,16 @@ func runServiceControl(opts Options, action string, hooks controlHooks) (map[str
 	if err != nil {
 		switch action {
 		case "start":
-			pid, dErr := hooks.startDetachedFn(opts)
+			prevDesc := hooks.readDescriptorFn(opts.Root)
+			startOpts := hydrateDetachedOptionsFromDescriptor(opts, prevDesc)
+			pid, dErr := hooks.startDetachedFn(startOpts)
 			if dErr != nil {
 				return nil, err
 			}
-			desc := cloneDescriptorMap(hooks.readDescriptorFn(opts.Root))
+			desc, wErr := waitDetachedStarted(startOpts.Root, pid, hooks.readDescriptorFn, 5*time.Second)
+			if wErr != nil {
+				return nil, wErr
+			}
 			return map[string]any{
 				"ok":         true,
 				"action":     action,
@@ -1477,12 +1553,17 @@ func runServiceControl(opts Options, action string, hooks controlHooks) (map[str
 				"descriptor": desc,
 			}, nil
 		case "restart":
-			_ = hooks.stopDetachedFn(opts.Root)
-			pid, dErr := hooks.startDetachedFn(opts)
+			prevDesc := hooks.readDescriptorFn(opts.Root)
+			startOpts := hydrateDetachedOptionsFromDescriptor(opts, prevDesc)
+			_ = hooks.stopDetachedFn(startOpts.Root)
+			pid, dErr := hooks.startDetachedFn(startOpts)
 			if dErr != nil {
 				return nil, err
 			}
-			desc := cloneDescriptorMap(hooks.readDescriptorFn(opts.Root))
+			desc, wErr := waitDetachedStarted(startOpts.Root, pid, hooks.readDescriptorFn, 5*time.Second)
+			if wErr != nil {
+				return nil, wErr
+			}
 			return map[string]any{
 				"ok":         true,
 				"action":     action,

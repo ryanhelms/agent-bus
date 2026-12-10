@@ -232,7 +232,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			}
 		}
 		fsFallback := state.NewFileState(filepath.Join(root, "state"), nowFn)
-		if mbType == "nats" && mbCfg != nil && !opts.Offline && !(opts.ReadOnly && endpoint == "") {
+		if mbType == "nats" && mbCfg != nil && !opts.Offline {
 			cc := natsutil.ClientConfigFromMap(mbCfg)
 			jsClient, jErr := natsutil.OpenJetStream(ctx, cc, env)
 			if jErr != nil {
@@ -249,16 +249,20 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			buckets := natsutil.MailboxBuckets(mbBase, endpoint)
 			provision := cc.Provision && !opts.ReadOnly
 			if st == nil {
-				stateRows, sErr := state.NewNatsKVRows(jsClient, buckets.Mailbox, provision)
-				if sErr != nil {
-					if opts.ReadOnly && strings.Contains(sErr.Error(), "bucket not found") {
-						st = fsFallback
-					} else {
-						jsClient.Close()
-						return nil, sErr
-					}
+				if opts.ReadOnly && endpoint == "" {
+					st = fsFallback
 				} else {
-					st = state.NewKVState(stateRows, endpoint, fsFallback, nowFn)
+					stateRows, sErr := state.NewNatsKVRows(jsClient, buckets.Mailbox, provision)
+					if sErr != nil {
+						if opts.ReadOnly && strings.Contains(sErr.Error(), "bucket not found") {
+							st = fsFallback
+						} else {
+							jsClient.Close()
+							return nil, sErr
+						}
+					} else {
+						st = state.NewKVState(stateRows, endpoint, fsFallback, nowFn)
+					}
 				}
 			}
 			if sink == nil {

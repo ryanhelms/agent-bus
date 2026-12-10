@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.2.5",
+  "version": "2.2.6",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, rooms, protocol barriers, and native MCP across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -81,6 +81,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.2.6",
+      "date": "2026-12-10",
+      "summary": "Preserve detached service fallback port & startup health checks, add Codex MCP env_vars passthrough, and read shared NATS KV records without AGENT_BUS_AGENT."
+    },
     {
       "version": "2.2.5",
       "date": "2026-12-10",
