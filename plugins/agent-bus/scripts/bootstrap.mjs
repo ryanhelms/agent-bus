@@ -404,7 +404,7 @@ export async function installSignedBinary({
       renameSync(tempTarget, targetPath);
     }
 
-    log(`[agent-bus] Installed verified agent-bus v${probe.version} (wire=${probe.wireVersion}) to ${targetPath}`);
+    log(`[agent-bus] Installed verified agent-bus v${probe.version} to ${targetPath}`);
     return {
       ok: true,
       binPath: targetPath,
@@ -417,10 +417,9 @@ export async function installSignedBinary({
   }
 }
 
-export function formatReadyBanner({ version, wireVersion, mode, natsUrl, routes, identity }) {
+export function formatReadyBanner({ version, mode, natsUrl, routes, identity }) {
   const parts = [];
   if (version) parts.push(`v${version}`);
-  if (wireVersion) parts.push(`wire=${wireVersion}`);
   if (mode) parts.push(`mode=${mode}`);
   if (natsUrl) {
     parts.push(`nats=${natsUrl}`);

@@ -852,7 +852,7 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 		} else if opts.StageOnly {
 			_, _ = fmt.Fprintf(rt.Stdout, "staged %s at %s\n", res.StagedVersion, res.StagedPath)
 		} else {
-			_, _ = fmt.Fprintf(rt.Stdout, "applied %s cleanly (wire=%s)\n", res.CurrentVersion, res.WireVersion)
+			_, _ = fmt.Fprintf(rt.Stdout, "applied v%s cleanly\n", res.CurrentVersion)
 		}
 		return cli.ExitOK, nil
 

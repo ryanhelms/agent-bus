@@ -55,10 +55,10 @@ func NewServer(opts ServerOptions) *Server {
 func (s *Server) readyInstructions(env map[string]string) string {
 	cfg, err := config.LoadConfig(config.LoadOptions{CWD: s.opts.CWD, Env: env})
 	if err != nil {
-		return fmt.Sprintf("agent-bus is ready and connected (v%s, wire=%s). Transport-only inter-agent bus.", version.Version, version.WireVersion)
+		return fmt.Sprintf("agent-bus is ready and connected (v%s). Transport-only inter-agent bus.", version.Version)
 	}
 	desc := bus.ReadServiceDescriptor(cfg.Root())
-	parts := []string{fmt.Sprintf("v%s", version.Version), fmt.Sprintf("wire=%s", version.WireVersion)}
+	parts := []string{fmt.Sprintf("v%s", version.Version)}
 	if running, _ := desc["running"].(bool); running {
 		if u, _ := desc["nats_url"].(string); u != "" {
 			parts = append(parts, "mode=service", "nats="+u)
