@@ -848,7 +848,7 @@ func (a *Authority) dispatchProto(ctx context.Context, actor, op string, req *ag
 		if env == nil {
 			return nil, errors.New("invalid_envelope", "malformed envelope")
 		}
-		hasRecips := len(s.Recipients) > 0
+		hasRecips := s.HasRecipients || len(s.Recipients) > 0 || (env.Room != nil && env.To == *env.Room)
 		recips := slices.Clone(s.Recipients)
 		rcp, seq, cursor, err := a.execSend(ctx, actor, *env, recips, hasRecips, s.System)
 		if err != nil {
@@ -1905,8 +1905,12 @@ func canonicalInputFromProtoRequest(req *agentbusv2.AuthorityRPCRequest) map[str
 			if p.Send.Envelope != nil {
 				input["envelope"] = wire.EnvelopeFromProto(p.Send.Envelope)
 			}
-			if len(p.Send.Recipients) > 0 {
-				input["recipients"] = slices.Clone(p.Send.Recipients)
+			if p.Send.HasRecipients || len(p.Send.Recipients) > 0 {
+				recips := []string{}
+				if len(p.Send.Recipients) > 0 {
+					recips = slices.Clone(p.Send.Recipients)
+				}
+				input["recipients"] = recips
 			}
 			if p.Send.System {
 				input["system"] = true

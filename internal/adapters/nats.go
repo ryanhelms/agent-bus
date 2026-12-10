@@ -1181,11 +1181,17 @@ func buildProtoRPCRequest(op string, input any, protoRef *envelope.ProtocolRef) 
 			}
 		}
 		sysFlag, _ := m["system"].(bool)
+		_, hasRecips := m["recipients"]
+		recips := natsToStringSlice(m["recipients"])
+		if len(recips) > 0 {
+			hasRecips = true
+		}
 		req.Payload = &agentbusv2.AuthorityRPCRequest_Send{
 			Send: &agentbusv2.SendRequest{
-				Envelope:   envProto,
-				Recipients: natsToStringSlice(m["recipients"]),
-				System:     sysFlag,
+				Envelope:      envProto,
+				Recipients:    recips,
+				System:        sysFlag,
+				HasRecipients: hasRecips,
 			},
 		}
 
@@ -1377,8 +1383,12 @@ func canonicalInputFromProtoRPC(req *agentbusv2.AuthorityRPCRequest) map[string]
 			if p.Send.Envelope != nil {
 				input["envelope"] = natsEnvelopeFromProto(p.Send.Envelope)
 			}
-			if len(p.Send.Recipients) > 0 {
-				input["recipients"] = slices.Clone(p.Send.Recipients)
+			if p.Send.HasRecipients || len(p.Send.Recipients) > 0 {
+				recips := []string{}
+				if len(p.Send.Recipients) > 0 {
+					recips = slices.Clone(p.Send.Recipients)
+				}
+				input["recipients"] = recips
 			}
 			if p.Send.System {
 				input["system"] = true

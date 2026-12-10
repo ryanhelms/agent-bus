@@ -30,7 +30,7 @@ func reserveFreeTCPPort(t *testing.T) int {
 }
 
 func TestUpdaterDrainRestartZeroDroppedMessages(t *testing.T) {
-	nextVer := "2.2.0"
+	nextVer := "2.3.0"
 	goodArchive := buildFakeBinaryTarGz(t, nextVer, runtime.GOOS, true)
 	fix := startMockGitHubReleases(t, nextVer, goodArchive)
 	work, targetBin, env := setupUpdaterTestEnv(t, nextVer)

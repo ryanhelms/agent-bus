@@ -1142,3 +1142,143 @@ func TestProtocolWireCodecCutoverAndRollback(t *testing.T) {
 		t.Fatalf("expected 3 replayed rooms after cutover+rollback restart, got %+v err=%v", rooms, err)
 	}
 }
+
+func TestProtobufV2SoloRoomEmptyRecipients(t *testing.T) {
+	url, stopBroker := startTestJetStreamServer(t)
+	defer stopBroker()
+
+	ctx := context.Background()
+	ns := "soloroompb"
+	authJS, err := natsutil.OpenJetStream(ctx, natsutil.ClientConfig{
+		Servers:   []string{url},
+		Namespace: ns,
+		Provision: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authJS.Close()
+
+	_, stopAuth := startAuthorityHelper(t, ctx, authJS, Options{
+		Client:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+		Provision: true,
+		WireCodec: wire.CodecProtobufV2,
+	})
+	defer stopAuth()
+
+	pbAd, err := adapters.NewNatsAdapter(adapters.NatsOptions{
+		Agent:     "solo-pb",
+		Config:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+		WireCodec: wire.CodecProtobufV2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pbAd.Close() }()
+
+	if _, err := pbAd.CreateRoom(ctx, adapters.CreateRoomInput{
+		Name:    "solo-room",
+		Purpose: "solo room send regression",
+		Private: true,
+	}); err != nil {
+		t.Fatalf("CreateRoom(solo-room): %v", err)
+	}
+
+	// Send with explicit empty recipients slice (router behavior when no other members exist in room).
+	roomName := "solo-room"
+	env := &envelope.Envelope{
+		ID:      "solo-pb-msg-1",
+		Room:    &roomName,
+		Thread:  "solo-thread",
+		From:    "solo-pb",
+		To:      roomName,
+		Marker:  "PROGRESS",
+		Subject: "Solo room protobuf-v2 send",
+		Body:    "empty recipients slice must not fall back to room name",
+		Needs:   "none",
+		TS:      time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+		Refs:    []string{},
+		Via:     []string{},
+	}
+	rcp, err := pbAd.Send(ctx, env, adapters.SendOptions{Recipients: []string{}})
+	if err != nil {
+		t.Fatalf("protobuf-v2 Send to solo room with empty recipients failed: %v", err)
+	}
+	if rcp.ID != env.ID || len(rcp.Delivered) != 0 {
+		t.Fatalf("unexpected solo room receipt: %+v", rcp)
+	}
+
+	// Verify the sender's outbox contains the message when read back over JSON v1.
+	jsonAd, err := adapters.NewNatsAdapter(adapters.NatsOptions{
+		Agent:     "solo-pb",
+		Config:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+		WireCodec: wire.CodecJSONV1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = jsonAd.Close() }()
+
+	outRows, err := jsonAd.History(ctx, adapters.HistoryFilter{
+		Address: "solo-pb",
+		Box:     "outbox",
+		Room:    &roomName,
+	})
+	if err != nil || len(outRows) != 1 || outRows[0].Envelope.ID != env.ID {
+		t.Fatalf("expected 1 outbox row readable via json-v1, got %+v err=%v", outRows, err)
+	}
+
+	// Also verify backwards compatibility with a v2.2.0 protobuf client that omits has_recipients on a room broadcast.
+	paths, _ := natsutil.Subjects(ns)
+	protoCodec := wire.CodecTypes[wire.CodecProtobufV2]
+	legacyEnv := *env
+	legacyEnv.ID = "solo-pb-legacy-msg-2"
+	legacyReq := &agentbusv2.AuthorityRPCRequest{
+		WireVersion: 2,
+		Op:          "send",
+		Nonce:       "legacy-v220-room-send-nonce",
+		Payload: &agentbusv2.AuthorityRPCRequest_Send{
+			Send: &agentbusv2.SendRequest{
+				Envelope:      wire.EnvelopeToProto(&legacyEnv),
+				Recipients:    nil,
+				HasRecipients: false,
+			},
+		},
+	}
+	rawReq, err := protoCodec.MarshalRPCRequest(legacyReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rSubj := paths.Reply + natsutil.AgentToken("solo-pb") + ".legacyroom"
+	sub, err := authJS.Conn.SubscribeSync(rSubj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	if err := authJS.Conn.PublishMsg(&nats.Msg{
+		Subject: paths.RPC + natsutil.AgentToken("solo-pb"),
+		Reply:   rSubj,
+		Data:    rawReq,
+		Header: nats.Header{
+			wire.HeaderContentType: []string{wire.ContentTypeProtobufV2},
+			wire.HeaderAccept:      []string{wire.ContentTypeProtobufV2},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = authJS.Conn.Flush()
+	replyMsg, err := sub.NextMsg(2 * time.Second)
+	if err != nil {
+		t.Fatalf("no legacy room send reply: %v", err)
+	}
+	replyResp, err := protoCodec.UnmarshalRPCResponse(replyMsg.Data)
+	if err != nil {
+		t.Fatalf("unmarshal legacy reply: %v", err)
+	}
+	if replyResp.Error != nil {
+		t.Fatalf("legacy v2.2.0 room broadcast should succeed, got error: %+v", replyResp.Error)
+	}
+	if replyResp.GetSend() == nil || replyResp.GetSend().Id != legacyEnv.ID {
+		t.Fatalf("unexpected legacy send response: %+v", replyResp)
+	}
+}
