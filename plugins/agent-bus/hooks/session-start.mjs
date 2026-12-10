@@ -6,6 +6,7 @@ let res;
 try {
   res = await ensureReady({
     log: (line) => {
+      if (line.includes("agent-bus is ready and connected")) return;
       emitted.push(line);
       process.stdout.write(`${line}\n`);
     },

@@ -275,10 +275,13 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 		}
 	}
 
+	explicitAgent := strings.TrimSpace(opts.Service.Agent)
 	cfg, err := resolveServicePaths(&opts.Service)
 	if err != nil {
 		return nil, err
 	}
+	// Preserve empty Agent unless explicitly requested so multi-harness sessions resolve their own identities.
+	opts.Service.Agent = explicitAgent
 	targetCfgPath, err := targetUserConfigPath(opts.Service)
 	if err != nil {
 		return nil, err
