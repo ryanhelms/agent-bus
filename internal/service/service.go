@@ -325,6 +325,27 @@ func normalizeWireCodecOption(raw string) (string, error) {
 	}
 }
 
+func isManagedLocalCAFile(caPath, root, tlsDir string) bool {
+	caPath = strings.TrimSpace(caPath)
+	if caPath == "" {
+		return false
+	}
+	cleanCA := filepath.Clean(caPath)
+	var dirs []string
+	if r := strings.TrimSpace(root); r != "" {
+		dirs = append(dirs, filepath.Clean(filepath.Join(r, "tls")))
+	}
+	if td := strings.TrimSpace(tlsDir); td != "" {
+		dirs = append(dirs, filepath.Clean(td))
+	}
+	for _, dir := range dirs {
+		if cleanCA == filepath.Join(dir, "ca.pem") || strings.HasPrefix(cleanCA, dir+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 // WriteTrustedProfile atomically writes a trusted user config/profile pointing at the local or external NATS service.
 // It never writes inside project directories and never persists literal credential values.
 func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
@@ -357,6 +378,19 @@ func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
 		}
 	}
 	existingCC := natsutil.ClientConfigFromMap(existingNats)
+	existingURL := ""
+	if len(existingCC.Servers) > 0 {
+		existingURL = strings.TrimSpace(existingCC.Servers[0])
+	}
+	targetIsLoopback := isLoopbackNATSURL(natsURL)
+	existingIsLoopback := existingURL != "" && isLoopbackNATSURL(existingURL)
+	switchingExternalToLocal := existingURL != "" && !existingIsLoopback && targetIsLoopback && strings.TrimSpace(opts.ExternalNATS) == ""
+	existingCA := ""
+	if existingCC.TLS != nil {
+		existingCA = strings.TrimSpace(existingCC.TLS.CAFile)
+	}
+	switchingLocalToExternal := !targetIsLoopback && (existingIsLoopback || isManagedLocalCAFile(existingCA, opts.Root, opts.TLSDir))
+	targetUsesTLS := !opts.NoTLS && strings.HasPrefix(strings.ToLower(strings.TrimSpace(natsURL)), "tls://")
 
 	namespace := strings.TrimSpace(opts.Namespace)
 	if namespace == "" {
@@ -367,27 +401,27 @@ func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
 	}
 
 	effectiveTokenEnv := strings.TrimSpace(opts.TokenEnv)
-	if effectiveTokenEnv == "" {
+	if effectiveTokenEnv == "" && !switchingExternalToLocal {
 		effectiveTokenEnv = strings.TrimSpace(existingCC.TokenEnv)
 	}
 	effectiveUserEnv := strings.TrimSpace(opts.UserEnv)
-	if effectiveUserEnv == "" {
+	if effectiveUserEnv == "" && !switchingExternalToLocal {
 		effectiveUserEnv = strings.TrimSpace(existingCC.UserEnv)
 	}
 	effectivePasswordEnv := strings.TrimSpace(opts.PasswordEnv)
-	if effectivePasswordEnv == "" {
+	if effectivePasswordEnv == "" && !switchingExternalToLocal {
 		effectivePasswordEnv = strings.TrimSpace(existingCC.PasswordEnv)
 	}
 	effectiveCredsFile := strings.TrimSpace(opts.CredsFile)
-	if effectiveCredsFile == "" {
+	if effectiveCredsFile == "" && !switchingExternalToLocal {
 		effectiveCredsFile = strings.TrimSpace(existingCC.CredsFile)
 	}
 	effectiveCAFile := strings.TrimSpace(caFile)
 	if effectiveCAFile == "" {
 		effectiveCAFile = strings.TrimSpace(opts.CAFile)
 	}
-	if effectiveCAFile == "" && !opts.NoTLS && existingCC.TLS != nil {
-		effectiveCAFile = strings.TrimSpace(existingCC.TLS.CAFile)
+	if effectiveCAFile == "" && targetUsesTLS && existingCA != "" && !switchingLocalToExternal && !switchingExternalToLocal {
+		effectiveCAFile = existingCA
 	}
 
 	buildNatsBlock := func(provision bool) map[string]any {
