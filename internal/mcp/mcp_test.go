@@ -22,6 +22,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/extensions"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
+	"github.com/ryanhelms/agent-bus/internal/version"
 )
 
 type goldenMCPVectors struct {
@@ -721,7 +722,7 @@ func TestSetupServiceUpdateCallbacksAndStatus(t *testing.T) {
 
 	// Write onboarding.json and verify setup_status reads it cleanly.
 	obBytes, _ := json.Marshal(map[string]any{
-		"version":      "2.1.0",
+		"version":      version.Version,
 		"wire_version": "2",
 		"mode":         "local",
 		"completed_at": "2026-01-01T00:00:00Z",
@@ -762,8 +763,15 @@ func TestSetupServiceUpdateCallbacksAndStatus(t *testing.T) {
 	}
 	var st map[string]any
 	_ = json.Unmarshal([]byte(txt), &st)
-	if st["onboarded"] != true || st["mode"] != "local" || st["ready"] != true {
+	if st["onboarded"] != true || st["mode"] != "local" || st["ready"] != true || st["version"] != version.Version {
 		t.Fatalf("unexpected setup_status: %+v", st)
+	}
+	if st["wire_codec"] != "auto" {
+		t.Fatalf("expected setup_status wire_codec=auto, got %+v", st["wire_codec"])
+	}
+	gotWireVersions := strSliceFromAny(st["wire_versions"])
+	if !slices.Equal(gotWireVersions, version.WireVersions) {
+		t.Fatalf("setup_status wire_versions=%v, want %v", gotWireVersions, version.WireVersions)
 	}
 
 	// Invoke all callback-backed tools
@@ -771,9 +779,19 @@ func TestSetupServiceUpdateCallbacksAndStatus(t *testing.T) {
 		"mode":          "external",
 		"external_nats": "tls://nats.example.internal:4222",
 		"token_env":     "NATS_AUTH_ENV",
+		"wire_codec":    "protobuf-v2",
 	})
 	if rpcErr != nil || isErr || !strings.Contains(txt, `"mode":"external"`) {
 		t.Fatalf("setup_configure failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// Reject invalid wire_codec enum in setup_configure
+	_, _, rpcErr = callToolJSON(t, srv, env, "setup_configure", map[string]any{
+		"mode":       "local",
+		"wire_codec": "msgpack",
+	})
+	if rpcErr == nil || rpcErr["code"] != buserr.MCPInvalidParams {
+		t.Fatalf("expected -32602 for invalid setup_configure wire_codec, got %+v", rpcErr)
 	}
 
 	// Reject embedded credentials in external_nats
@@ -844,6 +862,12 @@ func TestConfigExplainWaitRecoveryPauseCompact(t *testing.T) {
 	_ = json.Unmarshal([]byte(txt), &explained)
 	if explained["root"] != root {
 		t.Fatalf("config_explain root mismatch: %+v", explained)
+	}
+	if explained["wire_codec"] != "auto" {
+		t.Fatalf("config_explain wire_codec=%v, want auto", explained["wire_codec"])
+	}
+	if wv := strSliceFromAny(explained["wire_versions"]); !slices.Equal(wv, version.WireVersions) {
+		t.Fatalf("config_explain wire_versions=%v, want %v", wv, version.WireVersions)
 	}
 	if pi, _ := explained["project_ignored"].([]any); len(pi) == 0 {
 		t.Fatalf("expected project_ignored entries for untrusted .agent-bus.json, got %+v", explained)
@@ -1271,5 +1295,138 @@ func TestNatsGrantsAndProvisioning(t *testing.T) {
 	wantBuckets := natsutil.MailboxBuckets(natsutil.DefaultMailboxBucket, "agent-alpha")
 	if !strings.Contains(txt, wantBuckets.Mailbox) || !strings.Contains(txt, wantBuckets.Records) {
 		t.Fatalf("unexpected nats_provision_mailbox output: %s", txt)
+	}
+}
+
+func TestProtocolSwitchWireCodecAndRoutes(t *testing.T) {
+	cwd, _, env := setupMCPEnv(t)
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+
+	// Initialize publisher signing keys via protocol_init.
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "protocol_init", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("protocol_init failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// 1. Switch fleet wire_codec to protobuf-v2 -> adds wire-protobuf-v2 capability.
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "protocol_switch", map[string]any{
+		"wire_codec": "protobuf-v2",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("protocol_switch wire_codec=protobuf-v2 failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var rec1 protocol.ActivationRecord
+	if err := json.Unmarshal([]byte(txt), &rec1); err != nil {
+		t.Fatalf("decode protocol_switch protobuf-v2 record: %v (%s)", err, txt)
+	}
+	if rec1.Bundle == nil || rec1.Bundle.WireCodec != protocol.WireCodecProtobufV2 {
+		t.Fatalf("expected bundle wire_codec=%q, got %+v", protocol.WireCodecProtobufV2, rec1.Bundle)
+	}
+	if !slices.Contains(rec1.Bundle.Capabilities, protocol.CapWireProtobufV2) {
+		t.Fatalf("expected capability %q in %v", protocol.CapWireProtobufV2, rec1.Bundle.Capabilities)
+	}
+
+	// 2. Switch fleet wire_codec to json-v1 -> removes wire-protobuf-v2 capability.
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "protocol_switch", map[string]any{
+		"wire_codec": "json-v1",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("protocol_switch wire_codec=json-v1 failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var rec2 protocol.ActivationRecord
+	if err := json.Unmarshal([]byte(txt), &rec2); err != nil {
+		t.Fatalf("decode protocol_switch json-v1 record: %v (%s)", err, txt)
+	}
+	if rec2.Bundle == nil || rec2.Bundle.WireCodec != protocol.WireCodecJSONV1 {
+		t.Fatalf("expected bundle wire_codec=%q, got %+v", protocol.WireCodecJSONV1, rec2.Bundle)
+	}
+	if slices.Contains(rec2.Bundle.Capabilities, protocol.CapWireProtobufV2) {
+		t.Fatalf("expected capability %q removed on json-v1, got %v", protocol.CapWireProtobufV2, rec2.Bundle.Capabilities)
+	}
+
+	// 3. Re-enable protobuf-v2 then clear_wire: true -> unsets wire_codec and removes capability.
+	_, isErr, rpcErr = callToolJSON(t, srv, env, "protocol_switch", map[string]any{"wire_codec": "protobuf-v2"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("protocol_switch re-enable protobuf-v2 failed: isErr=%v rpcErr=%+v", isErr, rpcErr)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "protocol_switch", map[string]any{"clear_wire": true})
+	if rpcErr != nil || isErr {
+		t.Fatalf("protocol_switch clear_wire=true failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var rec3 protocol.ActivationRecord
+	if err := json.Unmarshal([]byte(txt), &rec3); err != nil {
+		t.Fatalf("decode protocol_switch clear_wire record: %v (%s)", err, txt)
+	}
+	if rec3.Bundle == nil || rec3.Bundle.WireCodec != "" {
+		t.Fatalf("expected cleared bundle wire_codec, got %+v", rec3.Bundle)
+	}
+	if slices.Contains(rec3.Bundle.Capabilities, protocol.CapWireProtobufV2) {
+		t.Fatalf("expected capability %q removed on clear_wire, got %v", protocol.CapWireProtobufV2, rec3.Bundle.Capabilities)
+	}
+
+	// 4. Schema rejects invalid wire_codec enum; handler rejects conflicting wire_codec + clear_wire.
+	_, _, rpcErr = callToolJSON(t, srv, env, "protocol_switch", map[string]any{"wire_codec": "cbor-v9"})
+	if rpcErr == nil || rpcErr["code"] != buserr.MCPInvalidParams {
+		t.Fatalf("expected -32602 for invalid wire_codec, got %+v", rpcErr)
+	}
+	_, isErr, rpcErr = callToolJSON(t, srv, env, "protocol_switch", map[string]any{
+		"wire_codec": "protobuf-v2",
+		"clear_wire": true,
+	})
+	if rpcErr != nil || !isErr {
+		t.Fatalf("expected usage error when passing both wire_codec and clear_wire")
+	}
+
+	// 5. Existing routes / clear route-switch behavior remains intact.
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "protocol_switch", map[string]any{"routes": []any{"local"}})
+	if rpcErr != nil || isErr {
+		t.Fatalf("protocol_switch routes failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var recRoutes protocol.ActivationRecord
+	_ = json.Unmarshal([]byte(txt), &recRoutes)
+	if !slices.Equal(recRoutes.Bundle.Routes, []string{"local"}) {
+		t.Fatalf("expected routes=[local], got %v", recRoutes.Bundle.Routes)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "protocol_switch", map[string]any{"clear": true})
+	if rpcErr != nil || isErr {
+		t.Fatalf("protocol_switch clear failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var recCleared protocol.ActivationRecord
+	_ = json.Unmarshal([]byte(txt), &recCleared)
+	if len(recCleared.Bundle.Routes) != 0 {
+		t.Fatalf("expected cleared routes, got %v", recCleared.Bundle.Routes)
+	}
+
+	// 6. AGENT_BUS_WIRE_CODEC env override flows cleanly through config_explain and setup_status.
+	overrideEnv := map[string]string{}
+	for k, v := range env {
+		overrideEnv[k] = v
+	}
+	overrideEnv["AGENT_BUS_WIRE_CODEC"] = "protobuf-v2"
+
+	txt, isErr, rpcErr = callToolJSON(t, srv, overrideEnv, "config_explain", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("config_explain with AGENT_BUS_WIRE_CODEC failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var explained map[string]any
+	_ = json.Unmarshal([]byte(txt), &explained)
+	if explained["wire_codec"] != "protobuf-v2" {
+		t.Fatalf("expected config_explain wire_codec=protobuf-v2, got %+v", explained["wire_codec"])
+	}
+	if wv := strSliceFromAny(explained["wire_versions"]); !slices.Equal(wv, version.WireVersions) {
+		t.Fatalf("expected config_explain wire_versions=%v, got %v", version.WireVersions, wv)
+	}
+
+	txt, isErr, rpcErr = callToolJSON(t, srv, overrideEnv, "setup_status", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("setup_status with AGENT_BUS_WIRE_CODEC failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var st map[string]any
+	_ = json.Unmarshal([]byte(txt), &st)
+	if st["wire_codec"] != "protobuf-v2" {
+		t.Fatalf("expected setup_status wire_codec=protobuf-v2, got %+v", st["wire_codec"])
+	}
+	if wv := strSliceFromAny(st["wire_versions"]); !slices.Equal(wv, version.WireVersions) {
+		t.Fatalf("expected setup_status wire_versions=%v, got %v", version.WireVersions, wv)
 	}
 }

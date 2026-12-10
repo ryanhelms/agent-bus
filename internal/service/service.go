@@ -58,6 +58,7 @@ type Options struct {
 	CredsFile    string
 	NoTLS        bool
 	Agent        string
+	WireCodec    string
 	WriteProfile bool
 	Foreground   bool
 	DrainTimeout time.Duration
@@ -74,6 +75,8 @@ type Descriptor struct {
 	PID           int      `json:"pid"`
 	Version       string   `json:"version"`
 	WireVersion   string   `json:"wire_version"`
+	WireVersions  []string `json:"wire_versions,omitempty"`
+	WireCodec     string   `json:"wire_codec,omitempty"`
 	Namespace     string   `json:"namespace"`
 	NATSURL       string   `json:"nats_url"`
 	ExternalNATS  string   `json:"external_nats,omitempty"`
@@ -214,9 +217,25 @@ func collectSANHosts(opts Options) []string {
 	return hosts
 }
 
+func normalizeWireCodecOption(raw string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	switch norm {
+	case "":
+		return "", nil
+	case "auto", "protobuf-v2", "json-v1":
+		return norm, nil
+	default:
+		return "", buserr.New("usage", fmt.Sprintf("invalid wire_codec %q (expected auto, protobuf-v2, or json-v1)", raw))
+	}
+}
+
 // WriteTrustedProfile atomically writes a trusted user config/profile pointing at the local or external NATS service.
 // It never writes inside project directories and never persists literal credential values.
 func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
+	wireCodec, err := normalizeWireCodecOption(opts.WireCodec)
+	if err != nil {
+		return "", err
+	}
 	env := opts.Env
 	if env == nil {
 		env = map[string]string{}
@@ -305,6 +324,9 @@ func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
 	}
 	doc["root"] = opts.Root
 	doc["routes"] = []string{"nats"}
+	if wireCodec != "" {
+		doc["wire_codec"] = wireCodec
+	}
 	ads, _ := doc["adapters"].(map[string]any)
 	if ads == nil {
 		ads = map[string]any{}
@@ -333,6 +355,11 @@ func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
 // pure-Go TLS PKI, auto-provisioning, Messaging Authority, and ExtensionHost),
 // writes `<root>/service.json`, and gracefully drains active RPCs on ctx cancellation.
 func Run(ctx context.Context, opts Options, logOut io.Writer) error {
+	wireCodecOpt, err := normalizeWireCodecOption(opts.WireCodec)
+	if err != nil {
+		return err
+	}
+	opts.WireCodec = wireCodecOpt
 	cfg, err := resolveServicePaths(&opts)
 	if err != nil {
 		return err
@@ -620,6 +647,9 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		adsMap["nats"] = natsMap
 	}
 	cfgCopy["adapters"] = adsMap
+	if opts.WireCodec != "" {
+		cfgCopy["wire_codec"] = opts.WireCodec
+	}
 	svcCfg := &config.Config{
 		Raw:        cfgCopy,
 		Provenance: cfg.Provenance,
@@ -694,6 +724,8 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		PID:           os.Getpid(),
 		Version:       version.Version,
 		WireVersion:   version.WireVersion,
+		WireVersions:  slices.Clone(version.WireVersions),
+		WireCodec:     svcCfg.WireCodec(),
 		Namespace:     opts.Namespace,
 		NATSURL:       clientURLs[0],
 		ExternalNATS:  opts.ExternalNATS,
@@ -732,6 +764,7 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		Directory:       dirRows,
 		Registry:        regMap,
 		ProtocolRuntime: protoRT,
+		WireCodec:       svcCfg.WireCodec(),
 		OnReady: func() {
 			readyOnce.Do(func() {
 				desc.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -874,6 +907,9 @@ func serviceConfig(opts Options) *kservice.Config {
 	if opts.NoTLS {
 		args = append(args, "--no-tls")
 	}
+	if opts.WireCodec != "" {
+		args = append(args, "--wire-codec", opts.WireCodec)
+	}
 	if opts.WriteProfile {
 		args = append(args, "--write-profile")
 	}
@@ -948,6 +984,7 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 		CredsFile:    flags.Str("creds-file"),
 		NoTLS:        flags.Bool("no-tls"),
 		Agent:        flags.Str("agent"),
+		WireCodec:    flags.Str("wire-codec"),
 		WriteProfile: flags.Bool("write-profile"),
 		Foreground:   flags.Bool("foreground"),
 	}

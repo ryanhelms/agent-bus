@@ -121,3 +121,95 @@ func TestConfigProfilesAndSecurityErrors(t *testing.T) {
 		t.Fatalf("expected bad_config for missing adapter route, got %v", err)
 	}
 }
+
+func TestConfigWireCodec(t *testing.T) {
+	dir := t.TempDir()
+	userCfg := filepath.Join(dir, "user", "config.json")
+	projDir := filepath.Join(dir, "proj")
+	baseEnv := func(extra ...map[string]string) map[string]string {
+		m := map[string]string{"AGENT_BUS_CONFIG": userCfg, "HOME": dir}
+		for _, ex := range extra {
+			for k, v := range ex {
+				m[k] = v
+			}
+		}
+		return m
+	}
+
+	// 1. Default when unset is "auto".
+	cfg, err := LoadConfig(LoadOptions{CWD: dir, Env: baseEnv()})
+	if err != nil {
+		t.Fatalf("default LoadConfig: %v", err)
+	}
+	if cfg.WireCodec() != "auto" {
+		t.Fatalf("expected default WireCodec=auto, got %q", cfg.WireCodec())
+	}
+	if cfg.Provenance["wire_codec"] != "built-in" {
+		t.Fatalf("expected built-in provenance, got %q", cfg.Provenance["wire_codec"])
+	}
+
+	// 2. Trusted user config sets protobuf-v2; project .agent-bus.json wire_codec is ignored.
+	writeJSON(t, userCfg, `{"wire_codec":"protobuf-v2"}`)
+	writeJSON(t, filepath.Join(projDir, ProjectFile), `{"wire_codec":"json-v1","poll_ms":2500}`)
+	cfg, err = LoadConfig(LoadOptions{CWD: projDir, Env: baseEnv()})
+	if err != nil {
+		t.Fatalf("user+project LoadConfig: %v", err)
+	}
+	if cfg.WireCodec() != "protobuf-v2" {
+		t.Fatalf("project file must not override wire_codec; want protobuf-v2, got %q", cfg.WireCodec())
+	}
+	if len(cfg.ProjectIgnored) != 1 || !slices.Contains(cfg.ProjectIgnored[0].Keys, "wire_codec") {
+		t.Fatalf("expected wire_codec in ProjectIgnored, got %+v", cfg.ProjectIgnored)
+	}
+
+	// Even an invalid wire_codec inside untrusted project .agent-bus.json is safely ignored.
+	writeJSON(t, filepath.Join(projDir, ProjectFile), `{"wire_codec":"evil-codec"}`)
+	cfg, err = LoadConfig(LoadOptions{CWD: projDir, Env: baseEnv()})
+	if err != nil || cfg.WireCodec() != "protobuf-v2" {
+		t.Fatalf("invalid project wire_codec should be ignored, got codec=%q err=%v", cfg.WireCodec(), err)
+	}
+
+	// 3. Trusted user config empty string normalizes to "auto".
+	writeJSON(t, userCfg, `{"wire_codec":""}`)
+	cfg, err = LoadConfig(LoadOptions{CWD: dir, Env: baseEnv()})
+	if err != nil || cfg.WireCodec() != "auto" {
+		t.Fatalf("empty wire_codec should normalize to auto, got codec=%q err=%v", cfg.WireCodec(), err)
+	}
+
+	// 4. AGENT_BUS_WIRE_CODEC overrides user config and normalizes case/whitespace.
+	writeJSON(t, userCfg, `{"wire_codec":"protobuf-v2"}`)
+	cfg, err = LoadConfig(LoadOptions{CWD: dir, Env: baseEnv(map[string]string{"AGENT_BUS_WIRE_CODEC": " JSON-V1 "})})
+	if err != nil {
+		t.Fatalf("env override LoadConfig: %v", err)
+	}
+	if cfg.WireCodec() != "json-v1" {
+		t.Fatalf("expected env override json-v1, got %q", cfg.WireCodec())
+	}
+	if cfg.Provenance["wire_codec"] != "AGENT_BUS_WIRE_CODEC" {
+		t.Fatalf("expected AGENT_BUS_WIRE_CODEC provenance, got %q", cfg.Provenance["wire_codec"])
+	}
+
+	// 5. Invalid trusted user config values rejected with bad_config.
+	for _, rawJSON := range []string{
+		`{"wire_codec":"msgpack"}`,
+		`{"wire_codec":"v2"}`,
+		`{"wire_codec":123}`,
+	} {
+		writeJSON(t, userCfg, rawJSON)
+		if _, err := LoadConfig(LoadOptions{CWD: dir, Env: baseEnv()}); !buserr.HasCode(err, "bad_config") {
+			t.Fatalf("expected bad_config for user config %s, got %v", rawJSON, err)
+		}
+	}
+
+	// 6. Invalid AGENT_BUS_WIRE_CODEC rejected with bad_config.
+	writeJSON(t, userCfg, `{"wire_codec":"auto"}`)
+	if _, err := LoadConfig(LoadOptions{CWD: dir, Env: baseEnv(map[string]string{"AGENT_BUS_WIRE_CODEC": "cbor"})}); !buserr.HasCode(err, "bad_config") {
+		t.Fatalf("expected bad_config for invalid AGENT_BUS_WIRE_CODEC, got %v", err)
+	}
+
+	// 7. Nil config receiver defaults cleanly to "auto".
+	var nilCfg *Config
+	if nilCfg.WireCodec() != "auto" {
+		t.Fatalf("expected nil Config.WireCodec() == auto, got %q", nilCfg.WireCodec())
+	}
+}

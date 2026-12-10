@@ -265,6 +265,8 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 			out := map[string]any{
 				"version":         version.Version,
 				"wire_version":    version.WireVersion,
+				"wire_versions":   slices.Clone(version.WireVersions),
+				"wire_codec":      cfg.WireCodec(),
 				"ready":           ready,
 				"configured":      len(cfg.Sources) > 0 || onboard != nil,
 				"onboarded":       onboard != nil,
@@ -306,6 +308,11 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 			"namespace":     strProp("JetStream namespace slug (default bus).", nsPat),
 			"no_tls":        boolProp("Disable TLS for loopback embedded NATS service."),
 			"agent":         strProp("Optional static default agent id.", agentPat),
+			"wire_codec": map[string]any{
+				"type":        "string",
+				"enum":        []string{"auto", "protobuf-v2", "json-v1"},
+				"description": "Optional wire serialization codec policy (auto, protobuf-v2, or json-v1).",
+			},
 		}),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			if err := rejectURLCredentials(strVal(args["external_nats"])); err != nil {
@@ -356,6 +363,8 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				"root":            cfg.Root(),
 				"agent":           nullIfBlank(cfg.Agent()),
 				"routes":          cfg.Routes(),
+				"wire_codec":      cfg.WireCodec(),
+				"wire_versions":   slices.Clone(version.WireVersions),
 				"sources":         cfg.Sources,
 				"provenance":      cfg.Provenance,
 				"project_ignored": cfg.ProjectIgnored,

@@ -111,6 +111,10 @@ func targetUserConfigPath(opts Options) (string, error) {
 
 // WriteLocalProfile atomically writes a trusted user config configured for zero-daemon local mode.
 func WriteLocalProfile(opts Options) (string, error) {
+	wireCodec, err := normalizeWireCodecOption(opts.WireCodec)
+	if err != nil {
+		return "", err
+	}
 	target, err := targetUserConfigPath(opts)
 	if err != nil {
 		return "", err
@@ -124,6 +128,9 @@ func WriteLocalProfile(opts Options) (string, error) {
 	}
 	doc["root"] = opts.Root
 	doc["routes"] = []string{"local"}
+	if wireCodec != "" {
+		doc["wire_codec"] = wireCodec
+	}
 	ads, _ := doc["adapters"].(map[string]any)
 	if ads == nil {
 		ads = map[string]any{}
@@ -360,6 +367,11 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	}
 
 	explicitAgent := strings.TrimSpace(opts.Service.Agent)
+	wireCodec, err := normalizeWireCodecOption(opts.Service.WireCodec)
+	if err != nil {
+		return nil, err
+	}
+	opts.Service.WireCodec = wireCodec
 	cfg, err := resolveServicePaths(&opts.Service)
 	if err != nil {
 		return nil, err
@@ -730,6 +742,10 @@ func MCPSetup(ctx context.Context, cwd string, env map[string]string, args map[s
 	if err != nil {
 		return nil, err
 	}
+	wireCodec, err := mcpArgString(args, "wire_codec")
+	if err != nil {
+		return nil, err
+	}
 
 	setupOpts := SetupOptions{
 		Service: Options{
@@ -748,6 +764,7 @@ func MCPSetup(ctx context.Context, cwd string, env map[string]string, args map[s
 			CredsFile:    credsFile,
 			NoTLS:        noTLS,
 			Agent:        agent,
+			WireCodec:    wireCodec,
 		},
 		Mode:           mode,
 		NonInteractive: true,
@@ -804,6 +821,7 @@ func SetupCLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags 
 			CredsFile:    flags.Str("creds-file"),
 			NoTLS:        flags.Bool("no-tls"),
 			Agent:        flags.Str("agent"),
+			WireCodec:    flags.Str("wire-codec"),
 		},
 		Mode:           mode,
 		NonInteractive: flags.Bool("non-interactive"),

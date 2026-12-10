@@ -521,6 +521,19 @@ func CreateExtensionHost(ctx context.Context, cfg *config.Config, env map[string
 			_ = host.Close(ctx)
 			return nil, err
 		}
+		if wt, ok := ext.(*extensions.WiretapExtension); ok && rawCfg != nil {
+			if rawFmt, hasFmt := rawCfg["format"]; hasFmt && rawFmt != nil {
+				fmtStr, isStr := rawFmt.(string)
+				if !isStr {
+					_ = host.Close(ctx)
+					return nil, buserr.New("bad_config", fmt.Sprintf("wiretap extension %q format must be a string", n))
+				}
+				if fErr := wt.SetFormat(fmtStr); fErr != nil {
+					_ = host.Close(ctx)
+					return nil, fErr
+				}
+			}
+		}
 		if err := host.Register(ext); err != nil {
 			_ = host.Close(ctx)
 			return nil, err

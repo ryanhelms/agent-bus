@@ -7,10 +7,15 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 )
+
+func init() {
+	boolFlagSet["clear-wire"] = true
+}
 
 func readBundleJSON(flags ParsedFlags, rt *Runtime, args []string) (map[string]any, error) {
 	file := flags.Str("in")
@@ -272,7 +277,42 @@ func cmdProtocol(ctx context.Context, rt *Runtime, rest []string, flags ParsedFl
 
 	case "switch":
 		if bc.Identity == nil || !bc.Identity.Writable {
-			return buserr.New("protocol_forbidden", "a writable session must switch protocol routes")
+			return buserr.New("protocol_forbidden", "a writable session must switch protocol routes or wire codec")
+		}
+		hasWire := flags.Has("wire")
+		clearWire := flags.Bool("clear-wire")
+		if hasWire || clearWire {
+			if hasWire && clearWire {
+				return buserr.New("usage", "cannot combine --wire with --clear-wire")
+			}
+			if flags.Bool("clear") || flags.Has("routes") || len(args) > 0 {
+				return buserr.New("usage", "cannot combine --wire/--clear-wire with route arguments or --clear")
+			}
+			wireVal := strings.ToLower(strings.TrimSpace(flags.Str("wire")))
+			if hasWire && wireVal == "" {
+				return buserr.New("usage", "usage: agent-bus protocol switch --wire <protobuf-v2|json-v1|auto> | --clear-wire")
+			}
+			expRev := flags.Str("expected-revision")
+			if expRev == "" {
+				expRev = flags.Str("expected")
+			}
+			reg := bc.Registry
+			if reg == nil {
+				reg = bc.Protocol.Registry()
+			}
+			rec, err := reg.SwitchWireCodec(ctx, wireVal, clearWire, protocol.PublishOptions{
+				Actor:            bc.Principal,
+				ExpectedRevision: expRev,
+			})
+			if err != nil {
+				return err
+			}
+			wireOut := rec.Bundle.WireCodec
+			if wireOut == "" {
+				wireOut = "cleared"
+			}
+			rt.print(flags, rec, fmt.Sprintf("switched wire_codec -> %s (seq=%d revision=%s)", wireOut, rec.Sequence, rec.Revision))
+			return nil
 		}
 		head, err := bc.Protocol.Registry().Current(ctx)
 		if err != nil {
@@ -290,13 +330,20 @@ func cmdProtocol(ctx context.Context, rt *Runtime, rest []string, flags ParsedFl
 				routes = flags.CSV("routes")
 			}
 			if len(routes) == 0 {
-				return buserr.New("usage", "usage: agent-bus protocol switch <route...> | --clear")
+				return buserr.New("usage", "usage: agent-bus protocol switch <route...> | --clear | --wire <protobuf-v2|json-v1|auto> | --clear-wire")
 			}
 			nextB.Routes = routes
 		}
+		expRev := flags.Str("expected-revision")
+		if expRev == "" {
+			expRev = flags.Str("expected")
+		}
+		if expRev == "" {
+			expRev = head.Revision
+		}
 		rec, err := bc.Protocol.Registry().Publish(ctx, nextB, protocol.PublishOptions{
 			Actor:            bc.Principal,
-			ExpectedRevision: head.Revision,
+			ExpectedRevision: expRev,
 		})
 		if err != nil {
 			return err

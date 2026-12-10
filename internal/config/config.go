@@ -69,7 +69,8 @@ func BuiltinDefaults() map[string]any {
 			"days":        nil,
 			"replay_days": float64(30),
 		},
-		"routes": []any{"local"},
+		"routes":     []any{"local"},
+		"wire_codec": "auto",
 		"adapters": map[string]any{
 			"local": map[string]any{"type": "local"},
 		},
@@ -350,6 +351,10 @@ func LoadConfig(opts LoadOptions) (*Config, error) {
 		raw["root"] = filepath.Clean(absRoot)
 		prov["root"] = "AGENT_BUS_ROOT"
 	}
+	if wc := strings.TrimSpace(env["AGENT_BUS_WIRE_CODEC"]); wc != "" {
+		raw["wire_codec"] = strings.ToLower(wc)
+		prov["wire_codec"] = "AGENT_BUS_WIRE_CODEC"
+	}
 
 	// Fill dynamic fallback paths if unset.
 	if raw["root"] == nil || raw["root"] == "" {
@@ -371,6 +376,9 @@ func LoadConfig(opts LoadOptions) (*Config, error) {
 	}
 	if err := ValidateConfig(cfg.Raw); err != nil {
 		return nil, err
+	}
+	if normWC, err := normalizeWireCodec(cfg.Raw["wire_codec"]); err == nil {
+		cfg.Raw["wire_codec"] = normWC
 	}
 	return cfg, nil
 }
@@ -555,6 +563,9 @@ func FilterProjectLayer(obj map[string]any) (map[string]any, []string) {
 			} else {
 				ignored = append(ignored, "adapters")
 			}
+		case "wire_codec":
+			// Trusted-only transport codec policy; never overridable from project files.
+			ignored = append(ignored, k)
 		default:
 			ignored = append(ignored, k)
 		}
@@ -620,6 +631,12 @@ func ValidateConfig(raw map[string]any) error {
 		rs, ok := r.(string)
 		if !ok || adapters == nil || adapters[rs] == nil {
 			return errors.New("bad_config", fmt.Sprintf("route %q has no entry under adapters", fmt.Sprint(r)))
+		}
+	}
+
+	if rawWC, exists := raw["wire_codec"]; exists && rawWC != nil {
+		if _, err := normalizeWireCodec(rawWC); err != nil {
+			return err
 		}
 	}
 
@@ -709,4 +726,34 @@ func (c *Config) MaxBodyBytes() int {
 		}
 	}
 	return 16384
+}
+
+// WireCodec returns the normalized wire serialization codec ("auto", "protobuf-v2", or "json-v1"), defaulting to "auto".
+func (c *Config) WireCodec() string {
+	if c == nil || c.Raw == nil {
+		return "auto"
+	}
+	if norm, err := normalizeWireCodec(c.Raw["wire_codec"]); err == nil {
+		return norm
+	}
+	return "auto"
+}
+
+func normalizeWireCodec(v any) (string, error) {
+	if v == nil {
+		return "auto", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", errors.New("bad_config", fmt.Sprintf("invalid wire_codec %v (expected auto, protobuf-v2, or json-v1)", v))
+	}
+	norm := strings.ToLower(strings.TrimSpace(s))
+	switch norm {
+	case "", "auto":
+		return "auto", nil
+	case "protobuf-v2", "json-v1":
+		return norm, nil
+	default:
+		return "", errors.New("bad_config", fmt.Sprintf("invalid wire_codec %q (expected auto, protobuf-v2, or json-v1)", s))
+	}
 }

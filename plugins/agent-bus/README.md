@@ -1,8 +1,9 @@
-# agent-bus Plugin (v2.1.0)
+# agent-bus Plugin (v2.2.0)
 
-Thin, text-only multi-harness plugin for **`agent-bus`**, a strictly transport-only inter-agent communication bus backed by NATS JetStream and a single static Go binary.
+Thin, text-only multi-harness plugin for **`agent-bus`**, a strictly transport-only inter-agent communication bus backed by NATS JetStream, typed Protobuf v2 / JSON v1 dual-codec wire framing, and a single static Go binary.
 
 - **Zero binaries in git:** Contains only auditable manifests, skill instructions, commands, `SessionStart` + `PreCompact` hooks, and a resilient cross-harness MCP launcher.
+- **Typed Protobuf v2 wire codec:** Supports `wire_codec: auto | protobuf-v2 | json-v1` (or `AGENT_BUS_WIRE_CODEC`) with automatic dual-codec negotiation (`Content-Type: application/x-agent-bus-v2+protobuf` + `AB2` binary prefix), verify-before-parse `SignedFrame` and binary `SealedFrame`, signed fleet-wide cutover via `protocol_switch` (`wire_codec: "protobuf-v2"`) / `agent-bus protocol switch --wire protobuf-v2`, and `WiretapExtension` dual JSON/Protobuf sink output.
 - **Automatic first-run setup:** On first session start (or first MCP launch), the plugin checks local state, downloads the latest signed Go binary from GitHub Releases (`ryanhelms/agent-bus`), verifies its detached Ed25519 signature (`checksums.txt.sig`) and SHA-256 digest fail-closed, installs it into a trusted user directory (`~/.local/bin/agent-bus` on macOS/Linux or `%LOCALAPPDATA%\agent-bus\bin\agent-bus.exe` on Windows), runs `agent-bus setup --mode auto` (embedded NATS JetStream + pure-Go TLS + OS service with automatic `local` fallback), verifies connectivity, and prints **`agent-bus is ready and connected`**.
 - **In-process MCP server:** Once installed, `.mcp.json` / `mcp_config.json` hands off directly to `agent-bus mcp`, exposing the full live MCP toolset (identity, messaging, `wait`/`retry`/`compact`, rooms, `records`, protocol governance, setup/service/config/updates, backbone extensions + DLQ, safe `enroll_*`, and `nats_provision`/`nats_provision_mailbox`/`nats_grants`), subscribable resources (`agent-bus://protocol/active`, `agent-bus://inbox/unread`), and resource templates (`agent-bus://status`, `agent-bus://rooms/{name}`, `agent-bus://threads/{thread}`, `agent-bus://extensions/{name}`).
 - **Session lifecycle hooks:** `SessionStart` ensures readiness and surfaces actionable unread counts plus cached update notices; `PreCompact` reminds the agent of open `needs=answer` questions and active claimed `records` leases before context compaction.
@@ -17,7 +18,7 @@ claude plugin install agent-bus@ryanhelms
 Then start a new Claude Code session (or reload plugins). First-run setup runs automatically and ends with:
 
 ```text
-agent-bus is ready and connected (v2.1.0, mode=service, nats=tls://127.0.0.1:4222, ...)
+agent-bus is ready and connected (v2.2.0, mode=service, nats=tls://127.0.0.1:4222, ...)
 ```
 
 ## Optional: Connect to a Shared Team NATS Server
@@ -44,7 +45,7 @@ You can also pass `--user-env <VAR> --password-env <VAR>` or `--creds-file /path
 | `/bus-watch` | Subscribe to `agent-bus://inbox/unread` or start a watcher |
 | `/bus-room` | Create, update, invite, join, leave, or archive rooms with opaque `refs[]` |
 | `/bus-peers` | Discover peer sessions and manage identity aliases or advisory metadata |
-| `/bus-protocol` | Inspect, compile, validate, publish, switch, or roll back signed protocol bundles |
+| `/bus-protocol` | Inspect, compile, validate, publish, switch routes or `wire_codec`, or roll back signed protocol bundles |
 | `/bus-extensions` | Inspect, health-check, run, pause/resume, and recover DLQ items for backbone extensions |
 | `/bus-doctor` | Run diagnostics, inspect config provenance, service status/logs, and signed updates |
 

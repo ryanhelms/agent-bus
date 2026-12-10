@@ -17,11 +17,13 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/events"
+	agentbusv2 "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2"
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/interceptors"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/wire"
 )
 
 const (
@@ -257,6 +259,9 @@ func (n *NatsEventSource) ReadAfter(ctx context.Context, afterSeq uint64, limit 
 }
 
 func decodeNatsBackboneMsg(seq uint64, data []byte, msgTime time.Time, source string) (BackboneEvent, error) {
+	if wire.IsProtobufV2(data) {
+		return decodeProtoNatsBackboneMsg(seq, data, msgTime, source)
+	}
 	var raw map[string]any
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return BackboneEvent{}, err
@@ -316,6 +321,177 @@ func decodeNatsBackboneMsg(seq uint64, data []byte, msgTime time.Time, source st
 		ev.Principal = raw["principal"]
 	default:
 		ev.Data = raw
+	}
+	return ev, nil
+}
+
+func decodeProtoNatsBackboneMsg(seq uint64, data []byte, msgTime time.Time, source string) (BackboneEvent, error) {
+	pbEv, err := wire.NewProtobufV2Codec().UnmarshalBackboneEvent(data)
+	if err != nil {
+		return BackboneEvent{}, err
+	}
+	if pbEv == nil || pbEv.Body == nil {
+		return BackboneEvent{}, buserr.New("bad_event", "protobuf-v2 backbone event missing body")
+	}
+	s := seq
+	if s == 0 && pbEv.Seq > 0 {
+		s = pbEv.Seq
+	}
+	fallbackTS := msgTime.UTC().Format("2006-01-02T15:04:05.000Z")
+	ts := pbEv.Ts
+	if ts == "" && pbEv.TsUnixNs != 0 {
+		ts = time.Unix(0, pbEv.TsUnixNs).UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	if ts == "" {
+		ts = fallbackTS
+	}
+	src := source
+	if src == "" {
+		src = pbEv.Source
+	}
+	cursor := pbEv.Cursor
+	if s > 0 {
+		cursor = natsutil.CursorFor(s)
+	}
+	ev := BackboneEvent{
+		Seq:    &s,
+		Cursor: cursor,
+		TS:     ts,
+		Source: src,
+	}
+	switch b := pbEv.Body.(type) {
+	case *agentbusv2.BackboneEvent_Post:
+		ev.Kind = "post"
+		if b.Post != nil {
+			if b.Post.Envelope != nil {
+				envObj := wire.EnvelopeFromProto(b.Post.Envelope)
+				ev.Envelope = envObj
+				if envObj.TS != "" {
+					ev.TS = envObj.TS
+				}
+			}
+			targets := []string{}
+			if len(b.Post.Targets) > 0 {
+				targets = slices.Clone(b.Post.Targets)
+			}
+			ev.Targets = targets
+		}
+	case *agentbusv2.BackboneEvent_CreateRoom:
+		ev.Kind = "create"
+		if b.CreateRoom != nil && b.CreateRoom.Room != nil {
+			rm := wire.RoomFromProto(b.CreateRoom.Room)
+			refs := make([]any, len(rm.Refs))
+			for i, r := range rm.Refs {
+				refs[i] = r
+			}
+			var subject any
+			if rm.Subject != nil {
+				subject = *rm.Subject
+			}
+			var archivedAt any
+			if rm.ArchivedAt != nil {
+				archivedAt = *rm.ArchivedAt
+			}
+			ev.Room = map[string]any{
+				"name":        rm.Name,
+				"purpose":     rm.Purpose,
+				"subject":     subject,
+				"private":     rm.Private,
+				"owner":       rm.Owner,
+				"state":       rm.State,
+				"created_at":  rm.CreatedAt,
+				"archived_at": archivedAt,
+				"refs":        refs,
+			}
+			if rm.CreatedAt != "" {
+				ev.TS = rm.CreatedAt
+			}
+		}
+	case *agentbusv2.BackboneEvent_UpdateRoom:
+		ev.Kind = "update"
+		changes := map[string]any{}
+		if b.UpdateRoom != nil {
+			ev.Name = b.UpdateRoom.Name
+			if c := b.UpdateRoom.Changes; c != nil {
+				if c.Purpose != nil {
+					changes["purpose"] = *c.Purpose
+				}
+				if c.ClearSubject {
+					changes["subject"] = nil
+				} else if c.Subject != nil {
+					changes["subject"] = *c.Subject
+				}
+				if c.ReplaceRefs || len(c.Refs) > 0 {
+					refs := make([]any, len(c.Refs))
+					for i, r := range c.Refs {
+						refs[i] = r
+					}
+					changes["refs"] = refs
+				}
+			}
+		}
+		ev.Changes = changes
+	case *agentbusv2.BackboneEvent_Members:
+		ev.Kind = "members"
+		pairs := make([]any, 0)
+		if b.Members != nil {
+			ev.Name = b.Members.Name
+			for _, ch := range b.Members.Changes {
+				if ch != nil {
+					pairs = append(pairs, []any{ch.Address, ch.Status})
+				}
+			}
+		}
+		ev.Changes = pairs
+	case *agentbusv2.BackboneEvent_ArchiveRoom:
+		ev.Kind = "archive"
+		if b.ArchiveRoom != nil {
+			ev.Name = b.ArchiveRoom.Name
+			ev.At = b.ArchiveRoom.At
+		}
+		if ev.At != "" {
+			ev.TS = ev.At
+		} else {
+			ev.At = ev.TS
+		}
+	case *agentbusv2.BackboneEvent_ProtocolBarrier:
+		ev.Kind = "protocol"
+		if b.ProtocolBarrier != nil {
+			ev.Previous = b.ProtocolBarrier.Previous
+			if b.ProtocolBarrier.Ref != nil {
+				ev.Ref = map[string]any{
+					"id":       b.ProtocolBarrier.Ref.Id,
+					"sequence": b.ProtocolBarrier.Ref.Sequence,
+					"revision": b.ProtocolBarrier.Ref.Revision,
+					"digest":   b.ProtocolBarrier.Ref.Digest,
+				}
+			}
+		}
+	case *agentbusv2.BackboneEvent_Binding:
+		ev.Kind = "binding"
+		if b.Binding != nil {
+			ev.Endpoint = b.Binding.Endpoint
+			ev.Principal = b.Binding.Principal
+		}
+	case *agentbusv2.BackboneEvent_Runtime:
+		ev.Kind = "runtime"
+		if b.Runtime != nil {
+			ev.ID = b.Runtime.Id
+			ev.EventType = b.Runtime.EventType
+			ev.Tier = b.Runtime.Tier
+			if b.Runtime.Actor != "" {
+				actor := b.Runtime.Actor
+				ev.Actor = &actor
+			}
+			if b.Runtime.DataJson != "" {
+				var dataMap map[string]any
+				if json.Unmarshal([]byte(b.Runtime.DataJson), &dataMap) == nil && dataMap != nil {
+					ev.Data = dataMap
+				}
+			}
+		}
+	default:
+		return BackboneEvent{}, buserr.New("bad_event", "unsupported protobuf-v2 backbone event body")
 	}
 	return ev, nil
 }

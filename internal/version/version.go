@@ -5,13 +5,16 @@ package version
 import (
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 )
 
 // Build-time variables optionally overridden via -ldflags "-X github.com/ryanhelms/agent-bus/internal/version.Version=...".
 var (
-	Version          = "2.1.0"
+	Version          = "2.2.0"
 	WireVersion      = "1.4.0"
+	WireVersions     = []string{"1.4.0", "2.0.0"}
+	DefaultWireCodec = "auto"
 	MinPluginVersion = "2.0.0"
 	Commit           = ""
 	Channel          = "stable"
@@ -52,6 +55,8 @@ func Descriptor() map[string]any {
 	return map[string]any{
 		"version":            Version,
 		"wire_version":       WireVersion,
+		"wire_versions":      slices.Clone(WireVersions),
+		"default_wire_codec": DefaultWireCodec,
 		"min_plugin_version": MinPluginVersion,
 		"channel":            Channel,
 		"commit":             Commit,

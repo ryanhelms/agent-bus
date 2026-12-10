@@ -1,15 +1,19 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,12 +24,26 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/crypto"
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	"github.com/ryanhelms/agent-bus/internal/errors"
+	agentbusv2 "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2"
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
 )
 
 const NatsDefaultMaxSize = 256 * 1024
+
+var wireMagicV2 = [4]byte{'A', 'B', '2', 0x00}
+
+const (
+	wireCodecAuto         = "auto"
+	wireCodecJSONV1       = "json-v1"
+	wireCodecProtobufV2   = "protobuf-v2"
+	wireHeaderContentType = "Content-Type"
+	wireHeaderAccept      = "Accept"
+	wireContentTypeJSONV1 = "application/json"
+	wireContentTypeProto2 = "application/x-agent-bus-v2+protobuf"
+	wireISOTimeLayout     = "2006-01-02T15:04:05.000Z"
+)
 
 // NatsOptions parameterizes NewNatsAdapter.
 type NatsOptions struct {
@@ -39,6 +57,7 @@ type NatsOptions struct {
 	PollMS                   int
 	Pool                     *natsutil.ConnectionPool
 	EnrollmentCredentialsDir string
+	WireCodec                string
 }
 
 // NatsAdapter implements NATS RPC client + Curve xkv1 sealed session exchanges + wake subscriptions.
@@ -56,17 +75,27 @@ type NatsAdapter struct {
 	pool           *natsutil.ConnectionPool
 	enrollCredsDir string
 
-	mu       sync.Mutex
-	protoRef func(context.Context) (*envelope.ProtocolRef, error)
-	js       *natsutil.JSClient
-	release  func()
-	closed   bool
+	mu              sync.Mutex
+	protoRef        func(context.Context) (*envelope.ProtocolRef, error)
+	wireCodec       string
+	wireCodecFn     func(context.Context) string
+	negotiatedCodec string
+	js              *natsutil.JSClient
+	release         func()
+	closed          bool
 }
 
 // SetProtocolRef registers a callback that stamps active protocol references on NATS room RPCs.
 func (n *NatsAdapter) SetProtocolRef(fn func(context.Context) (*envelope.ProtocolRef, error)) {
 	n.mu.Lock()
 	n.protoRef = fn
+	n.mu.Unlock()
+}
+
+// SetWireCodecFn registers a callback resolving the active protocol wire codec override.
+func (n *NatsAdapter) SetWireCodecFn(fn func(context.Context) string) {
+	n.mu.Lock()
+	n.wireCodecFn = fn
 	n.mu.Unlock()
 }
 
@@ -100,6 +129,12 @@ func NewNatsAdapter(opts NatsOptions) (*NatsAdapter, error) {
 	if opts.PollMS > 0 {
 		poll = time.Duration(opts.PollMS) * time.Millisecond
 	}
+	wc := strings.ToLower(strings.TrimSpace(opts.WireCodec))
+	switch wc {
+	case wireCodecJSONV1, wireCodecProtobufV2, wireCodecAuto:
+	default:
+		wc = wireCodecAuto
+	}
 	return &NatsAdapter{
 		name:           name,
 		agent:          opts.Agent,
@@ -113,6 +148,7 @@ func NewNatsAdapter(opts NatsOptions) (*NatsAdapter, error) {
 		pollDur:        poll,
 		pool:           opts.Pool,
 		enrollCredsDir: opts.EnrollmentCredentialsDir,
+		wireCodec:      wc,
 	}, nil
 }
 
@@ -296,7 +332,37 @@ func randomHex16() string {
 	return hex.EncodeToString(b[:])
 }
 
-// RPC invokes a NATS authority operation cleanly using nc.RTT() liveness probe and optional Curve sealing.
+// resolveCodec picks the wire codec for the next RPC:
+// protocol ActiveWireCodec > explicit NatsOptions.WireCodec > cached negotiatedCodec > protobuf-v2 (auto).
+func (n *NatsAdapter) resolveCodec(ctx context.Context) (codec string, allowFallback bool) {
+	n.mu.Lock()
+	wireCodecFn := n.wireCodecFn
+	explicit := n.wireCodec
+	negotiated := n.negotiatedCodec
+	n.mu.Unlock()
+
+	if wireCodecFn != nil {
+		switch strings.ToLower(strings.TrimSpace(wireCodecFn(ctx))) {
+		case wireCodecJSONV1:
+			return wireCodecJSONV1, false
+		case wireCodecProtobufV2:
+			return wireCodecProtobufV2, false
+		}
+	}
+	switch explicit {
+	case wireCodecJSONV1:
+		return wireCodecJSONV1, false
+	case wireCodecProtobufV2:
+		return wireCodecProtobufV2, false
+	}
+	if negotiated != "" {
+		return negotiated, false
+	}
+	return wireCodecProtobufV2, true
+}
+
+// RPC invokes a NATS authority operation cleanly using nc.RTT() liveness probe,
+// dual-codec wire negotiation (protobuf-v2 / json-v1), and optional Curve sealing.
 func (n *NatsAdapter) RPC(ctx context.Context, op string, input any) (json.RawMessage, error) {
 	if n.agent == "" {
 		return nil, errors.New("no_agent", "a NATS agent identity is required")
@@ -334,27 +400,162 @@ func (n *NatsAdapter) RPC(ctx context.Context, op string, input any) (json.RawMe
 	protoFn := n.protoRef
 	n.mu.Unlock()
 
-	var inputAny any = input
+	var protoRef *envelope.ProtocolRef
 	if protoFn != nil && (op == "create" || op == "update" || op == "invite" || op == "join" || op == "leave" || op == "archive") {
 		ref, rErr := protoFn(rpcCtx)
 		if rErr != nil {
 			return nil, rErr
 		}
-		if ref != nil {
-			m := map[string]any{}
-			if b, mErr := json.Marshal(input); mErr == nil {
-				_ = json.Unmarshal(b, &m)
-			}
-			m["protocol"] = ref
-			inputAny = m
+		protoRef = ref
+	}
+
+	codec, allowFallback := n.resolveCodec(rpcCtx)
+	if codec == wireCodecProtobufV2 {
+		res, fallback, pErr := n.rpcProtobufV2(rpcCtx, nc, op, input, protoRef, allowFallback)
+		if pErr == nil {
+			return res, nil
 		}
+		if fallback {
+			n.mu.Lock()
+			n.negotiatedCodec = wireCodecJSONV1
+			n.mu.Unlock()
+			return n.rpcJSONv1(rpcCtx, nc, op, input, protoRef)
+		}
+		return nil, pErr
+	}
+	return n.rpcJSONv1(rpcCtx, nc, op, input, protoRef)
+}
+
+func (n *NatsAdapter) rpcProtobufV2(ctx context.Context, nc *nats.Conn, op string, input any, protoRef *envelope.ProtocolRef, allowFallback bool) (json.RawMessage, bool, error) {
+	addrTok := natsutil.AgentToken(n.principal)
+	replySubj := n.paths.Reply + addrTok + "." + randomHex16()
+	nonce := randomHex16()
+
+	pbReq, signInput, err := buildProtoRPCRequest(op, input, protoRef)
+	if err != nil {
+		return nil, false, err
+	}
+	pbReq.WireVersion = 2
+	pbReq.Op = op
+	pbReq.Nonce = nonce
+
+	var curveKP nkeys.KeyPair
+	if n.ident != nil {
+		curveKP, err = crypto.NewCurveKeyPair()
+		if err != nil {
+			return nil, false, err
+		}
+		defer curveKP.Wipe()
+		respPub, _ := curveKP.PublicKey()
+		proofMap, err := n.ident.SignBusOperation(n.principal, n.agent, op, map[string]any{
+			"input":        signInput,
+			"reply":        replySubj,
+			"response_key": respPub,
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		pbReq.Endpoint = n.agent
+		pbReq.ResponseKey = respPub
+		pbReq.Proof = sessionProofFromMap(proofMap, n.principal, n.agent, op, nonce)
+	}
+
+	wireBytes, err := marshalRPCRequestV2(pbReq)
+	if err != nil {
+		return nil, false, err
+	}
+
+	sub, err := nc.SubscribeSync(replySubj)
+	if err != nil {
+		return nil, false, errors.Wrap("nats_unavailable", "subscribe RPC reply", err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	_ = sub.AutoUnsubscribe(1)
+
+	reqMsg := &nats.Msg{
+		Subject: n.paths.RPC + addrTok,
+		Reply:   replySubj,
+		Data:    wireBytes,
+		Header: nats.Header{
+			wireHeaderContentType: []string{wireContentTypeProto2},
+			wireHeaderAccept:      []string{wireContentTypeProto2},
+		},
+	}
+	if err := nc.PublishMsg(reqMsg); err != nil {
+		return nil, false, errors.Wrap("nats_unavailable", "publish NATS RPC", err)
+	}
+	_ = nc.Flush()
+
+	msg, err := sub.NextMsgWithContext(ctx)
+	if err != nil {
+		return nil, false, errors.New("nats_unavailable", "NATS authority did not answer this agent")
+	}
+	if len(msg.Data) == 0 {
+		return nil, false, errors.New("nats_unavailable", "NATS authority returned empty reply")
+	}
+
+	isProto := hasWireMagicV2(msg.Data) || wireMediaTypeMatches(msg.Header.Get(wireHeaderContentType), wireContentTypeProto2)
+	if !isProto {
+		raw, decodeErr := decodeJSONv1RPCReply(msg.Data, curveKP)
+		if decodeErr != nil {
+			if be, ok := errors.AsBusError(decodeErr); ok && allowFallback && isLegacyProtobufDecodeError(be.Code, be.Message) {
+				return nil, true, decodeErr
+			}
+			return nil, false, decodeErr
+		}
+		return raw, false, nil
+	}
+
+	pbResp, err := unmarshalRPCResponseV2(msg.Data)
+	if err != nil {
+		return nil, false, errors.New("bad_response", "NATS authority returned malformed protobuf")
+	}
+
+	if curveKP != nil {
+		if pbResp.Sealed != nil {
+			clear, err := openSealedFrameV2(curveKP, pbResp.Sealed)
+			if err != nil {
+				return nil, false, errors.New("bad_response", "NATS session response failed authentication")
+			}
+			innerResp, err := unmarshalRPCResponseV2(clear)
+			if err != nil {
+				return nil, false, errors.New("bad_response", "NATS authority returned malformed sealed protobuf")
+			}
+			pbResp = innerResp
+		} else if pbResp.Error == nil {
+			return nil, false, errors.New("bad_response", "Expected a sealed NATS session reply")
+		}
+	}
+
+	if pbResp.WireVersion != 2 && pbResp.WireVersion != 1 {
+		return nil, false, errors.New("bad_response", "unsupported NATS authority response")
+	}
+	if pbResp.Error != nil {
+		return nil, false, errors.New(pbResp.Error.Code, pbResp.Error.Message)
+	}
+	raw, err := n.protoRPCResultToJSON(op, pbResp)
+	if err != nil {
+		return nil, false, err
+	}
+	return raw, false, nil
+}
+
+func (n *NatsAdapter) rpcJSONv1(ctx context.Context, nc *nats.Conn, op string, input any, protoRef *envelope.ProtocolRef) (json.RawMessage, error) {
+	var inputAny any = input
+	if protoRef != nil {
+		m := map[string]any{}
+		if b, mErr := json.Marshal(input); mErr == nil {
+			_ = json.Unmarshal(b, &m)
+		}
+		m["protocol"] = protoRef
+		inputAny = m
 	}
 
 	addrTok := natsutil.AgentToken(n.principal)
 	replySubj := n.paths.Reply + addrTok + "." + randomHex16()
 	nonce := randomHex16()
 
-	wire := map[string]any{
+	wireMap := map[string]any{
 		"v":     1,
 		"op":    op,
 		"input": inputAny,
@@ -362,6 +563,7 @@ func (n *NatsAdapter) RPC(ctx context.Context, op string, input any) (json.RawMe
 	}
 
 	var curveKP nkeys.KeyPair
+	var err error
 	if n.ident != nil {
 		curveKP, err = crypto.NewCurveKeyPair()
 		if err != nil {
@@ -377,12 +579,12 @@ func (n *NatsAdapter) RPC(ctx context.Context, op string, input any) (json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		wire["endpoint"] = n.agent
-		wire["response_key"] = respPub
-		wire["proof"] = proof
+		wireMap["endpoint"] = n.agent
+		wireMap["response_key"] = respPub
+		wireMap["proof"] = proof
 	}
 
-	wireBytes, err := json.Marshal(wire)
+	wireBytes, err := json.Marshal(wireMap)
 	if err != nil {
 		return nil, err
 	}
@@ -394,19 +596,31 @@ func (n *NatsAdapter) RPC(ctx context.Context, op string, input any) (json.RawMe
 	defer func() { _ = sub.Unsubscribe() }()
 	_ = sub.AutoUnsubscribe(1)
 
-	if err := nc.PublishRequest(n.paths.RPC+addrTok, replySubj, wireBytes); err != nil {
+	reqMsg := &nats.Msg{
+		Subject: n.paths.RPC + addrTok,
+		Reply:   replySubj,
+		Data:    wireBytes,
+		Header: nats.Header{
+			wireHeaderContentType: []string{wireContentTypeJSONV1},
+			wireHeaderAccept:      []string{wireContentTypeJSONV1},
+		},
+	}
+	if err := nc.PublishMsg(reqMsg); err != nil {
 		return nil, errors.Wrap("nats_unavailable", "publish NATS RPC", err)
 	}
 	_ = nc.Flush()
 
-	msg, err := sub.NextMsgWithContext(rpcCtx)
+	msg, err := sub.NextMsgWithContext(ctx)
 	if err != nil {
 		return nil, errors.New("nats_unavailable", "NATS authority did not answer this agent")
 	}
 	if len(msg.Data) == 0 {
 		return nil, errors.New("nats_unavailable", "NATS authority returned empty reply")
 	}
+	return decodeJSONv1RPCReply(msg.Data, curveKP)
+}
 
+func decodeJSONv1RPCReply(data []byte, curveKP nkeys.KeyPair) (json.RawMessage, error) {
 	var envelopeResp struct {
 		V           int             `json:"v"`
 		ResponseKey string          `json:"response_key"`
@@ -417,7 +631,7 @@ func (n *NatsAdapter) RPC(ctx context.Context, op string, input any) (json.RawMe
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(msg.Data, &envelopeResp); err != nil {
+	if err := json.Unmarshal(data, &envelopeResp); err != nil {
 		return nil, errors.New("bad_response", "NATS authority returned malformed JSON")
 	}
 
@@ -456,6 +670,22 @@ func (n *NatsAdapter) RPC(ctx context.Context, op string, input any) (json.RawMe
 		return nil, errors.New(envelopeResp.Error.Code, envelopeResp.Error.Message)
 	}
 	return envelopeResp.Result, nil
+}
+
+func isLegacyProtobufDecodeError(code, message string) bool {
+	low := strings.ToLower(message)
+	switch code {
+	case "usage":
+		return strings.Contains(low, "malformed") || strings.Contains(low, "json")
+	case "invalid_json":
+		return true
+	case "bad_request":
+		return strings.Contains(low, "invalid nats request") || strings.Contains(low, "malformed") || strings.Contains(low, "json")
+	case "nats_unavailable":
+		return strings.Contains(low, "could not complete this request")
+	default:
+		return false
+	}
 }
 
 func (n *NatsAdapter) Health(ctx context.Context) (map[string]any, error) {
@@ -774,4 +1004,1073 @@ func (n *NatsAdapter) ProtocolBarrier(ctx context.Context, previous, next, stage
 		return nil, err
 	}
 	return res, nil
+}
+
+// --- Protobuf v2 RPC wire framing & conversion helpers (avoids wire -> adapters import cycle) ---
+
+func hasWireMagicV2(data []byte) bool {
+	return len(data) >= len(wireMagicV2) &&
+		data[0] == wireMagicV2[0] &&
+		data[1] == wireMagicV2[1] &&
+		data[2] == wireMagicV2[2] &&
+		data[3] == wireMagicV2[3]
+}
+
+func wireMediaTypeMatches(headerVal, target string) bool {
+	if headerVal == "" {
+		return false
+	}
+	mt := headerVal
+	if semi := strings.IndexByte(mt, ';'); semi >= 0 {
+		mt = mt[:semi]
+	}
+	return strings.EqualFold(strings.TrimSpace(mt), target)
+}
+
+func marshalRPCRequestV2(req *agentbusv2.AuthorityRPCRequest) ([]byte, error) {
+	if req == nil {
+		return nil, errors.New("bad_request", "RPC request cannot be nil")
+	}
+	size := req.SizeVT()
+	buf := make([]byte, len(wireMagicV2)+size)
+	copy(buf, wireMagicV2[:])
+	if size == 0 {
+		return buf, nil
+	}
+	n, err := req.MarshalToSizedBufferVT(buf[len(wireMagicV2):])
+	if err != nil {
+		return nil, errors.Wrap("bad_request", "marshal protobuf-v2 RPC request", err)
+	}
+	return buf[:len(wireMagicV2)+n], nil
+}
+
+func unmarshalRPCResponseV2(data []byte) (*agentbusv2.AuthorityRPCResponse, error) {
+	if !hasWireMagicV2(data) {
+		return nil, errors.New("bad_response", "missing protobuf-v2 magic header")
+	}
+	var resp agentbusv2.AuthorityRPCResponse
+	if err := resp.UnmarshalVT(data[len(wireMagicV2):]); err != nil {
+		return nil, errors.Wrap("bad_response", "unmarshal protobuf-v2 RPC response", err)
+	}
+	return &resp, nil
+}
+
+func openSealedFrameV2(recipientKP nkeys.KeyPair, frame *agentbusv2.SealedFrame) ([]byte, error) {
+	if recipientKP == nil {
+		return nil, errors.New("bad_key", "recipient curve keypair is required")
+	}
+	if frame == nil {
+		return nil, errors.New("bad_response", "sealed frame cannot be nil")
+	}
+	if frame.WireVersion != 2 && frame.WireVersion != 1 {
+		return nil, errors.New("bad_response", fmt.Sprintf("unsupported sealed frame wire version %d", frame.WireVersion))
+	}
+	if err := crypto.ValidateCurvePublicKey(frame.SenderCurvePub); err != nil {
+		return nil, err
+	}
+	if len(frame.Ciphertext) == 0 {
+		return nil, errors.New("bad_response", "sealed frame ciphertext is empty")
+	}
+	pt, err := crypto.CurveOpen(recipientKP, frame.Ciphertext, frame.SenderCurvePub)
+	if err != nil {
+		return nil, errors.Wrap("bad_response", "sealed frame failed authentication", err)
+	}
+	return pt, nil
+}
+
+func sessionProofFromMap(m map[string]any, principal, endpoint, op, nonce string) *agentbusv2.SessionProof {
+	if m == nil {
+		return nil
+	}
+	p := &agentbusv2.SessionProof{
+		Principal: principal,
+		Endpoint:  endpoint,
+		Op:        op,
+		Nonce:     nonce,
+	}
+	if s, ok := m["id"].(string); ok {
+		p.Session = s
+	} else if s, ok := m["session"].(string); ok {
+		p.Session = s
+	}
+	if s, ok := m["lease"].(string); ok {
+		p.Device = s
+	} else if s, ok := m["device"].(string); ok {
+		p.Device = s
+	}
+	if ts, ok := natsToInt64(m["at"]); ok {
+		p.TsMs = ts
+	} else if ts, ok := natsToInt64(m["ts_ms"]); ok {
+		p.TsMs = ts
+	}
+	if sig, ok := m["sig"].(string); ok && sig != "" {
+		p.SignatureB64 = sig
+		if rawSig, err := base64.StdEncoding.DecodeString(sig); err == nil && len(rawSig) == ed25519.SignatureSize {
+			p.Signature = rawSig
+		}
+	}
+	return p
+}
+
+func buildProtoRPCRequest(op string, input any, protoRef *envelope.ProtocolRef) (*agentbusv2.AuthorityRPCRequest, map[string]any, error) {
+	req := &agentbusv2.AuthorityRPCRequest{
+		WireVersion: 2,
+		Op:          op,
+	}
+	pbProtoRef := natsProtocolRefToProto(protoRef)
+
+	switch op {
+	case "health":
+		req.Payload = &agentbusv2.AuthorityRPCRequest_Health{Health: &agentbusv2.HealthRequest{}}
+
+	case "tail":
+		req.Payload = &agentbusv2.AuthorityRPCRequest_Tail{Tail: &agentbusv2.TailRequest{}}
+
+	case "history":
+		m := natsInputAsMap(input)
+		since, _ := m["since"].(string)
+		var limit uint32
+		if lim, ok := natsToUint64(m["limit"]); ok && lim <= math.MaxUint32 {
+			limit = uint32(lim)
+		}
+		addr, _ := m["address"].(string)
+		box, _ := m["box"].(string)
+		thread, _ := m["thread"].(string)
+		var roomPtr *string
+		if rm, ok := m["room"].(string); ok {
+			roomPtr = &rm
+		}
+		req.Payload = &agentbusv2.AuthorityRPCRequest_History{
+			History: &agentbusv2.HistoryRequest{
+				Since:   since,
+				Limit:   limit,
+				Address: addr,
+				Box:     box,
+				Thread:  thread,
+				Room:    roomPtr,
+			},
+		}
+
+	case "send":
+		m := natsInputAsMap(input)
+		var envObj *envelope.Envelope
+		switch ev := m["envelope"].(type) {
+		case *envelope.Envelope:
+			envObj = ev
+		case envelope.Envelope:
+			cp := ev
+			envObj = &cp
+		default:
+			if ev != nil {
+				if raw, err := json.Marshal(ev); err == nil {
+					var parsed envelope.Envelope
+					dec := json.NewDecoder(bytes.NewReader(raw))
+					dec.UseNumber()
+					if dec.Decode(&parsed) == nil {
+						envObj = &parsed
+					}
+				}
+			}
+		}
+		var envProto *agentbusv2.Envelope
+		if envObj != nil {
+			var err error
+			envProto, err = natsEnvelopeToProto(envObj)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		sysFlag, _ := m["system"].(bool)
+		req.Payload = &agentbusv2.AuthorityRPCRequest_Send{
+			Send: &agentbusv2.SendRequest{
+				Envelope:   envProto,
+				Recipients: natsToStringSlice(m["recipients"]),
+				System:     sysFlag,
+			},
+		}
+
+	case "create", "create_room":
+		cr := &agentbusv2.CreateRoomRequest{Protocol: pbProtoRef}
+		switch in := input.(type) {
+		case CreateRoomInput:
+			cr.Name = in.Name
+			cr.Purpose = in.Purpose
+			cr.Subject = natsCloneStrPtr(in.Subject)
+			cr.Private = in.Private
+			cr.Refs = slices.Clone(in.Refs)
+		case *CreateRoomInput:
+			if in != nil {
+				cr.Name = in.Name
+				cr.Purpose = in.Purpose
+				cr.Subject = natsCloneStrPtr(in.Subject)
+				cr.Private = in.Private
+				cr.Refs = slices.Clone(in.Refs)
+			}
+		default:
+			m := natsInputAsMap(input)
+			cr.Name, _ = m["name"].(string)
+			cr.Purpose, _ = m["purpose"].(string)
+			if s, ok := m["subject"].(string); ok {
+				cr.Subject = &s
+			}
+			cr.Private, _ = m["private"].(bool)
+			cr.Refs = natsToStringSlice(m["refs"])
+			if cr.Protocol == nil {
+				cr.Protocol = natsProtoRefFromAny(m["protocol"])
+			}
+		}
+		req.Payload = &agentbusv2.AuthorityRPCRequest_CreateRoom{CreateRoom: cr}
+
+	case "update", "update_room":
+		upd := &agentbusv2.UpdateRoomRequest{Protocol: pbProtoRef}
+		switch in := input.(type) {
+		case UpdateRoomInput:
+			upd.Name = in.Name
+			upd.Purpose = natsCloneStrPtr(in.Purpose)
+			upd.Subject = natsCloneStrPtr(in.Subject)
+			if len(in.Refs) > 0 {
+				upd.ReplaceRefs = true
+				upd.Refs = slices.Clone(in.Refs)
+			}
+		case *UpdateRoomInput:
+			if in != nil {
+				upd.Name = in.Name
+				upd.Purpose = natsCloneStrPtr(in.Purpose)
+				upd.Subject = natsCloneStrPtr(in.Subject)
+				if len(in.Refs) > 0 {
+					upd.ReplaceRefs = true
+					upd.Refs = slices.Clone(in.Refs)
+				}
+			}
+		default:
+			m := natsInputAsMap(input)
+			upd.Name, _ = m["name"].(string)
+			if p, ok := m["purpose"].(string); ok {
+				upd.Purpose = &p
+			}
+			if sub, hasSub := m["subject"]; hasSub {
+				if sub == nil {
+					upd.ClearSubject = true
+				} else if ss, ok := sub.(string); ok {
+					upd.Subject = &ss
+				}
+			}
+			if rawRefs, hasRefs := m["refs"]; hasRefs {
+				upd.ReplaceRefs = true
+				upd.Refs = natsToStringSlice(rawRefs)
+			}
+			if upd.Protocol == nil {
+				upd.Protocol = natsProtoRefFromAny(m["protocol"])
+			}
+		}
+		req.Payload = &agentbusv2.AuthorityRPCRequest_UpdateRoom{UpdateRoom: upd}
+
+	case "invite":
+		m := natsInputAsMap(input)
+		room, _ := m["name"].(string)
+		if room == "" {
+			room, _ = m["room"].(string)
+		}
+		targets := natsToStringSlice(m["addresses"])
+		if len(targets) == 0 {
+			targets = natsToStringSlice(m["targets"])
+		}
+		pr := pbProtoRef
+		if pr == nil {
+			pr = natsProtoRefFromAny(m["protocol"])
+		}
+		req.Payload = &agentbusv2.AuthorityRPCRequest_Invite{
+			Invite: &agentbusv2.InviteRequest{
+				Room:     room,
+				Targets:  targets,
+				Protocol: pr,
+			},
+		}
+
+	case "join", "join_room":
+		req.Payload = &agentbusv2.AuthorityRPCRequest_JoinRoom{JoinRoom: natsRoomActionFromInput(input, pbProtoRef)}
+
+	case "leave", "leave_room":
+		req.Payload = &agentbusv2.AuthorityRPCRequest_LeaveRoom{LeaveRoom: natsRoomActionFromInput(input, pbProtoRef)}
+
+	case "archive", "archive_room":
+		req.Payload = &agentbusv2.AuthorityRPCRequest_ArchiveRoom{ArchiveRoom: natsRoomActionFromInput(input, pbProtoRef)}
+
+	case "members":
+		m := natsInputAsMap(input)
+		room, _ := m["name"].(string)
+		if room == "" {
+			room, _ = m["room"].(string)
+		}
+		req.Payload = &agentbusv2.AuthorityRPCRequest_Members{
+			Members: &agentbusv2.MembersRequest{Room: room},
+		}
+
+	case "lookup":
+		m := natsInputAsMap(input)
+		name, _ := m["name"].(string)
+		req.Payload = &agentbusv2.AuthorityRPCRequest_Lookup{
+			Lookup: &agentbusv2.LookupRequest{Name: name},
+		}
+
+	case "list", "list_rooms":
+		m := natsInputAsMap(input)
+		state, _ := m["state"].(string)
+		req.Payload = &agentbusv2.AuthorityRPCRequest_ListRooms{
+			ListRooms: &agentbusv2.ListRoomsRequest{State: state},
+		}
+
+	case "protocol_barrier":
+		req.Payload = &agentbusv2.AuthorityRPCRequest_ProtocolBarrier{
+			ProtocolBarrier: &agentbusv2.ProtocolBarrierRequest{},
+		}
+	}
+
+	return req, canonicalInputFromProtoRPC(req), nil
+}
+
+func natsRoomActionFromInput(input any, pbProtoRef *agentbusv2.ProtocolRef) *agentbusv2.RoomActionRequest {
+	m := natsInputAsMap(input)
+	room, _ := m["name"].(string)
+	if room == "" {
+		room, _ = m["room"].(string)
+	}
+	pr := pbProtoRef
+	if pr == nil {
+		pr = natsProtoRefFromAny(m["protocol"])
+	}
+	return &agentbusv2.RoomActionRequest{
+		Room:     room,
+		Protocol: pr,
+	}
+}
+
+func canonicalInputFromProtoRPC(req *agentbusv2.AuthorityRPCRequest) map[string]any {
+	input := map[string]any{}
+	if req == nil {
+		return input
+	}
+	switch p := req.Payload.(type) {
+	case *agentbusv2.AuthorityRPCRequest_History:
+		if p.History != nil {
+			if p.History.Since != "" {
+				input["since"] = p.History.Since
+			}
+			if p.History.Limit > 0 {
+				input["limit"] = p.History.Limit
+			}
+			if p.History.Address != "" {
+				input["address"] = p.History.Address
+			}
+			if p.History.Box != "" {
+				input["box"] = p.History.Box
+			}
+			if p.History.Thread != "" {
+				input["thread"] = p.History.Thread
+			}
+			if p.History.Room != nil {
+				input["room"] = *p.History.Room
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_Send:
+		if p.Send != nil {
+			if p.Send.Envelope != nil {
+				input["envelope"] = natsEnvelopeFromProto(p.Send.Envelope)
+			}
+			if len(p.Send.Recipients) > 0 {
+				input["recipients"] = slices.Clone(p.Send.Recipients)
+			}
+			if p.Send.System {
+				input["system"] = true
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_CreateRoom:
+		if p.CreateRoom != nil {
+			input["name"] = p.CreateRoom.Name
+			input["purpose"] = p.CreateRoom.Purpose
+			if p.CreateRoom.Subject != nil {
+				input["subject"] = *p.CreateRoom.Subject
+			} else {
+				input["subject"] = nil
+			}
+			input["private"] = p.CreateRoom.Private
+			refs := []string{}
+			if len(p.CreateRoom.Refs) > 0 {
+				refs = slices.Clone(p.CreateRoom.Refs)
+			}
+			input["refs"] = refs
+			if p.CreateRoom.Protocol != nil {
+				input["protocol"] = natsProtoRefToMap(p.CreateRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_UpdateRoom:
+		if p.UpdateRoom != nil {
+			input["name"] = p.UpdateRoom.Name
+			if p.UpdateRoom.Purpose != nil {
+				input["purpose"] = *p.UpdateRoom.Purpose
+			}
+			if p.UpdateRoom.ClearSubject {
+				input["subject"] = nil
+			} else if p.UpdateRoom.Subject != nil {
+				input["subject"] = *p.UpdateRoom.Subject
+			}
+			if p.UpdateRoom.ReplaceRefs || len(p.UpdateRoom.Refs) > 0 {
+				refs := []string{}
+				if len(p.UpdateRoom.Refs) > 0 {
+					refs = slices.Clone(p.UpdateRoom.Refs)
+				}
+				input["refs"] = refs
+			}
+			if p.UpdateRoom.Protocol != nil {
+				input["protocol"] = natsProtoRefToMap(p.UpdateRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_Invite:
+		if p.Invite != nil {
+			input["name"] = p.Invite.Room
+			addrs := []string{}
+			if len(p.Invite.Targets) > 0 {
+				addrs = slices.Clone(p.Invite.Targets)
+			}
+			input["addresses"] = addrs
+			if p.Invite.Protocol != nil {
+				input["protocol"] = natsProtoRefToMap(p.Invite.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_JoinRoom:
+		if p.JoinRoom != nil {
+			input["name"] = p.JoinRoom.Room
+			if p.JoinRoom.Protocol != nil {
+				input["protocol"] = natsProtoRefToMap(p.JoinRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_LeaveRoom:
+		if p.LeaveRoom != nil {
+			input["name"] = p.LeaveRoom.Room
+			if p.LeaveRoom.Protocol != nil {
+				input["protocol"] = natsProtoRefToMap(p.LeaveRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_ArchiveRoom:
+		if p.ArchiveRoom != nil {
+			input["name"] = p.ArchiveRoom.Room
+			if p.ArchiveRoom.Protocol != nil {
+				input["protocol"] = natsProtoRefToMap(p.ArchiveRoom.Protocol)
+			}
+		}
+	case *agentbusv2.AuthorityRPCRequest_Members:
+		if p.Members != nil {
+			input["name"] = p.Members.Room
+		}
+	case *agentbusv2.AuthorityRPCRequest_Lookup:
+		if p.Lookup != nil {
+			input["name"] = p.Lookup.Name
+		}
+	case *agentbusv2.AuthorityRPCRequest_ListRooms:
+		if p.ListRooms != nil && p.ListRooms.State != "" {
+			input["state"] = p.ListRooms.State
+		}
+	}
+	return input
+}
+
+func (n *NatsAdapter) protoRPCResultToJSON(op string, resp *agentbusv2.AuthorityRPCResponse) (json.RawMessage, error) {
+	if resp == nil {
+		return json.RawMessage("null"), nil
+	}
+	var val any
+	switch r := resp.Result.(type) {
+	case *agentbusv2.AuthorityRPCResponse_Health:
+		m := map[string]any{}
+		if r.Health != nil {
+			m["ok"] = r.Health.Ok
+			if r.Health.Namespace != "" {
+				m["namespace"] = r.Health.Namespace
+			}
+			if len(r.Health.WireCodecs) > 0 {
+				m["wire_codecs"] = slices.Clone(r.Health.WireCodecs)
+			}
+			if r.Health.ActiveWireCodec != "" {
+				m["active_wire_codec"] = r.Health.ActiveWireCodec
+			}
+		}
+		val = m
+
+	case *agentbusv2.AuthorityRPCResponse_Tail:
+		if r.Tail != nil {
+			val = r.Tail.Cursor
+		} else {
+			val = ""
+		}
+
+	case *agentbusv2.AuthorityRPCResponse_History:
+		msgs := make([]map[string]any, 0)
+		var more bool
+		var nextCursor string
+		if r.History != nil {
+			more = r.History.HasMore
+			nextCursor = r.History.NextCursor
+			for _, row := range r.History.Rows {
+				if row == nil {
+					continue
+				}
+				entry := map[string]any{
+					"cursor": row.Cursor,
+				}
+				if row.Seq > 0 {
+					entry["seq"] = row.Seq
+				}
+				if row.Envelope != nil {
+					entry["envelope"] = natsEnvelopeFromProto(row.Envelope)
+				}
+				msgs = append(msgs, entry)
+			}
+		}
+		m := map[string]any{
+			"messages": msgs,
+			"more":     more,
+		}
+		if nextCursor != "" {
+			m["next_cursor"] = nextCursor
+		}
+		val = m
+
+	case *agentbusv2.AuthorityRPCResponse_Send:
+		rcp := SendReceipt{
+			Adapter:   n.name,
+			Delivered: []string{},
+		}
+		if r.Send != nil {
+			rcp.ID = r.Send.Id
+			rcp.Duplicate = r.Send.Duplicate
+			if r.Send.Ref != "" {
+				rcp.Ref = r.Send.Ref
+			} else if r.Send.Id != "" {
+				rcp.Ref = fmt.Sprintf("nats:%s/%s", n.paths.Namespace, r.Send.Id)
+			}
+			if len(r.Send.Delivered) > 0 {
+				rcp.Delivered = slices.Clone(r.Send.Delivered)
+			}
+		}
+		val = rcp
+
+	case *agentbusv2.AuthorityRPCResponse_CreateRoom:
+		res := CreateRoomResult{}
+		if r.CreateRoom != nil {
+			res.Created = r.CreateRoom.Created
+			if r.CreateRoom.Room != nil {
+				res.Room = n.natsRoomFromProto(r.CreateRoom.Room)
+			}
+		}
+		val = res
+
+	case *agentbusv2.AuthorityRPCResponse_UpdateRoom:
+		if r.UpdateRoom != nil && r.UpdateRoom.Room != nil {
+			val = n.natsRoomFromProto(r.UpdateRoom.Room)
+		} else {
+			val = nil
+		}
+
+	case *agentbusv2.AuthorityRPCResponse_Invite:
+		outcomes := make([]InviteOutcome, 0)
+		if r.Invite != nil {
+			for _, addr := range r.Invite.Invited {
+				outcomes = append(outcomes, InviteOutcome{Address: addr, Status: "invited"})
+			}
+			for _, f := range r.Invite.Failed {
+				if f == nil {
+					continue
+				}
+				reason := f.Reason
+				if reason == "" {
+					reason = "failed"
+				}
+				outcomes = append(outcomes, InviteOutcome{Address: f.Target, Status: reason})
+			}
+		}
+		val = outcomes
+
+	case *agentbusv2.AuthorityRPCResponse_JoinRoom:
+		if r.JoinRoom != nil && r.JoinRoom.Room != nil {
+			val = n.natsRoomFromProto(r.JoinRoom.Room)
+		} else {
+			val = nil
+		}
+
+	case *agentbusv2.AuthorityRPCResponse_LeaveRoom:
+		if r.LeaveRoom != nil && r.LeaveRoom.Room != nil {
+			val = n.natsRoomFromProto(r.LeaveRoom.Room)
+		} else {
+			val = nil
+		}
+
+	case *agentbusv2.AuthorityRPCResponse_ArchiveRoom:
+		if r.ArchiveRoom != nil && r.ArchiveRoom.Room != nil {
+			val = n.natsRoomFromProto(r.ArchiveRoom.Room)
+		} else {
+			val = nil
+		}
+
+	case *agentbusv2.AuthorityRPCResponse_Members:
+		members := make([]RoomMember, 0)
+		if r.Members != nil {
+			for _, m := range r.Members.Members {
+				if m == nil {
+					continue
+				}
+				members = append(members, RoomMember{
+					Address: m.Address,
+					Status:  m.Status,
+					At:      m.At,
+				})
+			}
+		}
+		val = members
+
+	case *agentbusv2.AuthorityRPCResponse_Lookup:
+		if r.Lookup != nil && r.Lookup.Found && r.Lookup.Room != nil {
+			val = n.natsRoomFromProto(r.Lookup.Room)
+		} else {
+			return json.RawMessage("null"), nil
+		}
+
+	case *agentbusv2.AuthorityRPCResponse_ListRooms:
+		rooms := make([]Room, 0)
+		if r.ListRooms != nil {
+			for _, rm := range r.ListRooms.Rooms {
+				if rm != nil {
+					rooms = append(rooms, n.natsRoomFromProto(rm))
+				}
+			}
+		}
+		val = rooms
+
+	case *agentbusv2.AuthorityRPCResponse_ProtocolBarrier:
+		m := map[string]any{}
+		if r.ProtocolBarrier != nil {
+			m["ok"] = r.ProtocolBarrier.Ok
+			if r.ProtocolBarrier.Revision != "" {
+				m["revision"] = r.ProtocolBarrier.Revision
+			}
+			if r.ProtocolBarrier.Sequence > 0 {
+				m["sequence"] = r.ProtocolBarrier.Sequence
+			}
+			if r.ProtocolBarrier.ActiveWireCodec != "" {
+				m["active_wire_codec"] = r.ProtocolBarrier.ActiveWireCodec
+			}
+		}
+		val = m
+
+	default:
+		if op == "lookup" {
+			return json.RawMessage("null"), nil
+		}
+		return json.RawMessage("null"), nil
+	}
+
+	b, err := json.Marshal(val)
+	if err != nil {
+		return nil, errors.Wrap("bad_response", "encode RPC result JSON", err)
+	}
+	return json.RawMessage(b), nil
+}
+
+func (n *NatsAdapter) natsRoomFromProto(p *agentbusv2.Room) Room {
+	if p == nil {
+		return Room{Refs: []string{}}
+	}
+	refs := []string{}
+	if len(p.Refs) > 0 {
+		refs = slices.Clone(p.Refs)
+	}
+	createdAt := p.CreatedAt
+	if createdAt == "" && p.CreatedUnixNs != 0 {
+		createdAt = time.Unix(0, p.CreatedUnixNs).UTC().Format(wireISOTimeLayout)
+	}
+	archivedAt := natsCloneStrPtr(p.ArchivedAt)
+	if archivedAt == nil && p.ArchivedUnixNs != 0 {
+		s := time.Unix(0, p.ArchivedUnixNs).UTC().Format(wireISOTimeLayout)
+		archivedAt = &s
+	}
+	state := ""
+	switch p.State {
+	case agentbusv2.RoomState_ROOM_STATE_OPEN:
+		state = "open"
+	case agentbusv2.RoomState_ROOM_STATE_ARCHIVED:
+		state = "archived"
+	}
+	rm := Room{
+		ID:         p.Name,
+		Name:       p.Name,
+		Purpose:    p.Purpose,
+		Subject:    natsCloneStrPtr(p.Subject),
+		Private:    p.Private,
+		Owner:      p.Owner,
+		State:      state,
+		CreatedAt:  createdAt,
+		ArchivedAt: archivedAt,
+		Address:    fmt.Sprintf("nats:%s/%s", n.paths.Namespace, p.Name),
+		Refs:       refs,
+	}
+	return rm
+}
+
+func natsEnvelopeToProto(e *envelope.Envelope) (*agentbusv2.Envelope, error) {
+	if e == nil {
+		return nil, nil
+	}
+	needs := agentbusv2.Needs_NEEDS_UNSPECIFIED
+	switch strings.ToLower(strings.TrimSpace(e.Needs)) {
+	case "none":
+		needs = agentbusv2.Needs_NEEDS_NONE
+	case "ack":
+		needs = agentbusv2.Needs_NEEDS_ACK
+	case "answer":
+		needs = agentbusv2.Needs_NEEDS_ANSWER
+	}
+	var tsNs int64
+	if e.TS != "" {
+		if t, err := time.Parse(time.RFC3339Nano, e.TS); err == nil {
+			tsNs = t.UTC().UnixNano()
+		} else if t, err := time.Parse(time.RFC3339, e.TS); err == nil {
+			tsNs = t.UTC().UnixNano()
+		}
+	}
+	out := &agentbusv2.Envelope{
+		Id:       e.ID,
+		Room:     natsCloneStrPtr(e.Room),
+		Thread:   e.Thread,
+		From:     e.From,
+		To:       e.To,
+		Marker:   e.Marker,
+		Subject:  e.Subject,
+		Body:     e.Body,
+		ReplyTo:  natsCloneStrPtr(e.ReplyTo),
+		Needs:    needs,
+		Ts:       e.TS,
+		TsUnixNs: tsNs,
+		Ttl:      natsCloneF64Ptr(e.TTL),
+		V:        natsCloneStrPtr(e.V),
+		Protocol: natsProtocolRefToProto(e.Protocol),
+	}
+	if len(e.Refs) > 0 {
+		out.Refs = slices.Clone(e.Refs)
+	}
+	if len(e.Via) > 0 {
+		out.Via = slices.Clone(e.Via)
+	}
+	if len(e.ProtocolFields) > 0 {
+		pf := make(map[string]*agentbusv2.FieldValue, len(e.ProtocolFields))
+		for k, v := range e.ProtocolFields {
+			fv, err := natsFieldValueToProto(v)
+			if err != nil {
+				return nil, err
+			}
+			pf[k] = fv
+		}
+		out.ProtocolFields = pf
+	}
+	if e.SessionAuth != nil {
+		sa := &agentbusv2.SessionAuth{
+			Id:           e.SessionAuth.ID,
+			SignatureB64: e.SessionAuth.Sig,
+		}
+		if e.SessionAuth.Sig != "" {
+			if raw, err := base64.StdEncoding.DecodeString(e.SessionAuth.Sig); err == nil && len(raw) == ed25519.SignatureSize {
+				sa.Signature = raw
+			}
+		}
+		out.SessionAuth = sa
+	}
+	return out, nil
+}
+
+func natsEnvelopeFromProto(p *agentbusv2.Envelope) *envelope.Envelope {
+	if p == nil {
+		return nil
+	}
+	refs := []string{}
+	if len(p.Refs) > 0 {
+		refs = slices.Clone(p.Refs)
+	}
+	via := []string{}
+	if len(p.Via) > 0 {
+		via = slices.Clone(p.Via)
+	}
+	needs := ""
+	switch p.Needs {
+	case agentbusv2.Needs_NEEDS_NONE:
+		needs = "none"
+	case agentbusv2.Needs_NEEDS_ACK:
+		needs = "ack"
+	case agentbusv2.Needs_NEEDS_ANSWER:
+		needs = "answer"
+	}
+	ts := p.Ts
+	if ts == "" && p.TsUnixNs != 0 {
+		ts = time.Unix(0, p.TsUnixNs).UTC().Format(wireISOTimeLayout)
+	}
+	out := &envelope.Envelope{
+		ID:       p.Id,
+		Room:     natsCloneStrPtr(p.Room),
+		Thread:   p.Thread,
+		From:     p.From,
+		To:       p.To,
+		Marker:   p.Marker,
+		Subject:  p.Subject,
+		Body:     p.Body,
+		Refs:     refs,
+		ReplyTo:  natsCloneStrPtr(p.ReplyTo),
+		Needs:    needs,
+		TS:       ts,
+		TTL:      natsCloneF64Ptr(p.Ttl),
+		Via:      via,
+		V:        natsCloneStrPtr(p.V),
+		Protocol: natsProtocolRefFromProto(p.Protocol),
+	}
+	if len(p.ProtocolFields) > 0 {
+		pf := make(map[string]any, len(p.ProtocolFields))
+		for k, v := range p.ProtocolFields {
+			pf[k] = natsFieldValueFromProto(v)
+		}
+		out.ProtocolFields = pf
+	}
+	if p.SessionAuth != nil {
+		sig := p.SessionAuth.SignatureB64
+		if sig == "" && len(p.SessionAuth.Signature) > 0 {
+			sig = base64.StdEncoding.EncodeToString(p.SessionAuth.Signature)
+		}
+		out.SessionAuth = &envelope.SessionAuth{
+			ID:  p.SessionAuth.Id,
+			Sig: sig,
+		}
+	}
+	return out
+}
+
+func natsFieldValueToProto(v any) (*agentbusv2.FieldValue, error) {
+	switch tv := v.(type) {
+	case string:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_StringValue{StringValue: tv}}, nil
+	case bool:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_BoolValue{BoolValue: tv}}, nil
+	case int:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case int8:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case int16:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case int32:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case int64:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: tv}}, nil
+	case uint:
+		if uint64(tv) > math.MaxInt64 {
+			return nil, errors.New("invalid_envelope", "protocol_fields integer exceeds int64 range")
+		}
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case uint8:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case uint16:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case uint32:
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case uint64:
+		if tv > math.MaxInt64 {
+			return nil, errors.New("invalid_envelope", "protocol_fields integer exceeds int64 range")
+		}
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case float64:
+		if math.IsNaN(tv) || math.IsInf(tv, 0) || math.Trunc(tv) != tv || tv < -envelope.MaxSafeInteger || tv > envelope.MaxSafeInteger {
+			return nil, errors.New("invalid_envelope", "protocol_fields numeric value must be a safe integer")
+		}
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(tv)}}, nil
+	case json.Number:
+		if n, err := tv.Int64(); err == nil {
+			if n < -envelope.MaxSafeInteger || n > envelope.MaxSafeInteger {
+				return nil, errors.New("invalid_envelope", "protocol_fields numeric value must be a safe integer")
+			}
+			return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: n}}, nil
+		}
+		f, err := tv.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < -envelope.MaxSafeInteger || f > envelope.MaxSafeInteger {
+			return nil, errors.New("invalid_envelope", "protocol_fields numeric value must be a safe integer")
+		}
+		return &agentbusv2.FieldValue{Value: &agentbusv2.FieldValue_IntValue{IntValue: int64(f)}}, nil
+	default:
+		return nil, errors.New("invalid_envelope", fmt.Sprintf("unsupported protocol_fields value type %T", v))
+	}
+}
+
+func natsFieldValueFromProto(fv *agentbusv2.FieldValue) any {
+	if fv == nil {
+		return nil
+	}
+	switch v := fv.Value.(type) {
+	case *agentbusv2.FieldValue_StringValue:
+		return v.StringValue
+	case *agentbusv2.FieldValue_IntValue:
+		return v.IntValue
+	case *agentbusv2.FieldValue_BoolValue:
+		return v.BoolValue
+	default:
+		return nil
+	}
+}
+
+func natsProtocolRefToProto(r *envelope.ProtocolRef) *agentbusv2.ProtocolRef {
+	if r == nil {
+		return nil
+	}
+	var seq uint64
+	if r.Sequence > 0 {
+		seq = uint64(r.Sequence)
+	}
+	return &agentbusv2.ProtocolRef{
+		Id:       r.ID,
+		Sequence: seq,
+		Revision: r.Revision,
+		Digest:   r.Digest,
+	}
+}
+
+func natsProtocolRefFromProto(p *agentbusv2.ProtocolRef) *envelope.ProtocolRef {
+	if p == nil {
+		return nil
+	}
+	return &envelope.ProtocolRef{
+		ID:       p.Id,
+		Sequence: int(p.Sequence),
+		Revision: p.Revision,
+		Digest:   p.Digest,
+	}
+}
+
+func natsProtoRefToMap(p *agentbusv2.ProtocolRef) map[string]any {
+	if p == nil {
+		return nil
+	}
+	return map[string]any{
+		"id":       p.Id,
+		"sequence": p.Sequence,
+		"revision": p.Revision,
+		"digest":   p.Digest,
+	}
+}
+
+func natsProtoRefFromAny(v any) *agentbusv2.ProtocolRef {
+	switch tv := v.(type) {
+	case *envelope.ProtocolRef:
+		return natsProtocolRefToProto(tv)
+	case envelope.ProtocolRef:
+		return natsProtocolRefToProto(&tv)
+	case map[string]any:
+		if tv == nil {
+			return nil
+		}
+		id, _ := tv["id"].(string)
+		rev, _ := tv["revision"].(string)
+		dig, _ := tv["digest"].(string)
+		seq, _ := natsToUint64(tv["sequence"])
+		return &agentbusv2.ProtocolRef{
+			Id:       id,
+			Sequence: seq,
+			Revision: rev,
+			Digest:   dig,
+		}
+	default:
+		return nil
+	}
+}
+
+func natsInputAsMap(input any) map[string]any {
+	if m, ok := input.(map[string]any); ok && m != nil {
+		return m
+	}
+	if input == nil {
+		return map[string]any{}
+	}
+	b, err := json.Marshal(input)
+	if err != nil {
+		return map[string]any{}
+	}
+	m := map[string]any{}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	_ = dec.Decode(&m)
+	return m
+}
+
+func natsCloneStrPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
+
+func natsCloneF64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
+
+func natsToInt64(v any) (int64, bool) {
+	switch tv := v.(type) {
+	case int:
+		return int64(tv), true
+	case int32:
+		return int64(tv), true
+	case int64:
+		return tv, true
+	case uint32:
+		return int64(tv), true
+	case uint64:
+		if tv <= math.MaxInt64 {
+			return int64(tv), true
+		}
+		return 0, false
+	case float64:
+		if math.IsNaN(tv) || math.IsInf(tv, 0) || math.Trunc(tv) != tv {
+			return 0, false
+		}
+		return int64(tv), true
+	case json.Number:
+		if n, err := tv.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := tv.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f {
+			return int64(f), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func natsToUint64(v any) (uint64, bool) {
+	n, ok := natsToInt64(v)
+	if !ok || n < 0 {
+		return 0, false
+	}
+	return uint64(n), true
+}
+
+func natsToStringSlice(v any) []string {
+	switch tv := v.(type) {
+	case []string:
+		return slices.Clone(tv)
+	case []any:
+		out := make([]string, 0, len(tv))
+		for _, item := range tv {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }

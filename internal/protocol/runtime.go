@@ -193,6 +193,21 @@ func (rt *Runtime) Routes(ctx context.Context) ([]string, error) {
 	return head.Bundle.Routes, nil
 }
 
+// ActiveWireCodec returns the active protocol bundle's optional wire_codec directive, or "" if unset.
+func (rt *Runtime) ActiveWireCodec(ctx context.Context) string {
+	if rt == nil || rt.registry == nil {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	head, err := rt.registry.Current(ctx)
+	if err != nil || head == nil || head.Bundle == nil {
+		return ""
+	}
+	return head.Bundle.WireCodec
+}
+
 // Watch subscribes to protocol changes and invokes fn cleanly.
 func (rt *Runtime) Watch(ctx context.Context, fn func(*ActivationRecord), opts ...WatchOptions) (func(), error) {
 	return rt.registry.Watch(ctx, fn, opts...)

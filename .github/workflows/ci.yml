@@ -33,6 +33,10 @@ jobs:
         run: node scripts/build-mcp-manifest.mjs --check
       - name: Golden conformance vectors are up to date
         run: node scripts/export-golden-vectors.mjs --check
+      - name: Generated TypeScript protobuf types are up to date
+        run: node scripts/generate-ts-proto.mjs --check
+      - name: Lint Protobuf v2 schemas with buf
+        run: go run github.com/bufbuild/buf/cmd/buf@v1.76.0 lint
       - name: Run full Node test suite (including NATS and v2 plugin tests)
         run: AGENT_BUS_NATS_SERVER=$(which nats-server) npm test
       - name: Run full Go test suite with race detector
