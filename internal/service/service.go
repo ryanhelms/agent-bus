@@ -232,7 +232,7 @@ func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
 	if raw, err := os.ReadFile(target); err == nil {
 		_ = json.Unmarshal(raw, &doc)
 	}
-	if _, ok := doc["agent"]; !ok && opts.Agent != "" {
+	if _, ok := doc["agent"]; !ok && opts.Agent != "" && opts.Agent != "agent-bus-authority" {
 		doc["agent"] = opts.Agent
 	}
 	doc["root"] = opts.Root

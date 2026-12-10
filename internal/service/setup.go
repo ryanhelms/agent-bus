@@ -186,19 +186,12 @@ func startDetachedDaemon(opts Options) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	logPath := filepath.Join(opts.Root, "logs", "service.log")
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
-		return 0, err
-	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return 0, err
-	}
 	args := append([]string(nil), serviceConfig(opts).Arguments...)
 	args = append(args, "--foreground")
 	cmd := exec.Command(exe, args...)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
+	// service.Run writes directly to <root>/logs/service.log; leave stdio detached to avoid duplicate log lines.
+	cmd.Stdout = nil
+	cmd.Stderr = nil
 	cmd.Stdin = nil
 	if len(opts.Env) > 0 {
 		envList := make([]string, 0, len(opts.Env))
@@ -209,12 +202,10 @@ func startDetachedDaemon(opts Options) (int, error) {
 	}
 	setDetachedSysProcAttr(cmd)
 	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
 		return 0, err
 	}
 	pid := cmd.Process.Pid
 	_ = cmd.Process.Release()
-	_ = logFile.Close()
 	return pid, nil
 }
 
