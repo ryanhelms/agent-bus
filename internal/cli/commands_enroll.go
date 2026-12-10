@@ -287,7 +287,24 @@ func cmdEnroll(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlag
 				blob, _ := r["blob"].(string)
 				rt.rawOut(blob)
 			}
-			rt.print(flags, secrets.RedactDeep(r), fmt.Sprintf("approved %v under standing rule", r["agent"]))
+			cleanAny := secrets.RedactDeep(r)
+			if cleanMap, ok := cleanAny.(map[string]any); ok {
+				cleanMap["ok"] = true
+				if bStr, ok := r["blob"].(string); ok && bStr != "" {
+					cleanMap["grant"] = bStr
+				}
+				if hStr, ok := r["hash"].(string); ok && hStr != "" {
+					cleanMap["fingerprint"] = hStr
+				}
+				if expStr, ok := r["expires_at"].(string); ok && expStr != "" {
+					cleanMap["grant_expires"] = expStr
+				}
+				cleanMap["authenticated_as"] = authID.Source + ":" + authID.ID
+				if am, ok := r["auto"].(map[string]any); ok && am["rule"] != nil {
+					cleanMap["rule"] = am["rule"]
+				}
+			}
+			rt.print(flags, cleanAny, fmt.Sprintf("approved %v under standing rule", r["agent"]))
 			return ExitOK, nil
 		}
 
@@ -390,7 +407,11 @@ func cmdEnroll(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlag
 				return buserr.Classify(err).CLIExit, err
 			}
 			if r != nil {
-				rt.print(flags, secrets.RedactDeep(r), fmt.Sprintf("enrolled %v (approved by %v)", r["agent"], r["approver"]))
+				cleanAny := secrets.RedactDeep(r)
+				if cm, ok := cleanAny.(map[string]any); ok {
+					cm["ok"] = true
+				}
+				rt.print(flags, cleanAny, fmt.Sprintf("enrolled %v (approved by %v)", r["agent"], r["approver"]))
 				return ExitOK, nil
 			}
 			if enr.LastNotice != nil || !time.Now().Before(deadline) {
