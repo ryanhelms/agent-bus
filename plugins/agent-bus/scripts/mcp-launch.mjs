@@ -337,10 +337,13 @@ function serveBootstrapMCP(initialError) {
 }
 
 // Primary startup path: automatically run verified first-run setup if needed, then exec live Go MCP server.
+// Skip network status probes when already ready so MCP initialize + tools/list respond immediately without
+// blocking harness startup on remote WAN NATS RTTs.
 let bootstrapErr = null;
 let readyRes = null;
 try {
   readyRes = await ensureReady({
+    skipStatusQuery: true,
     log: (line) => process.stderr.write(`${line}\n`),
   });
 } catch (err) {

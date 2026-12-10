@@ -13,6 +13,7 @@ import (
 
 	"github.com/ryanhelms/agent-bus/internal/crypto"
 	"github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/natsutil"
 )
 
 // ActivationRecord represents a verified protocol state in the chain (or genesis sequence 0).
@@ -71,6 +72,7 @@ type RegistryOptions struct {
 	Builtin        *Bundle
 	ProtoConfig    map[string]any
 	Env            map[string]string
+	Pool           *natsutil.ConnectionPool
 	Publishers     []string
 	Verification   ed25519.PublicKey
 	Signing        ed25519.PrivateKey
@@ -129,7 +131,7 @@ func OpenRegistry(opts RegistryOptions) (*Registry, error) {
 	store := opts.Store
 	if store == nil {
 		var err error
-		store, err = createProtocolStoreFromConfig(opts.Root, opts.ProtoConfig, opts.Env)
+		store, err = createProtocolStoreFromConfig(opts.Root, opts.ProtoConfig, opts.Env, opts.Pool)
 		if err != nil {
 			return nil, err
 		}

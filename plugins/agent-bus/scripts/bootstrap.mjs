@@ -566,11 +566,12 @@ export async function ensureReady({
   env = process.env,
   cwd = process.cwd(),
   force = false,
+  skipStatusQuery = false,
   log = (line) => process.stderr.write(`${line}\n`),
 } = {}) {
   const initial = detectState({ env, cwd, profile });
   if (initial.ready && !force) {
-    const st = await queryRuntimeStatus(initial.binary.binPath, env);
+    const st = skipStatusQuery ? null : await queryRuntimeStatus(initial.binary.binPath, env);
     const readyMode = resolveReadyMode(initial);
     const activeNatsUrl = resolveActiveNatsUrl(initial);
     const readyMessage = formatReadyBanner({
@@ -621,7 +622,7 @@ export async function ensureReady({
     async () => {
       const current = detectState({ env, cwd, profile });
       if (current.ready && !force) {
-        const st = await queryRuntimeStatus(current.binary.binPath, env);
+        const st = skipStatusQuery ? null : await queryRuntimeStatus(current.binary.binPath, env);
         const readyMode = resolveReadyMode(current);
         const activeNatsUrl = resolveActiveNatsUrl(current);
         const readyMessage = formatReadyBanner({
@@ -686,7 +687,7 @@ export async function ensureReady({
       if (installedBinary && !explicitSetupRequested) {
         const postInstall = detectState({ env, cwd, profile });
         if (postInstall.ready) {
-          const st = await queryRuntimeStatus(binPath, env);
+          const st = skipStatusQuery ? null : await queryRuntimeStatus(binPath, env);
           const readyMode = resolveReadyMode(postInstall);
           const activeNatsUrl = resolveActiveNatsUrl(postInstall);
           const readyMessage = formatReadyBanner({

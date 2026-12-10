@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.3",
+  "version": "2.3.4",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.4",
+      "date": "2026-12-10",
+      "summary": "Skip blocking status queries during mcp-launch.mjs startup so MCP initialize/tools/list answer immediately without racing harness startup, share a single token/TLS-aware NATS ConnectionPool across Directory, Mailbox/Records, Protocol Registry, and NATS adapter, and parallelize BuildStatus with single-scan records/pause reads."
+    },
     {
       "version": "2.3.3",
       "date": "2026-12-10",

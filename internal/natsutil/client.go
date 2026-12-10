@@ -458,14 +458,39 @@ func poolKey(cfg ClientConfig, env map[string]string) string {
 	if pw == "" {
 		pw = cfg.Password
 	}
+	tok := envLookup(env, cfg.TokenEnv)
+	if tok == "" {
+		tok = cfg.Token
+	}
+	var tlsKey map[string]any
+	if cfg.TLS != nil && (cfg.TLS.CAFile != "" || cfg.TLS.CertFile != "" || cfg.TLS.KeyFile != "" || cfg.TLS.Insecure) {
+		tlsKey = map[string]any{
+			"ca_file":   cfg.TLS.CAFile,
+			"cert_file": cfg.TLS.CertFile,
+			"key_file":  cfg.TLS.KeyFile,
+			"insecure":  cfg.TLS.Insecure,
+		}
+	}
 	raw, _ := canonical.Bytes(map[string]any{
 		"servers":      cfg.Servers,
 		"inbox_prefix": cfg.InboxPrefix,
 		"creds_file":   cfg.CredsFile,
 		"user":         user,
 		"pw_hash":      crypto.SHA256Hex([]byte(pw)),
+		"token_hash":   crypto.SHA256Hex([]byte(tok)),
+		"tls":          tlsKey,
 	}, true)
 	return crypto.SHA256Hex(raw)
+}
+
+// ActiveConnections reports the number of currently open pooled NATS connections.
+func (p *ConnectionPool) ActiveConnections() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.clients)
 }
 
 // Acquire returns a shared or fresh JSClient plus a release callback.
