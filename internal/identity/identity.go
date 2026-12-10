@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,19 +49,23 @@ type Lease struct {
 
 // SessionData is the signed session descriptor published to the directory.
 type SessionData struct {
-	ID         string            `json:"id"`
-	Address    string            `json:"address"`
-	Alias      string            `json:"alias"`
-	Source     string            `json:"source"`
-	Host       string            `json:"host"`
-	Repository *string           `json:"repository"`
-	Mailbox    string            `json:"mailbox"`
-	Policy     string            `json:"policy"`
-	NeedsName  bool              `json:"needs_name"`
-	Legacy     bool              `json:"legacy"`
-	Metadata   map[string]string `json:"metadata,omitempty"`
-	Principal  string            `json:"-"`
-	Lease      Lease             `json:"lease"`
+	ID          string            `json:"id"`
+	Address     string            `json:"address"`
+	Alias       string            `json:"alias"`
+	Source      string            `json:"source"`
+	Host        string            `json:"host"`
+	Repository  *string           `json:"repository"`
+	Mailbox     string            `json:"mailbox"`
+	Policy      string            `json:"policy"`
+	NeedsName   bool              `json:"needs_name"`
+	Legacy      bool              `json:"legacy"`
+	ActorKind   string            `json:"actor_kind,omitempty"`   // agent | operator
+	Operator    *OperatorInfo     `json:"operator,omitempty"`     // human operator identity / attribution
+	Presence    string            `json:"presence,omitempty"`     // active | viewing
+	ViewingRoom string            `json:"viewing_room,omitempty"` // observed room (read-only viewer presence)
+	Metadata    map[string]string `json:"metadata,omitempty"`
+	Principal   string            `json:"-"`
+	Lease       Lease             `json:"lease"`
 }
 
 // DirRow is a verified session record loaded from Directory.
@@ -88,6 +93,12 @@ type EnsureOptions struct {
 	Metadata        map[string]string
 	ClearMeta       bool
 	HasMetadata     bool
+	ActorKind       string
+	Operator        *OperatorInfo
+	Presence        string
+	ViewingRoom     string
+	HasPresence     bool
+	HasViewingRoom  bool
 	Registry        map[string]any
 	Directory       Directory
 	State           state.Store
@@ -112,6 +123,10 @@ type Session struct {
 	Writable        bool
 	Standalone      bool
 	Device          string
+	ActorKind       string
+	Operator        *OperatorInfo
+	Presence        string
+	ViewingRoom     string
 	Metadata        map[string]string
 	LeaseOwner      string
 	LeaseUntil      int64
@@ -165,12 +180,47 @@ func EnsureIdentity(ctx context.Context, opts EnsureOptions) (*Session, error) {
 		return nil, err
 	}
 
+	actorKind, err := NormalizeActorKind(opts.ActorKind)
+	if err != nil {
+		return nil, err
+	}
+	var opInfo *OperatorInfo
+	if opts.Operator != nil {
+		opInfo, err = ValidateOperator(opts.Operator)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if actorKind == ActorKindOperator && opInfo == nil {
+		return nil, errors.New("operator_required", "operator identity not configured; run 'agent-bus identity set-operator' (pre-filled from git) or pass --operator-handle and --operator-name")
+	}
+	presence, err := NormalizePresence(opts.Presence)
+	if err != nil {
+		return nil, err
+	}
+	viewingRoom := strings.TrimSpace(opts.ViewingRoom)
+	if viewingRoom != "" {
+		if len(viewingRoom) > 80 || strings.ContainsAny(viewingRoom, " \t\r\n") {
+			return nil, errors.New("usage", fmt.Sprintf("invalid viewing_room %q", opts.ViewingRoom))
+		}
+		if presence == "" {
+			presence = PresenceViewing
+		}
+	}
+
 	host := NormalizedHost(opts.Host)
+	if actorKind == ActorKindOperator && (opts.Host == "" || host == "cli") {
+		host = "operator"
+	}
 	standalone := opts.Session == ""
 	sessionToken := opts.Session
 	if sessionToken == "" {
-		repoName, _ := isRepoDir(opts.CWD)
-		sessionToken = fmt.Sprintf("standalone:%s:%s:%s", opts.Principal, host, repoName)
+		if actorKind == ActorKindOperator && opInfo != nil {
+			sessionToken = fmt.Sprintf("operator:%s:%s", opInfo.Handle, host)
+		} else {
+			repoName, _ := isRepoDir(opts.CWD)
+			sessionToken = fmt.Sprintf("standalone:%s:%s:%s", opts.Principal, host, repoName)
+		}
 	}
 
 	bindKeyHash := crypto.SHA256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s", host, sessionToken, opts.Principal, devID)))
@@ -196,7 +246,10 @@ func EnsureIdentity(ctx context.Context, opts EnsureOptions) (*Session, error) {
 		repoPtr = &repoSlug
 	}
 	baseAlias := repoSlug + "-" + host
-	if opts.Title != "" {
+	if actorKind == ActorKindOperator && opInfo != nil {
+		baseAlias = opInfo.Handle
+		sourceKind = "operator"
+	} else if opts.Title != "" {
 		baseAlias = slugifyLabel(opts.Title)
 		sourceKind = "title"
 	} else if sourceKind == "folder" && opts.CWD != "" {
@@ -225,35 +278,39 @@ func EnsureIdentity(ctx context.Context, opts EnsureOptions) (*Session, error) {
 	}
 
 	sess := &Session{
-		ID:         sessID,
-		Host:       host,
-		Repository: repoPtr,
-		Source:     sourceKind,
-		Principal:  opts.Principal,
-		Standalone: standalone,
-		Device:     devID,
-		Metadata:   meta,
-		LeaseOwner: leaseOwner,
-		root:       opts.Root,
-		dir:        dir,
-		stateStore: opts.State,
-		registry:   opts.Registry,
-		sessionKey: privKey,
-		sessionPub: bind.Cert.Session,
-		cert:       bind.Cert,
-		endorse:    bind.Endorsement,
-		leaseTTLMS: ttlMS,
-		now:        nowFn,
-		rows:       make(map[string]*DirRow),
+		ID:          sessID,
+		Host:        host,
+		Repository:  repoPtr,
+		Source:      sourceKind,
+		Principal:   opts.Principal,
+		Standalone:  standalone,
+		Device:      devID,
+		ActorKind:   actorKind,
+		Operator:    CloneOperator(opInfo),
+		Presence:    presence,
+		ViewingRoom: viewingRoom,
+		Metadata:    meta,
+		LeaseOwner:  leaseOwner,
+		root:        opts.Root,
+		dir:         dir,
+		stateStore:  opts.State,
+		registry:    opts.Registry,
+		sessionKey:  privKey,
+		sessionPub:  bind.Cert.Session,
+		cert:        bind.Cert,
+		endorse:     bind.Endorsement,
+		leaseTTLMS:  ttlMS,
+		now:         nowFn,
+		rows:        make(map[string]*DirRow),
 	}
 
-	if err := sess.upsertAndRefresh(ctx, policy, defaultAddr, baseAlias, opts.Rename, opts.Join, opts.Takeover, true, opts.HasMetadata || opts.Metadata != nil, opts.ClearMeta); err != nil {
+	if err := sess.upsertAndRefresh(ctx, policy, defaultAddr, baseAlias, opts.Rename, opts.Join, opts.Takeover, true, opts.HasMetadata || opts.Metadata != nil, opts.ClearMeta, opts.HasPresence || opts.Presence != "", opts.HasViewingRoom || opts.ViewingRoom != ""); err != nil {
 		return nil, err
 	}
 	return sess, nil
 }
 
-func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, defaultAddr, baseAlias, rename, join string, takeover, write, hasMetadata, clearMeta bool) error {
+func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, defaultAddr, baseAlias, rename, join string, takeover, write, hasMetadata, clearMeta, hasPresence, hasViewingRoom bool) error {
 	existingRows, err := loadVerifiedRows(ctx, s.dir)
 	if err != nil {
 		return err
@@ -288,6 +345,19 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 			cm[k] = v
 		}
 		s.Metadata = cm
+	}
+	if !hasPresence && selfExisting != nil && selfExisting.Presence != "" && s.Presence == "" {
+		s.Presence = selfExisting.Presence
+	}
+	if !hasViewingRoom && selfExisting != nil && selfExisting.ViewingRoom != "" && s.ViewingRoom == "" {
+		s.ViewingRoom = selfExisting.ViewingRoom
+	}
+	if s.ActorKind == ActorKindOperator && s.Presence == "" {
+		if s.ViewingRoom != "" {
+			s.Presence = PresenceViewing
+		} else {
+			s.Presence = PresenceActive
+		}
 	}
 
 	res, err := policy.ResolveCandidate(PolicyResolveInput{
@@ -353,17 +423,21 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 
 		s.LeaseUntil = now + s.leaseTTL()
 		data := SessionData{
-			ID:         s.ID,
-			Address:    s.Address,
-			Alias:      s.Alias,
-			Source:     s.Source,
-			Host:       s.Host,
-			Repository: s.Repository,
-			Mailbox:    s.Mailbox,
-			Policy:     s.CollisionPolicy,
-			NeedsName:  s.NeedsName,
-			Legacy:     s.Legacy,
-			Metadata:   s.Metadata,
+			ID:          s.ID,
+			Address:     s.Address,
+			Alias:       s.Alias,
+			Source:      s.Source,
+			Host:        s.Host,
+			Repository:  s.Repository,
+			Mailbox:     s.Mailbox,
+			Policy:      s.CollisionPolicy,
+			NeedsName:   s.NeedsName,
+			Legacy:      s.Legacy,
+			ActorKind:   s.ActorKind,
+			Operator:    CloneOperator(s.Operator),
+			Presence:    s.Presence,
+			ViewingRoom: s.ViewingRoom,
+			Metadata:    s.Metadata,
 			Lease: Lease{
 				Owner: s.LeaseOwner,
 				Until: s.LeaseUntil,
@@ -460,6 +534,36 @@ func (s *Session) RenewLease(ctx context.Context) error {
 	return s.Refresh(ctx, true)
 }
 
+// SetPresence updates the session's signed presence state (`active` | `viewing`) and observed room,
+// publishing the updated signed DirRow immediately.
+func (s *Session) SetPresence(ctx context.Context, presence, viewingRoom string) error {
+	if s == nil {
+		return nil
+	}
+	normPres, err := NormalizePresence(presence)
+	if err != nil {
+		return err
+	}
+	room := strings.TrimSpace(viewingRoom)
+	if room != "" && (len(room) > 80 || strings.ContainsAny(room, " \t\r\n")) {
+		return errors.New("usage", fmt.Sprintf("invalid viewing_room %q", viewingRoom))
+	}
+	if room != "" && normPres == "" {
+		normPres = PresenceViewing
+	}
+	if normPres == "" && s.ActorKind == ActorKindOperator {
+		normPres = PresenceActive
+	}
+	s.mu.Lock()
+	s.Presence = normPres
+	s.ViewingRoom = room
+	s.mu.Unlock()
+	if s.dir == nil {
+		return nil
+	}
+	return s.Refresh(ctx, true)
+}
+
 // Refresh reloads verified sessions from Directory and optionally validates/extends lease.
 func (s *Session) Refresh(ctx context.Context, write bool) error {
 	if write {
@@ -486,18 +590,28 @@ func (s *Session) Refresh(ctx context.Context, write bool) error {
 				}
 			}
 			nextUntil = now + s.leaseTTL()
+			s.mu.RLock()
+			curActorKind := s.ActorKind
+			curOp := CloneOperator(s.Operator)
+			curPresence := s.Presence
+			curViewingRoom := s.ViewingRoom
+			s.mu.RUnlock()
 			data := SessionData{
-				ID:         s.ID,
-				Address:    s.Address,
-				Alias:      s.Alias,
-				Source:     s.Source,
-				Host:       s.Host,
-				Repository: s.Repository,
-				Mailbox:    s.Mailbox,
-				Policy:     s.CollisionPolicy,
-				NeedsName:  s.NeedsName,
-				Legacy:     s.Legacy,
-				Metadata:   s.Metadata,
+				ID:          s.ID,
+				Address:     s.Address,
+				Alias:       s.Alias,
+				Source:      s.Source,
+				Host:        s.Host,
+				Repository:  s.Repository,
+				Mailbox:     s.Mailbox,
+				Policy:      s.CollisionPolicy,
+				NeedsName:   s.NeedsName,
+				Legacy:      s.Legacy,
+				ActorKind:   curActorKind,
+				Operator:    curOp,
+				Presence:    curPresence,
+				ViewingRoom: curViewingRoom,
+				Metadata:    s.Metadata,
 				Lease: Lease{
 					Owner: s.LeaseOwner,
 					Until: nextUntil,

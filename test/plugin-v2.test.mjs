@@ -63,7 +63,7 @@ function mcpCall(child, req) {
   });
 }
 
-test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.2.7 manifests", () => {
+test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.3.0 manifests", () => {
   const pluginDir = resolve("plugins/agent-bus");
   const badExts = new Set([".exe", ".dll", ".so", ".dylib", ".bin", ".node", ".wasm", ".png", ".zip", ".gz"]);
   function walk(dir) {
@@ -79,7 +79,7 @@ test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.
   }
   walk(pluginDir);
 
-  assert.equal(MIN_BINARY_VERSION, "2.2.7");
+  assert.equal(MIN_BINARY_VERSION, "2.3.0");
   assert.equal(EXPECTED_WIRE_VERSION, "1.4.0");
   for (const rel of [
     "plugin.json",
@@ -88,7 +88,7 @@ test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.
     ".antigravity-plugin/plugin.json",
   ]) {
     const manifest = JSON.parse(readFileSync(join(pluginDir, rel), "utf8"));
-    assert.equal(manifest.version, "2.2.7", `${rel} must be version 2.2.7`);
+    assert.equal(manifest.version, "2.3.0", `${rel} must be version 2.3.0`);
   }
   for (const rel of [
     "hooks/pre-compact.mjs",
@@ -101,6 +101,18 @@ test("plugins/agent-bus contains only text files, zero binaries, and aligned v2.
   }
   const claudeHooks = JSON.parse(readFileSync(join(pluginDir, "hooks/claude.json"), "utf8"));
   assert.ok(Array.isArray(claudeHooks?.hooks?.PreCompact), "hooks/claude.json must wire PreCompact");
+  const mcpManifest = JSON.parse(readFileSync(join(pluginDir, ".mcp.json"), "utf8"));
+  const envVars = mcpManifest?.mcpServers?.["agent-bus"]?.env_vars || [];
+  for (const key of [
+    "AGENT_BUS_ACTOR_KIND",
+    "AGENT_BUS_OPERATOR_HANDLE",
+    "AGENT_BUS_OPERATOR_NAME",
+    "AGENT_BUS_OPERATOR_EMAIL",
+    "AGENT_BUS_PRESENCE",
+    "AGENT_BUS_VIEWING_ROOM",
+  ]) {
+    assert.ok(envVars.includes(key), `.mcp.json env_vars must pass through ${key}`);
+  }
 });
 
 test("locate-binary rejects workspace binaries, wire mismatches, and old semver, and accepts trusted install dir", () => {
@@ -121,8 +133,8 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   mkdirSync(badTrustedWire, { recursive: true });
   mkdirSync(goodDir, { recursive: true });
 
-  const wsBin = writeFakeBin(ws, "agent-bus", { version: "2.2.7", wire_version: "1.4.0" });
-  const gitBin = writeFakeBin(gitRepo, "agent-bus", { version: "2.2.7", wire_version: "1.4.0" });
+  const wsBin = writeFakeBin(ws, "agent-bus", { version: "2.3.0", wire_version: "1.4.0" });
+  const gitBin = writeFakeBin(gitRepo, "agent-bus", { version: "2.3.0", wire_version: "1.4.0" });
   assert.equal(isWorkspaceOrUnsafePath(wsBin, ws), true);
   assert.equal(isWorkspaceOrUnsafePath(gitBin, ws), true);
 
@@ -139,7 +151,7 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   });
   assert.equal(rejGit.ok, false);
 
-  // Old semver (< 2.2.7, including 2.1.0) rejected even in ~/.local/bin
+  // Old semver (< 2.3.0, including 2.1.0) rejected even in ~/.local/bin
   const oldBin = writeFakeBin(badTrustedOld, "agent-bus", { version: "1.4.0", wire_version: "1.4.0" });
   const rejOld = resolveTrustedBinary({
     cwd: ws,
@@ -162,7 +174,7 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   assert.equal(rejV21.ok, false);
 
   // Wire mismatch rejected
-  const wireBin = writeFakeBin(badTrustedWire, "agent-bus", { version: "2.2.7", wire_version: "9.9.9" });
+  const wireBin = writeFakeBin(badTrustedWire, "agent-bus", { version: "2.3.0", wire_version: "9.9.9" });
   const rejWire = resolveTrustedBinary({
     cwd: ws,
     env: { AGENT_BUS_BIN: wireBin, HOME: join(sandbox, "empty-home"), PATH: "" },
@@ -170,8 +182,8 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
   assert.equal(rejWire.ok, false);
 
   // Valid external dir passes cleanly (including when user launches from $HOME, while direct $HOME/agent-bus is still rejected)
-  writeFakeBin(goodDir, "agent-bus", { version: "2.2.7", wire_version: "1.4.0" });
-  const homeRootBin = writeFakeBin(fakeHome, "agent-bus", { version: "2.2.7", wire_version: "1.4.0" });
+  writeFakeBin(goodDir, "agent-bus", { version: "2.3.0", wire_version: "1.4.0" });
+  const homeRootBin = writeFakeBin(fakeHome, "agent-bus", { version: "2.3.0", wire_version: "1.4.0" });
   assert.equal(isWorkspaceOrUnsafePath(homeRootBin, fakeHome, { HOME: fakeHome }), true);
   assert.equal(isWorkspaceOrUnsafePath(join(goodDir, "agent-bus"), fakeHome, { HOME: fakeHome }), false);
   const okFromHome = resolveTrustedBinary({
@@ -184,7 +196,7 @@ test("locate-binary rejects workspace binaries, wire mismatches, and old semver,
     env: { HOME: fakeHome, PATH: "" },
   });
   assert.equal(ok.ok, true);
-  assert.equal(ok.version, "2.2.7");
+  assert.equal(ok.version, "2.3.0");
   assert.equal(ok.wireVersion, "1.4.0");
 });
 
@@ -289,7 +301,7 @@ function buildTarGz(entries) {
   return gzipSync(Buffer.concat(blocks));
 }
 
-async function startMockReleaseServer(binBytes, { version = "2.2.7", tamperSig = false, tamperArchive = false } = {}) {
+async function startMockReleaseServer(binBytes, { version = "2.3.0", tamperSig = false, tamperArchive = false } = {}) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const publicKeyPEM = publicKey.export({ type: "spki", format: "pem" }).toString();
   const { goos, goarch } = mapPlatformArch();
@@ -297,7 +309,7 @@ async function startMockReleaseServer(binBytes, { version = "2.2.7", tamperSig =
   const archiveName = `agent-bus_${version}_${goos}_${goarch}.tar.gz`;
   const archiveBuf = buildTarGz([{ name: exeName, content: binBytes }]);
   const manifestBuf = Buffer.from(
-    JSON.stringify({ version, channel: "stable", wire_version: "1.4.0", min_plugin_version: "2.2.7" }, null, 2) + "\n",
+    JSON.stringify({ version, channel: "stable", wire_version: "1.4.0", min_plugin_version: "2.3.0" }, null, 2) + "\n",
     "utf8",
   );
   const sha = (b) => createHash("sha256").update(b).digest("hex");
@@ -382,12 +394,12 @@ test("detectState accurately classifies all five first-run onboarding states", (
   // 1. missing_binary
   assert.equal(detectState({ env: baseEnv, cwd: ws }).state, "missing_binary");
 
-  // 2. incompatible_binary (v2.1.0 < min 2.2.7)
+  // 2. incompatible_binary (v2.1.0 < min 2.3.0)
   writeFakeBin(binDir, "agent-bus", { version: "2.1.0", wire_version: "1.4.0" });
   assert.equal(detectState({ env: baseEnv, cwd: ws }).state, "incompatible_binary");
 
   // 3. unconfigured
-  writeFakeBin(binDir, "agent-bus", { version: "2.2.7", wire_version: "1.4.0" });
+  writeFakeBin(binDir, "agent-bus", { version: "2.3.0", wire_version: "1.4.0" });
   assert.equal(detectState({ env: baseEnv, cwd: ws }).state, "unconfigured");
 
   // 4. service_stopped (local NATS configured, no healthy service.json)
@@ -691,12 +703,12 @@ test("bootstrap.mjs forwards external auth flags and refuses literal secrets", a
     fakeBin,
     `#!/bin/sh
 if [ "$1" = "--version" ]; then
-  echo '{"version":"2.2.7","wire_version":"1.4.0"}'
+  echo '{"version":"2.3.0","wire_version":"1.4.0"}'
   exit 0
 fi
 if [ "$1" = "setup" ]; then
   printf '%s\\n' "$@" > "${capturedPath}"
-  echo '{"ok":true,"ready":true,"connected":true,"mode":"external","version":"2.2.7","wire_version":"1.4.0","nats_url":"tls://broker.example.test:4222","routes":["nats"],"identity":"agent-ext","steps":["Configured external NATS broker."]}'
+  echo '{"ok":true,"ready":true,"connected":true,"mode":"external","version":"2.3.0","wire_version":"1.4.0","nats_url":"tls://broker.example.test:4222","routes":["nats"],"identity":"agent-ext","steps":["Configured external NATS broker."]}'
   exit 0
 fi
 exit 0
@@ -774,7 +786,7 @@ test("hooks/pre-compact.mjs handles missing binary, empty inbox, active question
   writeFileSync(
     fakeEmpty,
     `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '{"version":"2.2.7","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '{"version":"2.3.0","wire_version":"1.4.0"}'; exit 0; fi
 if [ "$1" = "inbox" ]; then echo '[]'; exit 0; fi
 if [ "$1" = "records" ]; then echo '[]'; exit 0; fi
 exit 0
@@ -802,7 +814,7 @@ exit 0
   writeFileSync(
     fakeBusy,
     `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '{"version":"2.2.7","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '{"version":"2.3.0","wire_version":"1.4.0"}'; exit 0; fi
 if [ "$1" = "inbox" ]; then echo '[{"id":"m1","needs":"answer","marker":"QUESTION"},{"id":"m2","needs":"answer","marker":"QUESTION"}]'; exit 0; fi
 if [ "$1" = "records" ]; then echo '[{"id":"r1","state":"claimed"},{"id":"r2","state":"pending"}]'; exit 0; fi
 exit 0
@@ -851,7 +863,7 @@ test("hooks/session-start.mjs surfaces unread actionable count and cached update
   writeFileSync(
     fakeBin,
     `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '{"version":"2.2.7","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '{"version":"2.3.0","wire_version":"1.4.0"}'; exit 0; fi
 if [ "$1" = "status" ]; then echo '{"routes":["local"],"mailbox":"agent-probe"}'; exit 0; fi
 if [ "$1" = "inbox" ]; then echo '[{"id":"a","needs":"answer","marker":"QUESTION"},{"id":"b","needs":"ack","marker":"HANDOFF"},{"id":"c","needs":"none","marker":"INVITE"},{"id":"d","needs":"none","marker":"PROGRESS"}]'; exit 0; fi
 if [ "$1" = "update" ] && [ "$2" = "status" ]; then echo '{"update_available":true,"latest_version":"2.3.0"}'; exit 0; fi
@@ -953,13 +965,13 @@ test(".mcp.json inline locator prefers semver over alphabetical SHA, honors inst
     }
   };
 
-  // 1. Semver beats alphabetical SHA order ("f1fc29d62838" v2.1.0 vs "082eeecee199" v2.2.7) even if v2.1.0 has newer mtime.
+  // 1. Semver beats alphabetical SHA order ("f1fc29d62838" v2.1.0 vs "082eeecee199" v2.3.0) even if v2.1.0 has newer mtime.
   const sandbox = mkTemp("ab-dotmcp-");
   const homeCache = join(sandbox, "home-cache");
   const oldShaDir = join(homeCache, ".claude", "plugins", "cache", "demo-mkt", "agent-bus", "f1fc29d62838");
   const newShaDir = join(homeCache, ".claude", "plugins", "cache", "demo-mkt", "agent-bus", "082eeecee199");
   mkPluginStub(oldShaDir, "2.1.0");
-  mkPluginStub(newShaDir, "2.2.7");
+  mkPluginStub(newShaDir, "2.3.0");
   const olderDate = new Date(Date.now() - 60_000);
   const newerDate = new Date();
   utimesSync(newShaDir, olderDate, olderDate);
@@ -977,15 +989,15 @@ test(".mcp.json inline locator prefers semver over alphabetical SHA, honors inst
   assert.equal(
     viaCache.stdout.trim(),
     newShaDir,
-    "expected 082eeecee199 (v2.2.7) to beat f1fc29d62838 (v2.1.0) despite alphabetical SHA order",
+    "expected 082eeecee199 (v2.3.0) to beat f1fc29d62838 (v2.1.0) despite alphabetical SHA order",
   );
 
   // 2. Same semver breaks ties by newest mtimeMs rather than alphabetical SHA order.
   const homeTie = join(sandbox, "home-tie");
   const zzzOlder = join(homeTie, ".claude", "plugins", "cache", "demo-mkt", "agent-bus", "zzzz9999");
   const aaaNewer = join(homeTie, ".claude", "plugins", "cache", "demo-mkt", "agent-bus", "00001111");
-  mkPluginStub(zzzOlder, "2.2.7");
-  mkPluginStub(aaaNewer, "2.2.7");
+  mkPluginStub(zzzOlder, "2.3.0");
+  mkPluginStub(aaaNewer, "2.3.0");
   utimesSync(zzzOlder, olderDate, olderDate);
   utimesSync(aaaNewer, newerDate, newerDate);
 
@@ -1033,7 +1045,7 @@ test(".mcp.json inline locator prefers semver over alphabetical SHA, honors inst
   // 4. Antigravity plugin paths (~/.gemini/antigravity/plugins/agent-bus and ~/.gemini/config/plugins/agent-bus) resolve cleanly.
   const homeAg = join(sandbox, "home-ag");
   const agPluginDir = join(homeAg, ".gemini", "antigravity", "plugins", "agent-bus");
-  mkPluginStub(agPluginDir, "2.2.7", ".antigravity-plugin/plugin.json");
+  mkPluginStub(agPluginDir, "2.3.0", ".antigravity-plugin/plugin.json");
   const viaAg = await execFileAsync(process.execPath, ["-e", script], {
     env: cleanEnv(homeAg),
     encoding: "utf8",
@@ -1042,7 +1054,7 @@ test(".mcp.json inline locator prefers semver over alphabetical SHA, honors inst
 
   const homeGeminiCfg = join(sandbox, "home-gemini-cfg");
   const geminiCfgPluginDir = join(homeGeminiCfg, ".gemini", "config", "plugins", "agent-bus");
-  mkPluginStub(geminiCfgPluginDir, "2.2.7", ".antigravity-plugin/plugin.json");
+  mkPluginStub(geminiCfgPluginDir, "2.3.0", ".antigravity-plugin/plugin.json");
   const viaGeminiCfg = await execFileAsync(process.execPath, ["-e", script], {
     env: cleanEnv(homeGeminiCfg),
     encoding: "utf8",
@@ -1087,7 +1099,7 @@ test("ensureReady upgrades incompatible_binary without running setup or modifyin
   const upgradedScript = Buffer.from(
     `#!/bin/sh
 if [ "$1" = "--version" ]; then
-  echo '{"version":"2.2.7","wire_version":"1.4.0"}'
+  echo '{"version":"2.3.0","wire_version":"1.4.0"}'
   exit 0
 fi
 if [ "$1" = "status" ]; then
@@ -1103,7 +1115,7 @@ exit 0
     "utf8",
   );
 
-  const srv = await startMockReleaseServer(upgradedScript, { version: "2.2.7" });
+  const srv = await startMockReleaseServer(upgradedScript, { version: "2.3.0" });
   try {
     const env = {
       HOME: home,
@@ -1152,7 +1164,7 @@ test("detectState catches dead-PID service.json, exposes fallbackReason and last
   mkdirSync(cfgDir, { recursive: true });
   mkdirSync(stateRoot, { recursive: true });
 
-  writeFakeBin(binDir, "agent-bus", { version: "2.2.7", wire_version: "1.4.0" });
+  writeFakeBin(binDir, "agent-bus", { version: "2.3.0", wire_version: "1.4.0" });
   writeFileSync(
     join(cfgDir, "config.json"),
     JSON.stringify({
@@ -1188,7 +1200,7 @@ test("detectState catches dead-PID service.json, exposes fallbackReason and last
     join(stateRoot, "onboarding.json"),
     JSON.stringify({
       mode: "local",
-      version: "2.2.7",
+      version: "2.3.0",
       fallback_reason: "port 4222 occupied by standalone nats-server",
     }),
     "utf8",
@@ -1280,7 +1292,7 @@ test("hooks/session-start.mjs emits fallback note and unconfigured harness tip w
     join(stateRoot, "onboarding.json"),
     JSON.stringify({
       mode: "local",
-      version: "2.2.7",
+      version: "2.3.0",
       fallback_reason: "port 4222 already in use",
     }),
     "utf8",
@@ -1292,7 +1304,7 @@ test("hooks/session-start.mjs emits fallback note and unconfigured harness tip w
   writeFileSync(
     fakeBin,
     `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '{"version":"2.2.7","wire_version":"1.4.0"}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '{"version":"2.3.0","wire_version":"1.4.0"}'; exit 0; fi
 if [ "$1" = "status" ]; then echo '{"routes":["local"],"mailbox":"agent-hints"}'; exit 0; fi
 if [ "$1" = "inbox" ]; then echo '[]'; exit 0; fi
 if [ "$1" = "update" ] && [ "$2" = "status" ]; then echo '{"update_available":false}'; exit 0; fi
@@ -1337,7 +1349,7 @@ exit 0
   );
   writeFileSync(
     join(stateRoot, "onboarding.json"),
-    JSON.stringify({ mode: "local", version: "2.2.7" }),
+    JSON.stringify({ mode: "local", version: "2.3.0" }),
     "utf8",
   );
   const clean = await execFileAsync(process.execPath, [hookPath], { cwd: ws, env, encoding: "utf8" });

@@ -12,6 +12,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/adapters"
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	"github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
 	"github.com/ryanhelms/agent-bus/internal/state"
 )
@@ -352,6 +353,18 @@ func (rm *RoomManager) Join(ctx context.Context, roomName string) (*adapters.Roo
 	if last == nil {
 		return nil, errors.New("no_room", "no room "+roomName)
 	}
+	if rm.router.State != nil {
+		_, _ = rm.router.State.MergeRoom(ctx, last.Name, map[string]any{
+			"name":       last.Name,
+			"purpose":    last.Purpose,
+			"subject":    last.Subject,
+			"private":    last.Private,
+			"owner":      last.Owner,
+			"state":      last.State,
+			"created_at": last.CreatedAt,
+			"refs":       last.Refs,
+		})
+	}
 	return last, nil
 }
 
@@ -479,6 +492,58 @@ func (rm *RoomManager) Update(ctx context.Context, in adapters.UpdateRoomInput) 
 	return updated, nil
 }
 
+// RoomViewer describes a read-only human operator actively observing a room.
+// Viewers are projected from signed operator directory leases and are never room delivery recipients.
+type RoomViewer struct {
+	Address    string `json:"address"`
+	Alias      string `json:"alias"`
+	Handle     string `json:"handle,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Email      string `json:"email,omitempty"`
+	Host       string `json:"host"`
+	Presence   string `json:"presence"`
+	LeaseUntil string `json:"lease_until,omitempty"`
+}
+
+// Viewers returns active read-only human operator sessions currently viewing roomName.
+// Viewers are never added to room membership or message fan-out recipients.
+func (rm *RoomManager) Viewers(ctx context.Context, roomName string) ([]RoomViewer, error) {
+	out := []RoomViewer{}
+	if rm.router == nil || rm.router.Identity == nil || strings.TrimSpace(roomName) == "" {
+		return out, nil
+	}
+	sessions, err := rm.router.Identity.VisibleSessions(ctx)
+	if err != nil {
+		return out, err
+	}
+	for _, s := range sessions {
+		if !s.LeaseActive || s.ActorKind != identity.ActorKindOperator {
+			continue
+		}
+		if s.ViewingRoom != roomName {
+			continue
+		}
+		v := RoomViewer{
+			Address:    s.Address,
+			Alias:      s.Alias,
+			Host:       s.Host,
+			Presence:   s.Presence,
+			LeaseUntil: s.LeaseUntil,
+		}
+		if v.Presence == "" {
+			v.Presence = identity.PresenceViewing
+		}
+		if s.Operator != nil {
+			v.Handle = s.Operator.Handle
+			v.Name = s.Operator.Name
+			v.Email = s.Operator.Email
+		}
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
+	return out, nil
+}
+
 // Members returns room members aggregated across room adapters.
 func (rm *RoomManager) Members(ctx context.Context, roomName string) ([]adapters.RoomMember, error) {
 	c := rm.cfg()
@@ -490,30 +555,44 @@ func (rm *RoomManager) Members(ctx context.Context, roomName string) ([]adapters
 	return nil, errors.New("no_room", "no room "+roomName)
 }
 
-// ShowRoom returns visible room details if caller has access.
+// ShowRoom returns visible room details if caller has access, enriched with live read-only operator viewers.
 func (rm *RoomManager) ShowRoom(ctx context.Context, roomName string) (map[string]any, error) {
+	var out map[string]any
 	if cached, _ := rm.router.State.GetRoom(ctx, roomName); cached != nil {
-		return cached, nil
-	}
-	c := rm.cfg()
-	for _, ad := range rm.roomAdapters(c) {
-		if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
-			r, err := rc.VisibleRoom(ctx, roomName)
-			if err == nil && r != nil {
-				return map[string]any{
-					"name":       r.Name,
-					"purpose":    r.Purpose,
-					"subject":    r.Subject,
-					"private":    r.Private,
-					"owner":      r.Owner,
-					"state":      r.State,
-					"created_at": r.CreatedAt,
-					"refs":       r.Refs,
-				}, nil
+		out = make(map[string]any, len(cached)+1)
+		for k, v := range cached {
+			out[k] = v
+		}
+	} else {
+		c := rm.cfg()
+		for _, ad := range rm.roomAdapters(c) {
+			if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
+				r, err := rc.VisibleRoom(ctx, roomName)
+				if err == nil && r != nil {
+					out = map[string]any{
+						"name":       r.Name,
+						"purpose":    r.Purpose,
+						"subject":    r.Subject,
+						"private":    r.Private,
+						"owner":      r.Owner,
+						"state":      r.State,
+						"created_at": r.CreatedAt,
+						"refs":       r.Refs,
+					}
+					break
+				}
 			}
 		}
 	}
-	return nil, errors.New("no_room", "no room "+roomName)
+	if out == nil {
+		return nil, errors.New("no_room", "no room "+roomName)
+	}
+	viewers, _ := rm.Viewers(ctx, roomName)
+	if viewers == nil {
+		viewers = []RoomViewer{}
+	}
+	out["viewers"] = viewers
+	return out, nil
 }
 
 // ListRoomsOptions filters listed rooms by state or idle threshold.

@@ -4,17 +4,21 @@ import (
 	"context"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
 // ListOptions parameterizes ListSessions.
 type ListOptions struct {
-	Root     string
-	Repo     string
-	Host     string
-	Active   bool
-	Metadata map[string]string
-	Now      func() int64
+	Root        string
+	Repo        string
+	Host        string
+	ActorKind   string // "" | agent | operator
+	Operator    string // filter by operator handle
+	ViewingRoom string // filter by viewing_room
+	Active      bool
+	Metadata    map[string]string
+	Now         func() int64
 }
 
 // ListSessions enumerates cryptographically verified directory sessions matching opts.
@@ -22,6 +26,17 @@ func ListSessions(ctx context.Context, dir Directory, opts ListOptions) ([]Sessi
 	if dir == nil {
 		dir = NewFileDirectory(filepath.Join(opts.Root, "identity", "directory"))
 	}
+	wantKind := ""
+	if strings.TrimSpace(opts.ActorKind) != "" {
+		norm, err := NormalizeActorKind(opts.ActorKind)
+		if err != nil {
+			return nil, err
+		}
+		wantKind = norm
+	}
+	wantOp := strings.ToLower(strings.TrimSpace(opts.Operator))
+	wantViewing := strings.TrimSpace(opts.ViewingRoom)
+
 	rows, err := loadVerifiedRows(ctx, dir)
 	if err != nil {
 		return nil, err
@@ -44,6 +59,19 @@ func ListSessions(ctx context.Context, dir Directory, opts ListOptions) ([]Sessi
 		}
 		seen[row.Data.ID] = struct{}{}
 
+		rowKind := row.Data.ActorKind
+		if rowKind == "" {
+			rowKind = ActorKindAgent
+		}
+		if wantKind != "" && rowKind != wantKind {
+			continue
+		}
+		if wantOp != "" && (row.Data.Operator == nil || strings.ToLower(row.Data.Operator.Handle) != wantOp) {
+			continue
+		}
+		if wantViewing != "" && row.Data.ViewingRoom != wantViewing {
+			continue
+		}
 		if opts.Repo != "" {
 			if row.Data.Repository == nil || *row.Data.Repository != opts.Repo {
 				continue
@@ -85,6 +113,10 @@ func ListSessions(ctx context.Context, dir Directory, opts ListOptions) ([]Sessi
 			Address:     row.Data.Address,
 			Alias:       row.Data.Alias,
 			Host:        row.Data.Host,
+			ActorKind:   rowKind,
+			Operator:    CloneOperator(row.Data.Operator),
+			Presence:    row.Data.Presence,
+			ViewingRoom: row.Data.ViewingRoom,
 			Repository:  row.Data.Repository,
 			Mailbox:     row.Data.Mailbox,
 			Principal:   princPtr,
@@ -121,7 +153,16 @@ func PublicIdentity(s *Session) map[string]any {
 	if meta == nil {
 		meta = map[string]string{}
 	}
-	return map[string]any{
+	kind := s.ActorKind
+	if kind == "" {
+		kind = ActorKindAgent
+	}
+	s.mu.RLock()
+	op := CloneOperator(s.Operator)
+	presence := s.Presence
+	viewingRoom := s.ViewingRoom
+	s.mu.RUnlock()
+	out := map[string]any{
 		"agent":            s.Principal,
 		"principal":        s.Principal,
 		"address":          s.Address,
@@ -130,6 +171,7 @@ func PublicIdentity(s *Session) map[string]any {
 		"session":          s.ID,
 		"device":           s.Device,
 		"host":             s.Host,
+		"actor_kind":       kind,
 		"repository":       s.Repository,
 		"source":           s.Source,
 		"collision_policy": s.CollisionPolicy,
@@ -138,4 +180,14 @@ func PublicIdentity(s *Session) map[string]any {
 		"lease_until":      leaseUntil,
 		"metadata":         meta,
 	}
+	if op != nil {
+		out["operator"] = OperatorToMap(op)
+	}
+	if presence != "" {
+		out["presence"] = presence
+	}
+	if viewingRoom != "" {
+		out["viewing_room"] = viewingRoom
+	}
+	return out
 }

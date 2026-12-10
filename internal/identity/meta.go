@@ -75,6 +75,10 @@ type SessionListEntry struct {
 	Address     string            `json:"address"`
 	Alias       string            `json:"alias"`
 	Host        string            `json:"host"`
+	ActorKind   string            `json:"actor_kind"`
+	Operator    *OperatorInfo     `json:"operator,omitempty"`
+	Presence    string            `json:"presence,omitempty"`
+	ViewingRoom string            `json:"viewing_room,omitempty"`
 	Repository  *string           `json:"repository"`
 	Mailbox     string            `json:"mailbox"`
 	Principal   *string           `json:"principal"`
@@ -89,8 +93,22 @@ func FormatIdentityList(rows []SessionListEntry) string {
 	for _, r := range rows {
 		parts := []string{
 			r.Address,
-			"alias=" + r.Alias,
-			"host=" + r.Host,
+		}
+		if r.ActorKind == ActorKindOperator {
+			parts = append(parts, "kind=operator")
+		}
+		parts = append(parts,
+			"alias="+r.Alias,
+			"host="+r.Host,
+		)
+		if r.Operator != nil {
+			parts = append(parts, fmt.Sprintf("operator=%s(%s)", r.Operator.Handle, r.Operator.Name))
+		}
+		if r.Presence != "" {
+			parts = append(parts, "presence="+r.Presence)
+		}
+		if r.ViewingRoom != "" {
+			parts = append(parts, "viewing="+r.ViewingRoom)
 		}
 		if r.Repository != nil && *r.Repository != "" {
 			parts = append(parts, "repo="+*r.Repository)

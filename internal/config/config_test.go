@@ -213,3 +213,95 @@ func TestConfigWireCodec(t *testing.T) {
 		t.Fatalf("expected nil Config.WireCodec() == auto, got %q", nilCfg.WireCodec())
 	}
 }
+
+func TestOperatorConfigValidationTrustBoundaryAndSave(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	userCfg := filepath.Join(cfgDir, "config.json")
+	projCfg := filepath.Join(dir, ".agent-bus.json")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+	}
+
+	// 1. Untrusted project .agent-bus.json MUST drop "operator" into ProjectIgnored.
+	writeJSON(t, userCfg, `{}`)
+	writeJSON(t, projCfg, `{"operator":{"handle":"spoofed","name":"Spoofed User"}}`)
+	cfg, err := LoadConfig(LoadOptions{CWD: dir, Env: env})
+	if err != nil {
+		t.Fatalf("LoadConfig with project operator: %v", err)
+	}
+	if cfg.OperatorMap() != nil {
+		t.Fatalf("expected untrusted project operator to be ignored, got %+v", cfg.OperatorMap())
+	}
+	ignoredOp := false
+	for _, ig := range cfg.ProjectIgnored {
+		for _, k := range ig.Keys {
+			if k == "operator" {
+				ignoredOp = true
+			}
+		}
+	}
+	if !ignoredOp {
+		t.Fatalf("expected operator recorded in ProjectIgnored, got %+v", cfg.ProjectIgnored)
+	}
+
+	// 2. Trusted user config validates operator fields strictly.
+	writeJSON(t, projCfg, `{}`)
+	for _, bad := range []string{
+		`{"operator":"not-an-object"}`,
+		`{"operator":{"handle":"INVALID HANDLE!","name":"Alex Example"}}`,
+		`{"operator":{"handle":"alex","name":""}}`,
+		`{"operator":{"handle":"alex","name":"Alex Example","email":"not-an-email"}}`,
+	} {
+		writeJSON(t, userCfg, bad)
+		if _, err := LoadConfig(LoadOptions{CWD: dir, Env: env}); !buserr.HasCode(err, "bad_config") {
+			t.Fatalf("expected bad_config for %s, got %v", bad, err)
+		}
+	}
+
+	// 3. SaveUserOperator preserves sibling config keys, writes 0600, and clears cleanly.
+	writeJSON(t, userCfg, `{"routes":["local"],"wire_codec":"protobuf-v2"}`)
+	savedPath, err := SaveUserOperator(env, "", map[string]any{
+		"handle": "alex.example",
+		"name":   "Alex Example",
+		"email":  "alex@example.com",
+		"source": "explicit",
+	})
+	if err != nil {
+		t.Fatalf("SaveUserOperator save: %v", err)
+	}
+	if savedPath != userCfg {
+		t.Fatalf("expected saved path %s, got %s", userCfg, savedPath)
+	}
+	st, err := os.Stat(userCfg)
+	if err != nil {
+		t.Fatalf("stat user config: %v", err)
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("expected 0600 permissions on user config, got %o", st.Mode().Perm())
+	}
+	cfg, err = LoadConfig(LoadOptions{CWD: dir, Env: env})
+	if err != nil {
+		t.Fatalf("reload after SaveUserOperator: %v", err)
+	}
+	if cfg.WireCodec() != "protobuf-v2" {
+		t.Fatalf("expected sibling wire_codec preserved, got %q", cfg.WireCodec())
+	}
+	op := cfg.OperatorMap()
+	if op == nil || op["handle"] != "alex.example" || op["name"] != "Alex Example" || op["email"] != "alex@example.com" {
+		t.Fatalf("unexpected saved operator: %+v", op)
+	}
+
+	if _, err := SaveUserOperator(env, "", nil); err != nil {
+		t.Fatalf("SaveUserOperator clear: %v", err)
+	}
+	cfg, err = LoadConfig(LoadOptions{CWD: dir, Env: env})
+	if err != nil {
+		t.Fatalf("reload after clear: %v", err)
+	}
+	if cfg.OperatorMap() != nil || cfg.WireCodec() != "protobuf-v2" {
+		t.Fatalf("expected operator cleared and sibling keys intact, op=%+v codec=%q", cfg.OperatorMap(), cfg.WireCodec())
+	}
+}

@@ -2061,3 +2061,71 @@ func TestDetachedServiceStartRestartPreservesDescriptorPortAndVerifiesHealth(t *
 		t.Fatalf("expected error to include last_error detail, got: %v", err)
 	}
 }
+
+func TestSetupOperatorInteractiveAndFlags(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	cfgPath := filepath.Join(home, ".config", "agent-bus", "config.json")
+	gitCfgPath := filepath.Join(tmp, "gitconfig")
+	if err := os.WriteFile(gitCfgPath, []byte("[user]\n\tname = Taylor Setup\n\temail = taylor@example.com\n"), 0o600); err != nil {
+		t.Fatalf("write gitconfig: %v", err)
+	}
+	env := map[string]string{
+		"HOME":                home,
+		"XDG_CONFIG_HOME":     filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":      filepath.Join(home, ".local", "state"),
+		"GIT_CONFIG_GLOBAL":   gitCfgPath,
+		"GIT_CONFIG_NOSYSTEM": "1",
+	}
+
+	// 1. Interactive first-time setup (without --json/--non-interactive) pre-fills git defaults and respects email [y/N].
+	var outBuf, errBuf bytes.Buffer
+	code := cli.Run(ctx, []string{"setup", "--mode", "local", "--root", root}, cli.Runtime{
+		CWD:          tmp,
+		Env:          env,
+		Stdin:        strings.NewReader("\n\n\n"),
+		Stdout:       &outBuf,
+		Stderr:       &errBuf,
+		SetupHandler: SetupCLIHandler,
+	})
+	if code != cli.ExitOK {
+		t.Fatalf("interactive setup failed code=%d out=%s err=%s", code, outBuf.String(), errBuf.String())
+	}
+	raw1, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config after interactive setup: %v", err)
+	}
+	var doc1 map[string]any
+	_ = json.Unmarshal(raw1, &doc1)
+	op1, _ := doc1["operator"].(map[string]any)
+	if op1 == nil || op1["name"] != "Taylor Setup" || op1["handle"] != "taylor-setup" {
+		t.Fatalf("expected git-prefilled operator saved by setup, got %+v", op1)
+	}
+	if _, hasEmail := op1["email"]; hasEmail {
+		t.Fatalf("expected email omitted when user accepted default [y/N], got %+v", op1)
+	}
+
+	// 2. Non-interactive setup with --operator-from-git --share-email explicitly persists email and returns operator in JSON.
+	outBuf.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"setup", "--mode", "local", "--root", root, "--non-interactive", "--operator-from-git", "--share-email", "--json"}, cli.Runtime{
+		CWD:          tmp,
+		Env:          env,
+		Stdout:       &outBuf,
+		Stderr:       &errBuf,
+		SetupHandler: SetupCLIHandler,
+	})
+	if code != cli.ExitOK {
+		t.Fatalf("non-interactive setup --operator-from-git failed code=%d out=%s err=%s", code, outBuf.String(), errBuf.String())
+	}
+	var resJSON map[string]any
+	if err := json.Unmarshal(outBuf.Bytes(), &resJSON); err != nil {
+		t.Fatalf("parse setup JSON: %v (%s)", err, outBuf.String())
+	}
+	op2, _ := resJSON["operator"].(map[string]any)
+	if op2 == nil || op2["email"] != "taylor@example.com" || op2["handle"] != "taylor-setup" {
+		t.Fatalf("expected operator with shared email in setup JSON, got %+v", op2)
+	}
+}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/ryanhelms/agent-bus/internal/bus"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/mcp"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
 )
@@ -155,9 +156,15 @@ var boolFlagSet = map[string]bool{
 	"foreground":     true,
 	"follow":         true,
 	"yes":            true,
-	"stage-only":      true,
-	"healthy":         true,
-	"non-interactive": true,
+	"stage-only":        true,
+	"healthy":           true,
+	"non-interactive":   true,
+	"as-operator":       true,
+	"share-email":       true,
+	"from-git":          true,
+	"clear-email":       true,
+	"clear-viewing":     true,
+	"operator-from-git": true,
 }
 
 // parseCLIArgs splits argv into positional args and parsed GNU flags, supporting `--` stop sentinel.
@@ -321,25 +328,69 @@ func (rt *Runtime) openBusMode(ctx context.Context, flags ParsedFlags, readOnly,
 		hasMeta = false
 		metaMap = nil
 	}
+	actorKind := flags.Str("actor-kind")
+	if flags.Bool("as-operator") {
+		actorKind = identity.ActorKindOperator
+	}
+	var opOverride *identity.OperatorInfo
+	if flags.Has("operator-handle") || flags.Has("operator-name") || flags.Has("operator-email") {
+		oh := flags.Str("operator-handle")
+		on := flags.Str("operator-name")
+		oe := flags.Str("operator-email")
+		if oh == "" && on != "" {
+			oh = identity.DeriveOperatorHandle(on, oe)
+		}
+		if on == "" && oh != "" {
+			on = oh
+		}
+		validOp, opErr := identity.ValidateOperator(&identity.OperatorInfo{
+			Handle: oh,
+			Name:   on,
+			Email:  oe,
+			Source: "explicit",
+		})
+		if opErr != nil {
+			return nil, opErr
+		}
+		opOverride = validOp
+	}
+	presence := flags.Str("presence")
+	hasPresence := flags.Has("presence")
+	viewingRoom := flags.Str("viewing-room")
+	hasViewingRoom := flags.Has("viewing-room")
+	if flags.Bool("clear-viewing") {
+		viewingRoom = ""
+		hasViewingRoom = true
+		if !hasPresence {
+			presence = identity.PresenceActive
+			hasPresence = true
+		}
+	}
 	return bus.Open(ctx, bus.OpenOptions{
-		CWD:          rt.CWD,
-		Env:          runEnv,
-		Profile:      flags.Str("profile"),
-		Scope:        flags.Str("scope"),
-		Agent:        flags.Str("agent"),
-		Host:         flags.Str("host"),
-		Session:      flags.Str("session"),
-		Title:        flags.Str("title"),
-		Rename:       flags.Str("rename"),
-		Join:         flags.Str("join"),
-		Takeover:     flags.Bool("takeover"),
-		Metadata:     metaMap,
-		HasMetadata:  hasMeta,
-		ClearMeta:    flags.Bool("clear-meta"),
-		SkipIdentity: skipIdent,
-		NeedProtocol: needProto,
-		ReadOnly:     readOnly,
-		Offline:      offline,
+		CWD:            rt.CWD,
+		Env:            runEnv,
+		Profile:        flags.Str("profile"),
+		Scope:          flags.Str("scope"),
+		Agent:          flags.Str("agent"),
+		Host:           flags.Str("host"),
+		Session:        flags.Str("session"),
+		Title:          flags.Str("title"),
+		Rename:         flags.Str("rename"),
+		Join:           flags.Str("join"),
+		Takeover:       flags.Bool("takeover"),
+		Metadata:       metaMap,
+		HasMetadata:    hasMeta,
+		ClearMeta:      flags.Bool("clear-meta"),
+		ActorKind:      actorKind,
+		Operator:       opOverride,
+		Presence:       presence,
+		ViewingRoom:    viewingRoom,
+		HasPresence:    hasPresence,
+		HasViewingRoom: hasViewingRoom,
+		SkipIdentity:   skipIdent,
+		NeedProtocol:   needProto,
+		ReadOnly:       readOnly,
+		Offline:        offline,
 	})
 }
 

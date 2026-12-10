@@ -14,12 +14,12 @@ import (
 
 func cmdRoom(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) error {
 	if len(rest) == 0 {
-		return buserr.New("usage", "usage: agent-bus room <list|show|create|update|invite|join|leave|members|archive|sync> ...")
+		return buserr.New("usage", "usage: agent-bus room <list|show|create|update|invite|join|leave|members|viewers|archive|sync> ...")
 	}
 	sub := rest[0]
 	args := rest[1:]
 
-	readOnly := sub == "list" || sub == "show" || sub == "info" || sub == "members"
+	readOnly := sub == "list" || sub == "show" || sub == "info" || sub == "members" || sub == "viewers"
 	bc, err := rt.openBus(ctx, flags, readOnly, true, false)
 	if err != nil {
 		return err
@@ -175,6 +175,21 @@ func cmdRoom(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 			return err
 		}
 		rt.print(flags, res, fmt.Sprintf("%d member(s) in %s", len(res), name))
+		return nil
+
+	case "viewers":
+		name := flags.Str("room")
+		if name == "" && len(args) > 0 {
+			name = args[0]
+		}
+		if name == "" {
+			return buserr.New("usage", "usage: agent-bus room viewers <room>")
+		}
+		res, err := bc.Router.Rooms.Viewers(ctx, name)
+		if err != nil {
+			return err
+		}
+		rt.print(flags, res, fmt.Sprintf("%d viewer(s) in %s", len(res), name))
 		return nil
 
 	case "leave":

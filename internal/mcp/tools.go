@@ -143,8 +143,11 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 		Name:        "identity_ensure",
 		Description: "Register or resume this host session and return its stable mailbox address. Optional metadata is strictly advisory display data and grants zero permissions.",
 		InputSchema: objSchema(map[string]any{
-			"metadata":   metaProp(),
-			"clear_meta": boolProp("Clear all advisory metadata attached to this session."),
+			"metadata":     metaProp(),
+			"clear_meta":   boolProp("Clear all advisory metadata attached to this session."),
+			"actor_kind":   map[string]any{"type": "string", "enum": []string{"agent", "operator"}, "description": "Actor kind for this session (default: agent; operator requires a configured operator identity)."},
+			"presence":     map[string]any{"type": "string", "enum": []string{"active", "viewing"}, "description": "Optional session presence state."},
+			"viewing_room": strProp("Optional room currently observed in read-only viewing mode.", map[string]any{"minLength": 0, "maxLength": 80}),
 		}),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			meta, hasMeta, err := extractMeta(args["metadata"])
@@ -155,10 +158,18 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 			if hasMeta && len(meta) == 0 {
 				clearMeta = true
 			}
+			actorKind, _ := args["actor_kind"].(string)
+			presence, hasPresence := args["presence"].(string)
+			viewingRoom, hasViewingRoom := args["viewing_room"].(string)
 			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
 				o.Metadata = meta
 				o.HasMetadata = hasMeta
 				o.ClearMeta = clearMeta
+				o.ActorKind = actorKind
+				o.Presence = presence
+				o.HasPresence = hasPresence
+				o.ViewingRoom = viewingRoom
+				o.HasViewingRoom = hasViewingRoom
 			})
 			if err != nil {
 				return nil, false, err
@@ -181,13 +192,113 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 	})
 
 	reg.Register(ToolDef{
-		Name:        "identity_list",
-		Description: "List visible peer session mailboxes, optionally filtered by repository slug, host, active lease or advisory metadata.",
+		Name:        "identity_set_operator",
+		Description: "Configure or clear the trusted human operator identity (handle, display name, optional opt-in email) stored in user-local config, with optional git config inference.",
 		InputSchema: objSchema(map[string]any{
-			"repo":     strProp("", map[string]any{"minLength": 1, "maxLength": 256}),
-			"host":     strProp("", map[string]any{"minLength": 1, "maxLength": 256}),
-			"active":   boolProp(""),
-			"metadata": metaProp(),
+			"name":        strProp("Human display name (1..120 printable chars).", map[string]any{"minLength": 1, "maxLength": 120}),
+			"handle":      strProp("Lowercase slug handle (^[a-z0-9][a-z0-9._-]{0,63}$).", map[string]any{"minLength": 1, "maxLength": 64}),
+			"email":       strProp("Optional opt-in email address to share with peers.", map[string]any{"minLength": 1, "maxLength": 254}),
+			"from_git":    boolProp("Infer default name and handle from local git user.name/user.email."),
+			"share_email": boolProp("Explicitly opt in to sharing inferred git user.email with peers (default false)."),
+			"clear":       boolProp("Remove configured operator identity from user config."),
+		}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			if clearFlag, _ := args["clear"].(bool); clearFlag {
+				cfgPath, err := config.SaveUserOperator(env, "", nil)
+				if err != nil {
+					return nil, false, err
+				}
+				return map[string]any{"configured": false, "cleared": true, "config_path": cfgPath}, false, nil
+			}
+			gitDefs := identity.InferOperatorFromGit(opts.CWD, env)
+			name := strings.TrimSpace(strVal(args["name"]))
+			handle := strings.TrimSpace(strVal(args["handle"]))
+			email := strings.TrimSpace(strVal(args["email"]))
+			fromGit, _ := args["from_git"].(bool)
+			shareEmail, _ := args["share_email"].(bool)
+			source := "explicit"
+			if fromGit {
+				if name == "" {
+					name = gitDefs.Name
+				}
+				if handle == "" {
+					handle = identity.DeriveOperatorHandle(name, gitDefs.Email)
+				}
+				if shareEmail && email == "" {
+					email = gitDefs.Email
+				}
+				source = "git"
+			} else {
+				if handle == "" && name != "" {
+					handle = identity.DeriveOperatorHandle(name, email)
+				}
+				if shareEmail && email == "" && gitDefs.HasGitEmail {
+					email = gitDefs.Email
+				}
+			}
+			op, err := identity.ValidateOperator(&identity.OperatorInfo{
+				Handle: handle,
+				Name:   name,
+				Email:  email,
+				Source: source,
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			cfgPath, err := config.SaveUserOperator(env, "", identity.OperatorToMap(op))
+			if err != nil {
+				return nil, false, err
+			}
+			return map[string]any{
+				"configured":   true,
+				"config_path":  cfgPath,
+				"operator":     identity.OperatorToMap(op),
+				"git_defaults": gitDefs,
+			}, false, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "identity_set_presence",
+		Description: "Update signed session presence (active or viewing) and optional read-only viewing_room.",
+		InputSchema: objSchema(map[string]any{
+			"actor_kind":   map[string]any{"type": "string", "enum": []string{"agent", "operator"}},
+			"presence":     map[string]any{"type": "string", "enum": []string{"active", "viewing"}},
+			"viewing_room": strProp("Room name being viewed (empty string clears viewing room).", map[string]any{"minLength": 0, "maxLength": 80}),
+		}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			actorKind := strVal(args["actor_kind"])
+			pres := strVal(args["presence"])
+			vr := strVal(args["viewing_room"])
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ActorKind = actorKind
+				o.NeedProtocol = false
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if bc.Identity == nil {
+				return nil, false, buserr.New("no_agent", "no agent configured")
+			}
+			if err := bc.Identity.SetPresence(ctx, pres, vr); err != nil {
+				return nil, false, err
+			}
+			return identity.PublicIdentity(bc.Identity), false, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "identity_list",
+		Description: "List visible peer session mailboxes, optionally filtered by actor kind (agent/operator), operator handle, viewing room, repository slug, host, active lease, or advisory metadata.",
+		InputSchema: objSchema(map[string]any{
+			"repo":         strProp("", map[string]any{"minLength": 1, "maxLength": 256}),
+			"host":         strProp("", map[string]any{"minLength": 1, "maxLength": 256}),
+			"actor_kind":   map[string]any{"type": "string", "enum": []string{"agent", "operator"}},
+			"operator":     strProp("Filter by human operator handle.", map[string]any{"minLength": 1, "maxLength": 64}),
+			"viewing_room": strProp("Filter by observed room name.", map[string]any{"minLength": 1, "maxLength": 80}),
+			"active":       boolProp(""),
+			"metadata":     metaProp(),
 		}),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			meta, _, err := extractMeta(args["metadata"])
@@ -201,14 +312,20 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 			defer func() { _ = bc.Close() }()
 			repo, _ := args["repo"].(string)
 			host, _ := args["host"].(string)
+			actorKind, _ := args["actor_kind"].(string)
+			opFilter, _ := args["operator"].(string)
+			viewingRoom, _ := args["viewing_room"].(string)
 			active, _ := args["active"].(bool)
 			list, err := identity.ListSessions(ctx, bc.Directory, identity.ListOptions{
-				Root:     bc.Config.Root(),
-				Repo:     repo,
-				Host:     host,
-				Active:   active,
-				Metadata: meta,
-				Now:      func() int64 { return bc.Now().UnixMilli() },
+				Root:        bc.Config.Root(),
+				Repo:        repo,
+				Host:        host,
+				ActorKind:   actorKind,
+				Operator:    opFilter,
+				ViewingRoom: viewingRoom,
+				Active:      active,
+				Metadata:    meta,
+				Now:         func() int64 { return bc.Now().UnixMilli() },
 			})
 			if err != nil {
 				return nil, false, err
@@ -1178,6 +1295,21 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 			}
 			defer func() { _ = bc.Close() }()
 			res, err := bc.Router.Rooms.Members(ctx, strVal(args["room"]))
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_viewers",
+		Description: "List active read-only human operator viewers observing a room (viewers are never room message delivery recipients).",
+		InputSchema: objSchema(map[string]any{"room": strProp("Room name to inspect.")}, "room"),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Router.Rooms.Viewers(ctx, strVal(args["room"]))
 			return res, false, err
 		},
 	})
