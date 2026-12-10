@@ -728,7 +728,7 @@ func isDeviceListed(registry map[string]any, principal, deviceID string) bool {
 		return true
 	}
 	agents, _ := registry["agents"].(map[string]any)
-	if agents == nil {
+	if len(agents) == 0 {
 		return true
 	}
 	entry, _ := agents[principal].(map[string]any)
