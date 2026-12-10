@@ -88,7 +88,7 @@ When switching a profile between an embedded local NATS service and an external 
 | --- | --- |
 | **Keys & Seeds** | `private-key` (PEM headers), `nats-nkey-seed` (`S[AOUCNPX]...` / NKEY PEM) |
 | **SaaS / Cloud Tokens** | `github-token` (`ghp_`, `github_pat_`, etc.), `slack-token` (`xox*`, `xapp-`), `slack-webhook`, `jira-token` (`ATATT3x...`), `aws-access-key` (`AKIA`/`ASIA`), `google-api-key` (`AIza...`), `llm-api-key` (`sk-`, `sk-ant-`), `cloud-account-key` |
-| **HTTP / Auth** | `jwt`, `bearer-token`, `basic-auth`, `url-credentials` (`scheme://user:pass@`) |
+| **HTTP / Auth** | `jwt`, `bearer-token`, `basic-auth`, `url-credentials` (embedded userinfo in URLs) |
 | **Structured Assignments** | `enroll-bundle`, `credential-assignment` (`password`/`secret`/`token`/`api_key` assignments, excluding placeholders starting with `<`, `$`, `{`, `*`) |
 
 Secrets are **hard-blocked** (`secret_detected`) before persistence or transport across:

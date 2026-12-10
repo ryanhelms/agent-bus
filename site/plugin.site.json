@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.1",
+  "version": "2.3.2",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.2",
+      "date": "2026-12-10",
+      "summary": "Fix CLI boolean flag parsing for --active (identity list) and --clear-wire (protocol switch), fix --markdown value parsing in protocol compile, and add static flag-table invariant tests."
+    },
     {
       "version": "2.3.1",
       "date": "2026-12-10",
