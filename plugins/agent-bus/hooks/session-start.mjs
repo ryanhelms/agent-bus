@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
 import { promisify } from "node:util";
 import { ensureReady } from "../scripts/bootstrap.mjs";
 
@@ -34,9 +35,60 @@ function finish() {
   }
 }
 
-async function runReadOnlyProbe(binPath, args) {
+async function readHookWorkspaceCwd(timeoutMs = 150) {
+  if (process.stdin.isTTY) return process.cwd();
+  const raw = await new Promise((resolveStr) => {
+    let buf = "";
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.pause();
+      process.stdin.removeAllListeners("data");
+      process.stdin.removeAllListeners("end");
+      process.stdin.removeAllListeners("error");
+      resolveStr(val);
+    };
+    const timer = setTimeout(() => done(buf), timeoutMs);
+    timer.unref?.();
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+      if (buf.length > 262144) done(buf);
+    });
+    process.stdin.on("end", () => done(buf));
+    process.stdin.on("error", () => done(buf));
+    process.stdin.resume();
+  });
+  try {
+    const parsed = JSON.parse(raw.trim());
+    const candidates = [];
+    if (typeof parsed?.cwd === "string" && parsed.cwd.trim()) {
+      candidates.push(parsed.cwd.trim());
+    }
+    if (Array.isArray(parsed?.workspacePaths)) {
+      for (const p of parsed.workspacePaths) {
+        if (typeof p === "string" && p.trim()) candidates.push(p.trim());
+      }
+    }
+    for (const dir of candidates) {
+      try {
+        if (statSync(dir).isDirectory()) return dir;
+      } catch {
+        // ignore missing directory
+      }
+    }
+  } catch {
+    // empty or non-JSON stdin
+  }
+  return process.cwd();
+}
+
+async function runReadOnlyProbe(binPath, args, cwd) {
   try {
     const { stdout } = await execFileAsync(binPath, args, {
+      cwd,
       encoding: "utf8",
       env: process.env,
       timeout: PROBE_TIMEOUT_MS,
@@ -49,8 +101,8 @@ async function runReadOnlyProbe(binPath, args) {
   }
 }
 
-async function probeActionableUnreadCount(binPath) {
-  const rows = await runReadOnlyProbe(binPath, ["inbox", "--metadata-only", "--peek", "--json"]);
+async function probeActionableUnreadCount(binPath, cwd) {
+  const rows = await runReadOnlyProbe(binPath, ["inbox", "--metadata-only", "--peek", "--json"], cwd);
   if (!Array.isArray(rows)) return 0;
   let count = 0;
   for (const row of rows) {
@@ -64,8 +116,8 @@ async function probeActionableUnreadCount(binPath) {
   return count;
 }
 
-async function probeCachedUpdateNotice(binPath) {
-  const desc = await runReadOnlyProbe(binPath, ["update", "status", "--json"]);
+async function probeCachedUpdateNotice(binPath, cwd) {
+  const desc = await runReadOnlyProbe(binPath, ["update", "status", "--json"], cwd);
   if (!desc || typeof desc !== "object") return null;
   if (desc.update_available !== true) return null;
   const latest = String(desc.latest_version || "").trim().replace(/^v/, "");
@@ -73,9 +125,12 @@ async function probeCachedUpdateNotice(binPath) {
   return `[agent-bus] Update available: v${latest} (run update_apply or agent-bus update apply).`;
 }
 
+const workspaceCwd = await readHookWorkspaceCwd();
+
 let res;
 try {
   res = await ensureReady({
+    cwd: workspaceCwd,
     log: (line) => {
       if (line.includes("agent-bus is ready and connected")) return;
       record(line);
@@ -109,8 +164,8 @@ let actionableCount = 0;
 let updateNotice = null;
 if (res.binPath) {
   [actionableCount, updateNotice] = await Promise.all([
-    probeActionableUnreadCount(res.binPath),
-    probeCachedUpdateNotice(res.binPath),
+    probeActionableUnreadCount(res.binPath, workspaceCwd),
+    probeCachedUpdateNotice(res.binPath, workspaceCwd),
   ]);
 }
 

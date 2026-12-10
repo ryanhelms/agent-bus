@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
 import { promisify } from "node:util";
 import { detectState } from "../scripts/detect-state.mjs";
 
@@ -10,17 +11,68 @@ const antigravityMode = process.argv.includes("--antigravity");
 function finish(message = "") {
   if (antigravityMode) {
     const payload = message
-      ? { decision: "continue", systemMessage: message }
-      : { decision: "continue" };
+      ? { injectSteps: [{ systemMessage: { systemMessage: message } }] }
+      : {};
     process.stdout.write(`${JSON.stringify(payload)}\n`);
   } else if (message) {
     process.stdout.write(`${message}\n`);
   }
 }
 
-async function runReadOnlyProbe(binPath, args) {
+async function readHookWorkspaceCwd(timeoutMs = 150) {
+  if (process.stdin.isTTY) return process.cwd();
+  const raw = await new Promise((resolveStr) => {
+    let buf = "";
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.pause();
+      process.stdin.removeAllListeners("data");
+      process.stdin.removeAllListeners("end");
+      process.stdin.removeAllListeners("error");
+      resolveStr(val);
+    };
+    const timer = setTimeout(() => done(buf), timeoutMs);
+    timer.unref?.();
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+      if (buf.length > 262144) done(buf);
+    });
+    process.stdin.on("end", () => done(buf));
+    process.stdin.on("error", () => done(buf));
+    process.stdin.resume();
+  });
+  try {
+    const parsed = JSON.parse(raw.trim());
+    const candidates = [];
+    if (typeof parsed?.cwd === "string" && parsed.cwd.trim()) {
+      candidates.push(parsed.cwd.trim());
+    }
+    if (Array.isArray(parsed?.workspacePaths)) {
+      for (const p of parsed.workspacePaths) {
+        if (typeof p === "string" && p.trim()) candidates.push(p.trim());
+      }
+    }
+    for (const dir of candidates) {
+      try {
+        if (statSync(dir).isDirectory()) return dir;
+      } catch {
+        // ignore missing directory
+      }
+    }
+  } catch {
+    // empty or non-JSON stdin
+  }
+  return process.cwd();
+}
+
+async function runReadOnlyProbe(binPath, args, cwd) {
   try {
     const { stdout } = await execFileAsync(binPath, args, {
+      cwd,
       encoding: "utf8",
       env: process.env,
       timeout: PROBE_TIMEOUT_MS,
@@ -34,7 +86,8 @@ async function runReadOnlyProbe(binPath, args) {
 }
 
 async function main() {
-  const detected = detectState();
+  const workspaceCwd = await readHookWorkspaceCwd();
+  const detected = detectState({ cwd: workspaceCwd });
   if (!detected.binary?.ok || !detected.binary.binPath) {
     finish();
     return;
@@ -42,8 +95,8 @@ async function main() {
 
   const binPath = detected.binary.binPath;
   const [inboxRows, recordRows] = await Promise.all([
-    runReadOnlyProbe(binPath, ["inbox", "--needs", "answer", "--metadata-only", "--peek", "--json"]),
-    runReadOnlyProbe(binPath, ["records", "list", "--json"]),
+    runReadOnlyProbe(binPath, ["inbox", "--needs", "answer", "--metadata-only", "--peek", "--json"], workspaceCwd),
+    runReadOnlyProbe(binPath, ["records", "list", "--json"], workspaceCwd),
   ]);
 
   let openQuestions = 0;

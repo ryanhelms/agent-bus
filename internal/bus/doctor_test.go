@@ -581,3 +581,53 @@ func TestRunDoctor_HarnessesAndStaleProcessesOnlineVsOffline(t *testing.T) {
 		}
 	}
 }
+
+func TestRunDoctor_OfflineNeverConnectsToNATS(t *testing.T) {
+	stubDoctorHooks(t, nil, nil)
+	cwd, _, _, env := setupDoctorEnv(t, map[string]any{
+		"routes": []string{"nats"},
+		"directory": map[string]any{
+			"type":      "nats",
+			"servers":   []string{"nats://127.0.0.1:1"},
+			"token_env": "MISSING_OFFLINE_DOCTOR_TOKEN",
+		},
+		"mailbox": map[string]any{
+			"type":      "nats",
+			"servers":   []string{"nats://127.0.0.1:1"},
+			"token_env": "MISSING_OFFLINE_DOCTOR_TOKEN",
+		},
+		"protocol": map[string]any{
+			"store":     "nats",
+			"servers":   []string{"nats://127.0.0.1:1"},
+			"token_env": "MISSING_OFFLINE_DOCTOR_TOKEN",
+		},
+		"adapters": map[string]any{
+			"nats": map[string]any{
+				"type":      "nats",
+				"servers":   []string{"nats://127.0.0.1:1"},
+				"token_env": "MISSING_OFFLINE_DOCTOR_TOKEN",
+			},
+		},
+	})
+
+	// Online doctor must report bus.open failure against the unreachable/unauthenticated NATS endpoint.
+	online := RunDoctor(context.Background(), DoctorOptions{CWD: cwd, Env: env, Offline: false})
+	if online.Fail == 0 || online.Exit != errors.CLIExitError {
+		t.Fatalf("expected online doctor failure against unreachable NATS, got %+v", online)
+	}
+	if _, ok := findCheck(online, "bus.open"); !ok {
+		t.Fatalf("expected bus.open failure online, got %+v", online.Checks)
+	}
+
+	// Offline doctor (used by `agent-bus update apply` preflight) must never dial NATS or fail on missing tokens.
+	offline := RunDoctor(context.Background(), DoctorOptions{CWD: cwd, Env: env, Offline: true, Read: true})
+	if offline.Fail != 0 || offline.Exit != errors.CLIExitOK {
+		t.Fatalf("expected offline doctor exit=0 fail=0 even with unauthenticated NATS config, got %+v", offline)
+	}
+	if c, ok := findCheck(offline, "adapters.offline"); !ok || c.Level != "ok" {
+		t.Fatalf("expected adapters.offline ok check, got %+v", offline.Checks)
+	}
+	if _, ok := findCheck(offline, "bus.open"); ok {
+		t.Fatalf("offline doctor must not fail bus.open: %+v", offline.Checks)
+	}
+}

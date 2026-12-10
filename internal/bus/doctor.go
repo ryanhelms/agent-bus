@@ -169,7 +169,8 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) *DoctorReport {
 		Config:       cfg,
 		SkipIdentity: agent == "" || opts.Offline,
 		ReadOnly:     true,
-		NeedProtocol: true,
+		NeedProtocol: !opts.Offline,
+		Offline:      opts.Offline,
 	})
 	if oErr != nil {
 		add("fail", "bus.open", oErr.Error(), "check adapter/directory configuration")
@@ -218,7 +219,7 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) *DoctorReport {
 		}
 	}
 
-	if opts.Read && bc.Router.Self != "" {
+	if opts.Read && !opts.Offline && bc.Router.Self != "" {
 		rcv, rErr := bc.Router.Receive(ctx, router.ReceiveFilter{DryRun: true})
 		if rErr != nil {
 			add("fail", "inbox.read", rErr.Error(), "check inbox connectivity")
