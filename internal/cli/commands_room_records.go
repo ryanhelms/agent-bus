@@ -312,6 +312,9 @@ func cmdRecords(ctx context.Context, rt *Runtime, rest []string, flags ParsedFla
 		if l := flags.Str("lease"); l != "" {
 			meta["lease"] = l
 		}
+		if r := flags.Str("ref"); r != "" {
+			meta["ref"] = r
+		}
 		res, err := bc.Sink.Done(ctx, args[0], meta)
 		if err != nil {
 			return err
