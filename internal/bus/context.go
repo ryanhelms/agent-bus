@@ -232,7 +232,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			}
 		}
 		fsFallback := state.NewFileState(filepath.Join(root, "state"), nowFn)
-		if mbType == "nats" && mbCfg != nil && !opts.Offline {
+		if mbType == "nats" && mbCfg != nil && !opts.Offline && !(opts.ReadOnly && endpoint == "") {
 			cc := natsutil.ClientConfigFromMap(mbCfg)
 			jsClient, jErr := natsutil.OpenJetStream(ctx, cc, env)
 			if jErr != nil {
@@ -251,18 +251,28 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			if st == nil {
 				stateRows, sErr := state.NewNatsKVRows(jsClient, buckets.Mailbox, provision)
 				if sErr != nil {
-					jsClient.Close()
-					return nil, sErr
+					if opts.ReadOnly && strings.Contains(sErr.Error(), "bucket not found") {
+						st = fsFallback
+					} else {
+						jsClient.Close()
+						return nil, sErr
+					}
+				} else {
+					st = state.NewKVState(stateRows, endpoint, fsFallback, nowFn)
 				}
-				st = state.NewKVState(stateRows, endpoint, fsFallback, nowFn)
 			}
 			if sink == nil {
 				recRows, rErr := state.NewNatsKVRows(jsClient, buckets.Records, provision)
 				if rErr != nil {
-					jsClient.Close()
-					return nil, rErr
+					if opts.ReadOnly && strings.Contains(rErr.Error(), "bucket not found") {
+						sink = state.NewRecordSink(cfg.RecordQueueDir(), ticketPat, nowFn)
+					} else {
+						jsClient.Close()
+						return nil, rErr
+					}
+				} else {
+					sink = state.NewKVRecordSink(recRows, ticketPat, nowFn)
 				}
-				sink = state.NewKVRecordSink(recRows, ticketPat, nowFn)
 			}
 		} else {
 			if st == nil {
@@ -284,9 +294,15 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			if !ok {
 				continue
 			}
+			adAgent := endpoint
+			adPrincipal := principal
+			if adAgent == "" && opts.SkipIdentity {
+				adAgent = "status-probe"
+				adPrincipal = "status-probe"
+			}
 			ad, aErr := createAdapter(name, am, adapterDeps{
-				Agent:     endpoint,
-				Principal: principal,
+				Agent:     adAgent,
+				Principal: adPrincipal,
 				Identity:  sess,
 				Root:      root,
 				Admins:    admins,
