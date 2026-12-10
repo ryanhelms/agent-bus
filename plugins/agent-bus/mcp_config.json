@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-bus": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-launch.mjs"
+      ]
+    }
+  }
+}

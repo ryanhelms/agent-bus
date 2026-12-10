@@ -23,7 +23,7 @@ import {
   isWorkspaceOrUnsafePath,
   probeBinaryVersion,
 } from "./locate-binary.mjs";
-import { detectState, mapPlatformArch } from "./detect-state.mjs";
+import { defaultConfigPath, detectState, mapPlatformArch } from "./detect-state.mjs";
 
 export const DEFAULT_RELEASE_REPO = "ryanhelms/agent-bus";
 
@@ -260,6 +260,18 @@ export function extractBinaryFromZip(zipBuf, exeName) {
   throw new Error(`zip archive did not contain expected binary ${exeName}`);
 }
 
+function readTrustedReleaseSource(env = process.env) {
+  try {
+    const cfgDir = dirname(defaultConfigPath(env));
+    const srcPath = join(cfgDir, "release-source.json");
+    if (!existsSync(srcPath)) return null;
+    const doc = JSON.parse(readFileSync(srcPath, "utf8"));
+    return doc && typeof doc === "object" ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Download, verify (Ed25519 + SHA-256 fail-closed), stage, preflight, and atomically
  * install the signed Go agent-bus binary into a trusted user directory.
@@ -284,10 +296,15 @@ export async function installSignedBinary({
     throw new Error(`refusing to install agent-bus into untrusted workspace/writable dir: ${installDir}`);
   }
 
-  const repo = env.AGENT_BUS_RELEASE_REPO || DEFAULT_RELEASE_REPO;
-  const apiBase = (env.AGENT_BUS_RELEASE_API_URL || "https://api.github.com").replace(/\/+$/, "");
-  const allowLocalHttp = Boolean(env.AGENT_BUS_RELEASE_API_URL);
-  const pubKeyPEM = env.AGENT_BUS_RELEASE_PUBLIC_KEY_PEM || DEFAULT_RELEASE_PUBLIC_KEY_PEM;
+  const releaseSrc = readTrustedReleaseSource(env);
+  const repo = env.AGENT_BUS_RELEASE_REPO || releaseSrc?.repo || DEFAULT_RELEASE_REPO;
+  const apiOverride = env.AGENT_BUS_RELEASE_API_URL || releaseSrc?.api_url || "";
+  const apiBase = (apiOverride || "https://api.github.com").replace(/\/+$/, "");
+  const allowLocalHttp = Boolean(apiOverride);
+  const pubKeyPEM =
+    env.AGENT_BUS_RELEASE_PUBLIC_KEY_PEM ||
+    releaseSrc?.public_key_pem ||
+    DEFAULT_RELEASE_PUBLIC_KEY_PEM;
 
   const headers = {
     Accept: "application/vnd.github+json",

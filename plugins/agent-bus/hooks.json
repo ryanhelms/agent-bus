@@ -1,0 +1,12 @@
+{
+  "agent-bus-onboarding": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/session-start.mjs --antigravity",
+        "timeout": 60
+      }
+    ]
+  }
+}
