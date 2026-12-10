@@ -274,7 +274,7 @@ func cmdConfig(rt *Runtime, rest []string, flags ParsedFlags) error {
 }
 
 func cmdStatus(ctx context.Context, rt *Runtime, flags ParsedFlags) error {
-	bc, err := rt.openBus(ctx, flags, true, true, true)
+	bc, err := rt.openBus(ctx, flags, true, true, false)
 	if err != nil {
 		return err
 	}
@@ -293,16 +293,18 @@ func cmdPauseResume(ctx context.Context, rt *Runtime, paused bool, rest []string
 		if !paused {
 			verb = "resume"
 		}
-		return buserr.New("usage", fmt.Sprintf("usage: agent-bus %s <adapter> [--reason TEXT]", verb))
+		return buserr.New("usage", fmt.Sprintf("usage: agent-bus %s <adapter|ALL> [--reason TEXT]", verb))
 	}
 	adapter := rest[0]
-	bc, err := rt.openBus(ctx, flags, false, false, true)
+	bc, err := rt.openBus(ctx, flags, false, false, false)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = bc.Close() }()
-	if _, exists := bc.Adapters[adapter]; !exists {
-		return buserr.New("bad_config", "unknown adapter "+adapter)
+	if adapter != "ALL" {
+		if _, exists := bc.Adapters[adapter]; !exists {
+			return buserr.New("bad_config", "unknown adapter "+adapter)
+		}
 	}
 	if err := bc.State.SetPaused(ctx, adapter, paused, flags.Str("reason")); err != nil {
 		return err

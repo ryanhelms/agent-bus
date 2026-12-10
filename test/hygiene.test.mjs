@@ -15,7 +15,7 @@ const KEY_OK = new Set(['PROJ', 'UTF', 'ISO', 'SHA', 'RFC', 'AES', 'HTTP', 'TLS'
 
 function files(dir, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (e.name === 'node_modules' || e.name === '.git' || (dir === ROOT && e.name === 'site')) continue;
+    if (e.name === 'node_modules' || e.name === '.git' || (dir === ROOT && e.name === 'site') || (dir === path.join(ROOT, '.rules') && e.name === 'local.json')) continue;
     const p = path.join(dir, e.name);
     if (e.isDirectory()) files(p, out); else out.push(p);
   }

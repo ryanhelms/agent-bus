@@ -14,6 +14,9 @@ import (
 	"time"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/ryanhelms/agent-bus/internal/authority"
+	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/natsutil"
 )
 
 func repoRootDir(t *testing.T) string {
@@ -419,6 +422,168 @@ func TestLiveGoNodeBidirectionalNatsAuthorityInterop(t *testing.T) {
 
 	runScenario("GoAuthority_NodeAndGoClients", "go")
 	runScenario("NodeAuthority_GoAndNodeClients", "node")
+}
+
+func TestNatsPauseResumeKillSwitchWithoutConfiguredAgent(t *testing.T) {
+	natsURL, shutdown := startEmbeddedTestNats(t)
+	defer shutdown()
+
+	// Start in-process NATS authority so sends after resume deliver end-to-end.
+	authCtx, authCancel := context.WithCancel(context.Background())
+	defer authCancel()
+	authCC := natsutil.ClientConfig{Servers: []string{natsURL}, Namespace: "pausetest", Provision: true}
+	authJS, err := natsutil.OpenJetStream(authCtx, authCC, nil)
+	if err != nil {
+		t.Fatalf("open authority JS: %v", err)
+	}
+	defer authJS.Close()
+	authDir, err := identity.OpenNatsDirectory(authCtx, authCC, nil)
+	if err != nil {
+		t.Fatalf("open authority dir: %v", err)
+	}
+	defer func() { _ = authDir.Close() }()
+	readyCh := make(chan struct{})
+	authSrv, err := authority.New(authJS, authority.Options{
+		Client:    authCC,
+		Directory: authDir,
+		Provision: true,
+		OnReady:   func() { close(readyCh) },
+	})
+	if err != nil {
+		t.Fatalf("authority.New: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = authSrv.Serve(authCtx)
+	}()
+	select {
+	case <-readyCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("authority did not become ready")
+	}
+	defer func() {
+		authCancel()
+		<-serveDone
+	}()
+
+	tmp := t.TempDir()
+	work := filepath.Join(tmp, "work")
+	homeA := filepath.Join(tmp, "home-a")
+	homeB := filepath.Join(tmp, "home-b")
+	rootA := filepath.Join(tmp, "root-a")
+	rootB := filepath.Join(tmp, "root-b")
+	_ = os.MkdirAll(work, 0o755)
+	_ = os.MkdirAll(filepath.Join(homeA, ".config", "agent-bus"), 0o700)
+	_ = os.MkdirAll(filepath.Join(homeB, ".config", "agent-bus"), 0o700)
+
+	mkCfg := func(root string) []byte {
+		doc := map[string]any{
+			"root":   root,
+			"routes": []string{"nats"},
+			"adapters": map[string]any{
+				"nats": map[string]any{
+					"type":      "nats",
+					"servers":   []string{natsURL},
+					"namespace": "pausetest",
+					"provision": true,
+				},
+			},
+			"directory": map[string]any{
+				"type":      "nats",
+				"servers":   []string{natsURL},
+				"namespace": "pausetest",
+				"provision": true,
+			},
+			"mailbox": map[string]any{
+				"type":      "nats",
+				"servers":   []string{natsURL},
+				"namespace": "pausetest",
+				"provision": true,
+			},
+		}
+		b, _ := json.MarshalIndent(doc, "", "  ")
+		return b
+	}
+	cfgA := filepath.Join(homeA, ".config", "agent-bus", "config.json")
+	cfgB := filepath.Join(homeB, ".config", "agent-bus", "config.json")
+	_ = os.WriteFile(cfgA, mkCfg(rootA), 0o600)
+	_ = os.WriteFile(cfgB, mkCfg(rootB), 0o600)
+
+	// Explicitly leave AGENT_BUS_AGENT unset so endpoint resolves from session identity.
+	envA := map[string]string{
+		"HOME":             homeA,
+		"XDG_CONFIG_HOME":  filepath.Join(homeA, ".config"),
+		"AGENT_BUS_CONFIG": cfgA,
+		"AGENT_BUS_HOST":   "claude",
+	}
+	envB := map[string]string{
+		"HOME":             homeB,
+		"XDG_CONFIG_HOME":  filepath.Join(homeB, ".config"),
+		"AGENT_BUS_CONFIG": cfgB,
+		"AGENT_BUS_HOST":   "codex",
+	}
+
+	code, outA, errA := runCLITest(t, work, envA, "", "identity", "ensure", "--json")
+	if code != ExitOK {
+		t.Fatalf("identity ensure A failed: %s", errA)
+	}
+	code, outB, errB := runCLITest(t, work, envB, "", "identity", "ensure", "--json")
+	if code != ExitOK {
+		t.Fatalf("identity ensure B failed: %s", errB)
+	}
+	var idA, idB map[string]any
+	_ = json.Unmarshal([]byte(outA), &idA)
+	_ = json.Unmarshal([]byte(outB), &idB)
+	addrB, _ := idB["address"].(string)
+	if addrB == "" {
+		t.Fatalf("missing address B: %s", outB)
+	}
+
+	// 1. Pause nats on A and verify status reports paused=true and send fails with paused error.
+	code, _, errOut := runCLITest(t, work, envA, "", "pause", "nats", "--reason", "kill-switch-test", "--json")
+	if code != ExitOK {
+		t.Fatalf("pause nats failed code=%d err=%s", code, errOut)
+	}
+	code, stOut, errOut := runCLITest(t, work, envA, "", "status", "--json")
+	if code != ExitOK {
+		t.Fatalf("status failed code=%d err=%s", code, errOut)
+	}
+	var st map[string]any
+	_ = json.Unmarshal([]byte(stOut), &st)
+	adaptersMap, _ := st["adapters"].(map[string]any)
+	natsInfo, _ := adaptersMap["nats"].(map[string]any)
+	if natsInfo["paused"] != true {
+		t.Fatalf("expected status adapters.nats.paused=true, got %s", stOut)
+	}
+	code, sendOut, errOut := runCLITest(t, work, envA, "", "send", "--to", addrB, "--marker", "PROGRESS", "--subject", "blocked", "--body", "must not deliver", "--json")
+	if code == ExitOK || !strings.Contains(errOut, "route nats is paused") {
+		t.Fatalf("expected send while nats paused to fail with 'route nats is paused', got code=%d out=%s err=%s", code, sendOut, errOut)
+	}
+
+	// 2. Resume nats and verify send succeeds cleanly.
+	code, _, errOut = runCLITest(t, work, envA, "", "resume", "nats", "--json")
+	if code != ExitOK {
+		t.Fatalf("resume nats failed code=%d err=%s", code, errOut)
+	}
+	code, _, errOut = runCLITest(t, work, envA, "", "send", "--to", addrB, "--marker", "PROGRESS", "--subject", "resumed", "--body", "sent after resume", "--json")
+	if code != ExitOK {
+		t.Fatalf("send after resume failed code=%d err=%s", code, errOut)
+	}
+
+	// 3. pause ALL / resume ALL also blocks and unblocks cleanly.
+	code, _, errOut = runCLITest(t, work, envA, "", "pause", "ALL", "--json")
+	if code != ExitOK {
+		t.Fatalf("pause ALL failed code=%d err=%s", code, errOut)
+	}
+	code, _, errOut = runCLITest(t, work, envA, "", "send", "--to", addrB, "--marker", "PROGRESS", "--subject", "blocked-all", "--body", "must not deliver", "--json")
+	if code == ExitOK || !strings.Contains(errOut, "route nats is paused") {
+		t.Fatalf("expected send while ALL paused to fail with 'route nats is paused', code=%d err=%s", code, errOut)
+	}
+	code, _, errOut = runCLITest(t, work, envA, "", "resume", "ALL", "--json")
+	if code != ExitOK {
+		t.Fatalf("resume ALL failed code=%d err=%s", code, errOut)
+	}
 }
 
 type syncBuffer struct {

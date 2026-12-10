@@ -35,7 +35,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 	nsPat := map[string]any{"pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}
 	bucketPat := map[string]any{"pattern": "^[A-Za-z0-9_-]{1,64}$"}
 	agentPat := map[string]any{"pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
-	adapterPat := map[string]any{"pattern": "^[a-z][a-z0-9_-]{0,31}$"}
+	adapterPat := map[string]any{"pattern": "^(ALL|[a-z][a-z0-9_-]{0,31})$"}
 	extPat := map[string]any{"pattern": "^[a-z0-9][a-z0-9-]{0,31}$"}
 
 	// ---- Records (Claim Check Queue) ----
@@ -694,15 +694,15 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 		paused bool
 		desc   string
 	}{
-		{"adapter_pause", true, "Pause a named transport adapter (kill switch preventing sends and reads on that route)."},
-		{"adapter_resume", false, "Resume a paused transport adapter."},
+		{"adapter_pause", true, "Pause a named transport adapter or ALL routes (kill switch preventing sends and reads on that route)."},
+		{"adapter_resume", false, "Resume a paused transport adapter or ALL routes."},
 	} {
 		paused := op.paused
 		reg.Register(ToolDef{
 			Name:        op.name,
 			Description: op.desc,
 			InputSchema: objSchema(map[string]any{
-				"adapter": strProp("Configured adapter name to pause or resume.", adapterPat),
+				"adapter": strProp("Configured adapter name (or ALL) to pause or resume.", adapterPat),
 				"reason":  strProp("Optional operator reason recorded with pause state.", map[string]any{"maxLength": 512}),
 			}, "adapter"),
 			Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
@@ -710,14 +710,15 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
 					o.ReadOnly = false
 					o.NeedProtocol = false
-					o.SkipIdentity = true
 				})
 				if err != nil {
 					return nil, false, err
 				}
 				defer func() { _ = bc.Close() }()
-				if _, exists := bc.Adapters[adapterName]; !exists {
-					return nil, false, buserr.New("bad_config", "unknown adapter "+adapterName)
+				if adapterName != "ALL" {
+					if _, exists := bc.Adapters[adapterName]; !exists {
+						return nil, false, buserr.New("bad_config", "unknown adapter "+adapterName)
+					}
 				}
 				if err := bc.State.SetPaused(ctx, adapterName, paused, strVal(args["reason"])); err != nil {
 					return nil, false, err
