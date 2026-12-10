@@ -48,7 +48,7 @@ This repository contains the standalone `agent-bus` plugin (Claude Code and Code
 - **Hygiene (`test/hygiene.test.mjs`)**:
   - Do not include personal paths, organization/programme names, or secret-shaped strings anywhere in the repository.
   - Do not introduce uppercase ticket-shaped tokens (`[A-Z]{2,10}-\d+`) outside the allowlist in `test/hygiene.test.mjs`.
-  - Keep network imports (`node:http`, `node:https`, `node:net`, `node:tls`, `node:dgram`, `node:dns`, `fetch(`, `WebSocket`) scoped strictly to `lib/adapters/slack.mjs`, `lib/adapters/slack-socket.mjs`, and `lib/vendor/nats-sdk.mjs`.
+  - Keep network imports (`node:http`, `node:https`, `node:net`, `node:tls`, `node:dgram`, `node:dns`, `fetch(`, `WebSocket`) scoped strictly to `lib/adapters/slack.mjs`, `lib/adapters/slack-socket.mjs`, `lib/net/http-client.mjs`, and `lib/vendor/nats-sdk.mjs`.
   - Do not modify `lib/vendor/nats-sdk.mjs` unless regenerating it via `scripts/vendor-nats` and updating its pinned SHA-256 digest.
 - **Tests**: Add regression tests for every bug fix, security boundary, and protocol/storage change. Always run tests with `AGENT_BUS_NATS_SERVER` set when `nats-server` is available so NATS integration tests execute.
 
