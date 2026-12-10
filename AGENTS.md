@@ -110,6 +110,14 @@ Keep `always` rules concise (under 200 lines / 24 KB total across `AGENTS.md`). 
   - `docs:`, `chore:`, `ci:`, `test:`, `refactor:` do not force a version bump on their own.
 - Never force-push `main` or rewrite published release tags.
 
+# Code-to-Docs & Site Parity
+
+- Every change to plugin architecture, CLI commands/flags, MCP tools, skills, commands, agents, configuration schemas, install instructions, or release versions **must** update the matching `docs/` OKF 0.2 concept(s), `docs/log.md`, and `site/plugin.site.json` in the **same commit**.
+- Never invent or leave stale CLI flags, MCP tool names, environment variables, file paths, or version numbers in docs or `site/plugin.site.json`; verify every example against the current codebase before committing.
+- Keep `site/plugin.site.json` (`version`, `headline`, `summary`, `harnesses`, `capabilities`, `quickstart`, `releases`) in lockstep with `.claude-plugin/plugin.json` and `CHANGELOG.md`.
+- Maintain accurate relative `.md` cross-links inside `docs/` so the Knowledge Graph and Local Graph stay connected with zero broken references.
+- Update `generated.at` / `stale_after` frontmatter on edited concepts and prepend a dated `## YYYY-MM-DD` entry to `docs/log.md`.
+
 # Canonical Documentation Standard (OKF 0.2)
 
 - Store all repository documentation as a conformant **OKF 0.2** bundle under `docs/` (validated in CI via `@ryanhelms/okf` and `@ryanhelms/docs/check`).
@@ -124,9 +132,19 @@ Keep `always` rules concise (under 200 lines / 24 KB total across `AGENTS.md`). 
 # Canonical Rulebook Discipline
 
 - Treat `.rules/` and subscribed hub rules in `.rules/hub/` as the single source of truth; never hand-edit generated projections (`AGENTS.md`, `CLAUDE.md`, `.claude/rules/`, `.agents/rules/`).
-- When a rule change applies to all plugin websites, store or promote it in `ryanhelms/plugin-rulebook-hub` via `rulebook hub store` rather than editing `.rules/hub/` locally.
-- For repo-specific exceptions, add a local canonical rule in `.rules/` with `overrides: "hub/plugin-rulebook-hub/<relPath>"`.
-- Run `node .rules/sync.mjs --check` in CI and before opening pull requests so compiled projections never drift.
+- When a rule change applies across plugin websites, update `ryanhelms/plugin-site-rulebook-hub` and pull via `node .rules/sync.mjs --pull` rather than editing `.rules/hub/` locally.
+- For repo-specific exceptions, add a local canonical rule in `.rules/` with `overrides: "hub/plugin-site-rulebook-hub/<relPath>"`.
+- Run `npm run check:rules` (`node .rules/sync.mjs --check`) in CI, pre-commit, and before opening pull requests so compiled projections never drift.
+
+# Pre-Commit Docs-Sync & Hygiene Checks
+
+- Every plugin site repository ships a tracked `.githooks/pre-commit` hook (activated via `git config core.hooksPath .githooks` / `npm run hooks:install`) running `scripts/check-docs-precommit.mjs` (chained cleanly with any existing repo pre-commit checks).
+- The pre-commit hook enforces four fast staged-aware gates before any commit lands:
+  1. **Rulebook projection drift**: runs `.rules/sync.mjs --check` whenever `.rules/` or generated rule projections are staged.
+  2. **OKF 0.2 & loose-doc hygiene**: runs `@ryanhelms/docs/check` (`validate-deploy-config.mjs`) whenever `docs/`, `*.md`, `deploy.config.json`, or `plugin.site.json` are staged.
+  3. **Staged code-to-docs parity**: when staged files modify public plugin surfaces (`src/`, `lib/`, `cmd/`, `internal/`, `mcp/`, `skills/`, `commands/`, `agents/`, `.claude-plugin/plugin.json`, `package.json`, `go.mod`, `vendor.json`) without any staged update under `docs/` or `plugin.site.json`, the hook blocks with a checklist of docs/metadata to review.
+  4. **Version parity**: when `.claude-plugin/plugin.json` is staged, verifies `site/plugin.site.json` `version` matches it.
+- **Never bypass pre-commit checks with `git commit --no-verify`.** Update the affected docs/metadata and re-stage; for pure internal refactors or test-only changes that genuinely have zero documentation impact, acknowledge explicitly via `DOCS_SYNC_OK=1 git commit ...`.
 
 ## Modular Rules Index
 
@@ -134,11 +152,11 @@ For harnesses without native path or topic rule loading (such as Codex), read th
 
 | Rule | Trigger | Scope / Topic |
 | :--- | :--- | :--- |
-| `.rules/hub/plugin-rulebook-hub/stacks/helms-console-ui.md` | Path match | `**/*.css`, `site/src/**`, `src/**` — Helms design system (@ryanhelms/tokens + @ryanhelms/ui) and accessibility floor |
-| `.rules/hub/plugin-rulebook-hub/stacks/plugin-authoring.md` | Path match | `.claude-plugin/**`, `.codex-plugin/**`, `.antigravity-plugin/**`, `skills/**`, `vendor.json`, `scripts/**` — Multi-harness plugin structure, manifest parity, and strict validation rules |
-| `.rules/hub/plugin-rulebook-hub/stacks/react-vite-plugin-site.md` | Path match | `site/**`, `src/**`, `index.html`, `vite.config.*`, `.npmrc`, `package.json`, `**/deploy.config.json` — React + Vite + TypeScript plugin website structure, @ryanhelms packages, local deploy config, and version contract |
-| `.rules/hub/plugin-rulebook-hub/workflows/cloudflare-static-deploy.md` | Path match | `**/wrangler.jsonc`, `**/deploy.config.json`, `.github/workflows/**` — Self-contained local Cloudflare Workers Static Assets deployment and pre-deploy config validation |
-| `.rules/hub/plugin-rulebook-hub/workflows/marketplace-vendoring.md` | Topic match | How plugins vendor into ryanhelms/marketplace via shared GitHub workflows |
-| `.rules/hub/plugin-rulebook-hub/workflows/okf-documentation.md` | Path match | `docs/**`, `**/docs/**`, `**/deploy.config.json` — OKF 0.2 authoring schema, read-only plugin mounts, and CI documentation verification |
-| `.rules/hub/plugin-rulebook-hub/workflows/release-and-versioning.md` | Topic match | How to bump plugin and website versions in lockstep and release cleanly |
+| `.rules/hub/plugin-site-rulebook-hub/stacks/helms-console-ui.md` | Path match | `**/*.css`, `site/src/**`, `sites/**/src/**`, `src/**` — Helms design system (@ryanhelms/tokens + @ryanhelms/ui + @ryanhelms/docs) and accessibility floor |
+| `.rules/hub/plugin-site-rulebook-hub/stacks/plugin-authoring.md` | Path match | `.claude-plugin/**`, `.codex-plugin/**`, `.antigravity-plugin/**`, `skills/**`, `vendor.json`, `scripts/**` — Multi-harness plugin structure, manifest parity, and strict validation rules |
+| `.rules/hub/plugin-site-rulebook-hub/stacks/react-vite-plugin-site.md` | Path match | `site/**`, `sites/**`, `src/**`, `index.html`, `vite.config.*`, `.npmrc`, `package.json`, `**/deploy.config.json` — React + Vite + TypeScript plugin website structure, @ryanhelms packages, local deploy config, pre-commit hooks, and version contract |
+| `.rules/hub/plugin-site-rulebook-hub/workflows/cloudflare-static-deploy.md` | Path match | `**/wrangler.jsonc`, `**/deploy.config.json`, `.github/workflows/**` — Self-contained local Cloudflare Workers Static Assets deployment and pre-deploy config validation |
+| `.rules/hub/plugin-site-rulebook-hub/workflows/marketplace-vendoring.md` | Topic match | How plugins vendor into ryanhelms/marketplace via shared GitHub workflows |
+| `.rules/hub/plugin-site-rulebook-hub/workflows/okf-documentation.md` | Path match | `docs/**`, `**/docs/**`, `**/deploy.config.json` — OKF 0.2 authoring schema, read-only plugin mounts, and CI documentation verification |
+| `.rules/hub/plugin-site-rulebook-hub/workflows/release-and-versioning.md` | Topic match | How to bump plugin and website versions in lockstep and release cleanly |
 <!-- rulebook:end -->

@@ -3,7 +3,7 @@
   "displayName": "Agent Bus",
   "version": "2.3.1",
   "headline": "Transport-only agent messaging on NATS JetStream",
-  "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, rooms, protocol barriers, and native MCP across agent harnesses.",
+  "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
   "marketplaceAlias": "ryanhelms",
   "repository": "https://github.com/ryanhelms/agent-bus",
@@ -13,57 +13,77 @@
     {
       "id": "claude",
       "label": "Claude Code",
-      "command": "/plugin install agent-bus --marketplace ryanhelms/marketplace",
+      "command": "claude plugin marketplace add ryanhelms/marketplace && claude plugin install agent-bus@ryanhelms",
       "note": "First session auto-installs the signed Go runtime with Ed25519 verification."
     },
     {
       "id": "codex",
       "label": "OpenAI Codex",
       "command": "codex plugin marketplace add https://github.com/ryanhelms/marketplace",
-      "note": "Enable agent-bus@ryanhelms in /plugins."
+      "note": "Enable agent-bus@ryanhelms in /plugins (includes MCP env_vars passthrough)."
     },
     {
       "id": "antigravity",
       "label": "Google Antigravity",
       "command": "cp -R plugins/agent-bus ~/.gemini/config/plugins/agent-bus",
-      "note": "Ships native Antigravity plugin, hooks, and stdio MCP manifests."
+      "note": "Ships native Antigravity plugin, SessionStart/PreCompact hooks, and stdio MCP manifests."
     }
   ],
   "capabilities": [
     {
       "kind": "mcp",
       "name": "agent-bus",
-      "summary": "In-process stdio MCP server exposing identity, inbox, rooms, records, protocol governance, and extensions."
+      "summary": "In-process stdio MCP server exposing 71 tools, 2 subscribable push resources (protocol/active, inbox/unread), and 4 URI templates."
     },
     {
       "kind": "skill",
       "name": "agent-bus",
-      "summary": "Cross-harness messaging workflow over NATS JetStream with signed Protobuf v2 / JSON v1 dual-codec frames."
+      "summary": "Cross-harness transport workflow over NATS JetStream with Protobuf v2 / JSON v1 dual-codec frames and signed operator attribution."
+    },
+    {
+      "kind": "command",
+      "name": "/bus",
+      "summary": "Quick hub for inbox, send, watch, wait, status, service, flush-records, update, extensions, and enroll."
     },
     {
       "kind": "command",
       "name": "/bus-setup",
-      "summary": "Configure embedded TLS NATS JetStream, local offline mode, or external shared team broker."
+      "summary": "Configure embedded TLS NATS JetStream, local offline mode, or external shared team broker with env-referenced auth."
     },
     {
       "kind": "command",
       "name": "/bus-inbox",
-      "summary": "Triage prioritized unread messages (Control > Actionable > Info) and open questions."
+      "summary": "Triage prioritized unread messages (Control > Actionable > Info) and verified kind=person operator messages."
+    },
+    {
+      "kind": "command",
+      "name": "/bus-watch",
+      "summary": "Subscribe to agent-bus://inbox/unread or run bounded wait / background watchers with auto lease renewal."
     },
     {
       "kind": "command",
       "name": "/bus-room",
-      "summary": "Create, invite, join, leave, or archive private rooms with opaque references."
+      "summary": "Create, update, invite, join, leave, archive, and inspect members or read-only operator viewers with opaque Claim Check refs."
+    },
+    {
+      "kind": "command",
+      "name": "/bus-peers",
+      "summary": "Discover peer agents and human operators, filter by operator/viewing room/repo/host, and manage aliases or advisory metadata."
     },
     {
       "kind": "command",
       "name": "/bus-protocol",
-      "summary": "Compile, validate, publish, switch wire codecs, or roll back signed protocol bundles."
+      "summary": "Compile Markdown/Confluence rules, validate, publish, switch fleet routes or wire_codec, or roll back signed protocol bundles."
+    },
+    {
+      "kind": "command",
+      "name": "/bus-extensions",
+      "summary": "Inspect, health-check, run, pause/resume, and recover DLQ items for wiretap, slack, webhook, and subprocess extensions."
     },
     {
       "kind": "command",
       "name": "/bus-doctor",
-      "summary": "Run connectivity diagnostics, service status checks, and Ed25519-verified binary updates."
+      "summary": "Run connectivity diagnostics, config provenance checks, service status/logs, and Ed25519-verified binary updates."
     }
   ],
   "quickstart": [
@@ -72,8 +92,8 @@
       "command": "claude plugin marketplace add ryanhelms/marketplace && claude plugin install agent-bus@ryanhelms"
     },
     {
-      "title": "Check live bus status and connected peers",
-      "command": "agent-bus status --json && agent-bus service status --json"
+      "title": "Configure operator attribution and inspect live status",
+      "command": "agent-bus identity set-operator --from-git && agent-bus status --json && agent-bus service status --json"
     },
     {
       "title": "Run diagnostics and verify signed updates",

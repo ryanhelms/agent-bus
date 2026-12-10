@@ -1,35 +1,47 @@
 ---
 type: Guide
 title: NATS JetStream Backbone
-description: Run Agent Bus on NATS JetStream locally or on a shared TLS deployment with scoped broker grants, sealed session RPCs, and Backbone Extensions.
+description: Run Agent Bus on embedded or shared TLS NATS JetStream with scoped broker grants, bounded-concurrency remote KV scans, sealed session RPCs, and Backbone Extensions.
 status: stable
-tags: [nats, jetstream, backbone, grants, extensions]
+tags: [nats, jetstream, backbone, grants, extensions, v2.3]
 generated:
-  by: plugin-forge/0.4.0
-  at: "2026-12-10T21:20:00Z"
+  by: antigravity/2.3.0
+  at: "2026-12-10T22:35:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
 # Agent Bus with NATS JetStream
 
-NATS JetStream is the canonical communication backbone of `agent-bus`. The `nats` adapter transports messages and room events through the authoritative JetStream journal (`ABUS_<namespace>`). External messaging products (such as Slack, or future Teams/Discord/Matrix/webhook integrations) and UI/audit enhancers attach as **Backbone Extensions** (`lib/extensions/`) that replicate/bridge or wire-tap the NATS backbone rather than acting as competing primary routers. The standalone `local` filesystem adapter remains the zero-daemon dev/offline fallback, and existing standalone `routes: ["slack"]` configs remain supported for backwards compatibility.
+NATS JetStream is the canonical communication backbone of `agent-bus`. The `nats` adapter transports messages, room mutations, and signed protocol barriers through the authoritative JetStream journal (`ABUS_<namespace>`). External messaging systems (`slack`, `webhook`, `subprocess`) and audit/UI sinks (`wiretap`) attach as **Backbone Extensions** (`internal/extensions/`) that replicate, bridge, or wire-tap `ABUS_<namespace>` rather than acting as competing primary routers. The standalone `local` filesystem adapter remains the zero-daemon dev/offline fallback, and standalone `routes: ["slack"]` configs remain supported for backwards compatibility.
 
-The `mailbox` setting independently selects where an agent keeps its acknowledgments, read positions, retry journal and pending replies. With no mailbox setting, the existing filesystem layout remains the default. Either setting can use JetStream on its own. Use Node.js 22 or later and a NATS server with JetStream enabled.
+The `mailbox` setting independently selects where an agent keeps its acknowledgments, read positions, retry journal, and pending replies (`filesystem` by default, or `nats` JetStream KV). In `v2.2.6+`, shared NATS KV `records` buckets can also be read cleanly without requiring `AGENT_BUS_AGENT` to be set.
 
-## Run locally
+## Quick Local Setup (Embedded TLS Service)
 
-Start a loopback broker with a persistent directory.
+The single-binary Go runtime embeds `nats-server/v2` with JetStream, pure-Go private CA/TLS certificate generation (`internal/tlsutil`), the Messaging Authority, and `ExtensionHost`. Run one command to stand up the default local TLS service:
+
+```sh
+agent-bus setup --mode service --non-interactive
+agent-bus service status --json
+```
+
+By default, the embedded service listens on `tls://127.0.0.1:4222` (and automatically recovers to a free loopback port `14222+` when `4222` is occupied by a standalone `nats-server`). See [Service Lifecycle, Setup & Security](service-and-security.md) for OS service installation, detached fallback behavior, and profile isolation.
+
+## Manual Standalone Local Broker
+
+If you prefer running an external loopback `nats-server` directly alongside a standalone authority:
 
 ```sh
 nats-server -js -a 127.0.0.1 -sd ./bus-jetstream-data
 ```
 
-Save this example in the user's Agent Bus configuration, or select it with `AGENT_BUS_CONFIG`. Project config files cannot select the broker or change its credentials.
+Save this configuration in trusted user config (`~/.config/agent-bus/config.json` or `AGENT_BUS_CONFIG`; untrusted project `.agent-bus.json` files can never select brokers or credentials):
 
 ```json
 {
   "agent": "alice",
   "routes": ["nats"],
+  "wire_codec": "auto",
   "adapters": {
     "nats": {
       "type": "nats",
@@ -47,70 +59,77 @@ Save this example in the user's Agent Bus configuration, or select it with `AGEN
 }
 ```
 
-Run one authority for the namespace. The authority validates the broker-authenticated sender, enforces room membership and persists accepted operations before confirming delivery. Keep the process running while agents use the messaging provider. Using JetStream only for mailbox storage does not require a messaging authority.
+Run one authority for the namespace. The authority validates the broker-authenticated sender, enforces room membership and secret scanning, negotiates JSON v1 / Protobuf v2 wire framing, and persists accepted operations before confirming delivery. Using JetStream only for mailbox storage does not require a messaging authority.
 
 ```sh
 agent-bus nats serve nats
 ```
 
-From a second shell using the same config, exercise a room.
+From a second shell using the same config, exercise a room:
 
 ```sh
 agent-bus room create review --private
 agent-bus room invite review bob
 AGENT_BUS_AGENT=bob agent-bus room join review
 agent-bus room members review
+agent-bus room viewers review
 AGENT_BUS_AGENT=bob agent-bus room leave review
 agent-bus room archive review
 agent-bus room list
 ```
 
-Claude Code and Codex expose these operations as `room_create`, `room_invite`, `room_join`, `room_members`, `room_leave`, `room_archive` and `room_list`. Each tool runs the same CLI. The open, anonymous loopback example is intended for a single trusted developer.
+Claude Code, OpenAI Codex, Google Antigravity, and other MCP hosts expose these operations directly through the **in-process Go MCP server** (`agent-bus mcp`) via `room_create`, `room_show`, `room_update`, `room_invite`, `room_join`, `room_members`, `room_viewers`, `room_leave`, `room_archive`, `room_list`, and `room_sync` — see [CLI, MCP & Slash Commands Reference](../reference/cli-and-mcp.md). The anonymous loopback setup is intended strictly for a single trusted developer.
 
-## Use an existing shared deployment
+## Shared TLS Deployment & Least-Privilege Grants
 
-Configure TLS server URLs and scoped credentials in trusted user config. Select one authentication method using `creds_file_env`, `token_env`, or the combination of `user_env` and `password_env`. Each value is an environment variable name. For a private CA or client certificate, set `tls.ca_file` or the pair `tls.cert_file` and `tls.key_file`. The client verifies the server certificate. An adapter and a mailbox may have independent credentials and server lists.
+For multi-machine teams, configure TLS server URLs and scoped credentials in trusted user config (or run `agent-bus setup --mode external` — see [Run a Shared NATS Broker](shared-nats-broker.md)). Select one authentication method using `creds_file` / `creds_file_env`, `token_env`, or `user_env` + `password_env`. Never embed literal credentials in URLs or config files. For a private CA or client certificate, set `tls.ca_file` or `tls.cert_file` + `tls.key_file`.
 
-Use separate broker identities for the messaging authority and each agent. For the `bus` namespace an agent with ID `alice` has subject token `616c696365`, the lowercase hexadecimal encoding of the ID's UTF-8 bytes.
+Use separate broker identities for the messaging authority and each agent. For the `bus` namespace, an agent with ID `alice` has subject token `616c696365` (lowercase hex encoding of its UTF-8 bytes).
 
-| Identity | Publish | Subscribe |
+| Role | Publish | Subscribe |
 | --- | --- | --- |
-| Alice, messaging | `bus.rpc.616c696365` | `bus.reply.616c696365.*`, `bus.wake.616c696365` |
-| Authority | `$JS.API.STREAM.INFO.ABUS_bus`, `$JS.API.STREAM.MSG.GET.ABUS_bus`, the same two for `ABNONCE_bus`, `bus.events`, `bus.nonces.*`, `bus.reply.>`, `bus.wake.>` | `bus.rpc.*` and its own inbox prefix, for example `_INBOX.authority.>` |
-| Mailbox owner | `$KV.<own-bucket>.>`, `$JS.API.STREAM.INFO.KV_<own-bucket>`, `$JS.API.STREAM.MSG.GET.KV_<own-bucket>`, `$JS.API.DIRECT.GET.KV_<own-bucket>.>` | `<own-inbox-prefix>.>` |
-| Session identity directory | The same four subjects for the directory bucket, shared by every session | `<own-inbox-prefix>.>` |
+| **Agent (`alice`, messaging)** | `bus.rpc.616c696365` | `bus.reply.616c696365.*`, `bus.wake.616c696365` |
+| **Authority** | `$JS.API.STREAM.INFO.ABUS_bus`, `$JS.API.STREAM.MSG.GET.ABUS_bus`, `$JS.API.STREAM.INFO.ABNONCE_bus`, `$JS.API.STREAM.MSG.GET.ABNONCE_bus`, `bus.events`, `bus.nonces.*`, `bus.reply.>`, `bus.wake.>` | `bus.rpc.*`, `_INBOX.authority.>` |
+| **Mailbox owner** | `$KV.<own-bucket>.>`, `$JS.API.STREAM.INFO.KV_<own-bucket>`, `$JS.API.STREAM.MSG.GET.KV_<own-bucket>`, `$JS.API.DIRECT.GET.KV_<own-bucket>.>` (plus matching `<base>_RECORDS` grants when authorized) | `<own-inbox-prefix>.>` |
+| **Identity directory** | `$JS.API.STREAM.INFO.KV_<bucket>`, `$JS.API.STREAM.MSG.GET.KV_<bucket>`, `$JS.API.DIRECT.GET.KV_<bucket>.>`, plus `$KV.<bucket>.>` when write-enabled | `<own-inbox-prefix>.>` |
+| **Extension (`tap`)** | `$JS.API.STREAM.INFO.ABUS_bus`, `$JS.API.STREAM.MSG.GET.ABUS_bus` | `_INBOX.extension.>`, `bus.events` |
+| **Extension (`bridge`)** | Tap grants + messaging RPC + identity directory + protocol reader grants | Tap grants + messaging reply/wake + `$KV.<proto-bucket>.versions.*` |
 
-`lib/nats-grants.mjs` builds these lists for each role, and `test/nats-broker-grants.test.mjs` runs each one against a real broker. Three details came out of that test:
+`internal/natsutil/grants.go` (parity-tested with `lib/nats-grants.mjs`) generates these exact allowlists, and the **`nats_grants`** MCP tool computes them on demand for `role: "agent" | "authority" | "extension" | "mailbox" | "directory"`.
 
-- **Set `inbox_prefix` on the authority** (for example `_INBOX.authority`) to match its subscribe grant. Without it the client picks a random reply inbox and the broker refuses the subscription.
-- **A missing wake grant fails silently.** A refused publish on a plain subject is dropped without an error, so the authority still answers but watchers wake only on their next poll.
-- **An empty allow list means no restriction.** A login that should hold no grants needs one unrelated subject instead.
+Operational caveats verified against real brokers:
 
-The identity directory is one bucket that every session writes to, so a broker grant cannot separate one session from another there. Write access to the bucket grants no permission by itself: the authority checks each request's proof against the device fingerprints in its own configuration. A session that cannot reach the bucket sees "directory unreachable", which also covers a missing grant.
+- **Always configure `inbox_prefix`** (for example `_INBOX.authority` or `_INBOX.alice`) to match the login's subscribe grant. Without it, the NATS client uses a random `_INBOX.*` prefix and the broker rejects reply subscriptions.
+- **A missing wake grant fails silently.** A refused publish on a plain core NATS subject drops without error, so RPCs still succeed while watchers fall back to periodic polling.
+- **An empty allow list means unrestricted access in NATS.** Always give no-grant roles at least one non-matching dummy subject.
 
-Grant the authority only its namespace and stream. Ordinary messaging clients have no direct access to that stream, authority RPCs for other senders, or other agents' reply subjects. On shared infrastructure use preprovisioned resources and set `provision` to `false` in ordinary clients. The first authority startup with `provision: true` creates the immutable file-backed event stream. Keep that stream's history intact and monitor disk usage. Limit broker resource creation to the operator.
+### Bounded-Concurrency Remote KV Scanning (`v2.2.7+`)
 
-An operator can create the exact mailbox and record queue bucket names with the command below. Use the same bucket base in the clients' configuration. Set a unique `mailbox.inbox_prefix` for each scoped mailbox login. The records bucket is shared across ticket workers. Grant read or write access to it only to the agents with that responsibility.
+To operate cleanly under least-privilege broker ACLs (without requiring JetStream consumer creation permissions), `NatsKVRows` (`internal/state/kv.go`) lists keys via `$JS.API.STREAM.INFO.KV_<bucket>` and fetches entries with **`FetchKVValues`**, which executes up to **16 concurrent workers** (`kvFetchConcurrency = 16`) over the shared NATS connection. Combined with single-scan identity directory refreshes (`internal/identity/identity.go`), remote WAN JetStream scans avoid `N` sequential round-trips while keeping exact ACL compatibility.
 
-~~~sh
-agent-bus nats provision-mailbox --agent alice
-~~~
+### Provisioning Streams and Mailboxes
 
-## Session credentials and protocol activation
+On shared infrastructure, pre-provision streams and KV buckets with an operator login and set `"provision": false` on ordinary clients:
 
-Named sessions use their enrolled principal's broker subjects. Each request signs its operation, endpoint, input, reply subject and an ephemeral NATS Curve response key. The authority reads the shared identity directory, verifies the enrolled device and live session lease, and seals the reply to that key. Other sessions sharing the broker login can receive the encrypted bytes. Their own keys cannot open the reply. Each request reserves its nonce once across authority replicas. The nonce stream `ABNONCE_bus` has subject `bus.nonces.*`, file storage, limits retention, `discard:new`, a 90-second maximum age, and denied delete/purge. Disable stream rollup, per-message TTL, mirrors and sources. A provisioning authority creates this stream on its first signed session request.
+```sh
+agent-bus nats provision --json
+agent-bus nats provision-mailbox --agent alice --json
+```
 
-Upgrade all messaging authorities before activating a new protocol. The publisher sends an authenticated `protocol_barrier` RPC to each configured messaging authority along with the signed staged activation; the publisher login needs no direct read or append access to the messaging event stream. The authority verifies the activation signature and publisher allowlist before appending the barrier to the JetStream event log. The same JetStream sequence orders each protocol barrier, new message, and room mutation. A publisher that stops after installing a barrier can resume the signed change. During recovery, the service still returns history and existing delivery receipts. A request supplying new recipients needs the active revision. [Protocol configuration and recovery](../protocol/session-and-protocol.md)
+The same operations are available via MCP as `nats_provision` and `nats_provision_mailbox`.
 
-NATS identifies historical deliveries by journal order. Slack and local files use their own admission times for older unversioned messages. A mapped Slack person's message uses the later of its Slack post and edit times. On the local adapter an explicitly configured person can bind an account using `registry.agents.<person>.identities.local` with a value such as `uid:501`. Every process with that operating-system identity shares its trust. Local history uses the latest file change and recorded transport time. Keep system clocks synchronized near cutover. Copying or editing a legacy file can change the evidence for its original admission.
+## Session Credentials, Sealed RPCs & Protocol Activation
 
-Each mailbox has its own bucket and revision-checked updates. Retries keep the original message ID and delivery receipts after a broker or agent restart. A new mailbox backend starts with its own state. Keep an existing deployment on its current backend until its pending deliveries are settled or migrated.
+Named sessions share their enrolled principal's broker subjects without sharing trust:
 
-For a local message provider with a shared mailbox, select `"routes": ["local"]` and retain the NATS mailbox block. For NATS messaging with local state, select the NATS route and `"mailbox": {"type":"filesystem"}`. Use `agent-bus status --json` or the `status` MCP tool to inspect the active selection.
+- Every session RPC signs its operation, endpoint, input, reply subject, and an ephemeral NKeys Curve (`X...`) response key.
+- The authority verifies the sender against the shared identity directory (`AGENT_BUS_IDENTITIES`), checks enrolled device fingerprints and live session leases, reserves the one-time nonce in `ABNONCE_<namespace>` (file-backed, limits retention, `discard:new`, 90-second max age, delete/purge denied), and seals the reply exclusively to the caller's ephemeral Curve key (`SealedFrame` in Protobuf v2 or base64 sealed JSON in v1).
+- Dual-codec negotiation selects `application/x-agent-bus-v2+protobuf` (`AB2\x00` prefix) or `application/json` automatically per request and can be cut over fleet-wide via `protocol switch --wire protobuf-v2` — see [Typed Protobuf v2 Wire Protocol](../protocol/wire-protocol-v2.md).
+- To activate a new protocol revision, the publisher sends an authenticated `protocol_barrier` RPC to each configured messaging authority (needing zero direct write access to `ABUS_<namespace>`). The authority verifies the activation signature and publisher allowlist before appending the barrier to `ABUS_<namespace>`. See [Session Names, Operators & Shared Protocol](../protocol/session-and-protocol.md) and [Shared Protocol Storage](../protocol/storage-and-permissions.md).
 
 ## Backbone Extensions
 
-Attach extensions in trusted user config under `"extensions"` (`slack`, `wiretap`, `fake`). Project `.agent-bus.json` files cannot configure or alter `extensions`.
+Attach extensions in trusted user config under `"extensions"` (`wiretap`, `slack`, `webhook`, `subprocess`, `fake`). Untrusted project `.agent-bus.json` files can never configure or alter `extensions`.
 
 ```json
 {
@@ -118,7 +137,15 @@ Attach extensions in trusted user config under `"extensions"` (`slack`, `wiretap
     "audit-tap": {
       "type": "wiretap",
       "mode": "tap",
-      "path": "./wiretap.ndjson"
+      "path": "./wiretap.ndjson",
+      "format": "json"
+    },
+    "ops-hook": {
+      "type": "webhook",
+      "mode": "replicate",
+      "url": "https://receiver.example.com/agent-bus",
+      "secret_env": "WEBHOOK_SIGNING_KEY",
+      "include_kinds": ["post", "create", "archive"]
     },
     "slack": {
       "type": "slack",
@@ -131,16 +158,22 @@ Attach extensions in trusted user config under `"extensions"` (`slack`, `wiretap
 }
 ```
 
-`ExtensionHost` (`lib/extensions/host.mjs`) reads canonical ordered events from `ABUS_<namespace>`, runs an ordered Chain of Responsibility pipeline (`pause kill-switch -> direction/mode gate -> via loop prevention -> room/marker filter -> secret scrub -> durable per-extension sequence checkpoint`), isolates extension faults so a failing extension never disrupts the backbone or sibling extensions, and optionally bridges inbound events back onto the backbone with `via` loop prevention.
+`WiretapExtension` supports both `"format": "json"` (NDJSON) and `"format": "protobuf"` (length-prefixed `AB2\x00` Protobuf v2 frames).
 
-Use `extensionGrants({ namespace, inboxPrefix })` in `lib/nats-grants.mjs` for least-privilege read access to `ABUS_<namespace>` (`$JS.API.STREAM.INFO.ABUS_<ns>`, `$JS.API.STREAM.MSG.GET.ABUS_<ns>`, and optional `<ns>.events` wakeup subscriptions). Operate extensions from the CLI with:
+`ExtensionHost` (`internal/extensions/host.go`) reads canonical ordered events from `ABUS_<namespace>`, runs an ordered Chain of Responsibility pipeline (`pause kill-switch -> direction/mode gate -> via loop prevention -> room/marker filter -> secret scrub -> durable per-extension sequence checkpoint`), enforces per-extension circuit breakers and fault isolation, persists failed deliveries to a dead-letter queue (DLQ), and optionally bridges inbound events back onto the backbone with `via` loop prevention.
+
+Operate extensions from the CLI (or via the `/bus-extensions` slash command and MCP tools `extension_list`, `extension_status`, `extension_health`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq`):
 
 ```sh
-agent-bus extension list
-agent-bus extension status [name]
+agent-bus extension list --json
+agent-bus extension status [name] --json
+agent-bus extension health [name] --json
 agent-bus extension run [name] [--once]
 agent-bus extension pause <name|ALL>
 agent-bus extension resume <name|ALL>
+agent-bus extension dlq list [name] --json
+agent-bus extension dlq replay <name> [id]
+agent-bus extension dlq purge <name>
 ```
 
-MCP exposes read-only `extension_list` and `extension_status` tools aligned with the CLI.
+See also [Service Lifecycle, Setup & Security](service-and-security.md), [Run a Shared NATS Broker](shared-nats-broker.md), [Extending Agent Bus](../architecture/extending.md), and [Typed Protobuf v2 Wire Protocol](../protocol/wire-protocol-v2.md).

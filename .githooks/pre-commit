@@ -1,0 +1,17 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+if [ -f "$REPO_ROOT/scripts/check-docs-precommit.mjs" ]; then
+  node "$REPO_ROOT/scripts/check-docs-precommit.mjs"
+elif [ -f "$REPO_ROOT/site/scripts/check-docs-precommit.mjs" ]; then
+  node "$REPO_ROOT/site/scripts/check-docs-precommit.mjs"
+else
+  for script in "$REPO_ROOT"/sites/*/scripts/check-docs-precommit.mjs; do
+    if [ -f "$script" ]; then
+      node "$script"
+      break
+    fi
+  done
+fi

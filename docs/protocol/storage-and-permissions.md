@@ -3,29 +3,29 @@ type: Playbook
 title: Shared Protocol Storage
 description: Provisioning a shared POSIX filesystem protocol registry and scoped NATS JetStream KV bucket permissions for signed team protocols.
 status: stable
-tags: [protocol, storage, permissions, posix, jetstream]
+tags: [protocol, storage, permissions, posix, jetstream, acl]
 generated:
-  by: plugin-forge/0.4.0
-  at: "2026-12-10T21:20:00Z"
+  by: antigravity/2.3.0
+  at: "2026-12-10T22:35:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# Shared protocol storage
+# Shared Protocol Storage
 
-Agent Bus keeps its default filesystem registry and publisher signing key private to the account that owns the installation. A shared filesystem registry uses separate directories for version history, staged publications, and session receipts. It requires a POSIX filesystem with atomic hard links within each directory. Each device keeps its own private Agent Bus root for identity keys, verified checkpoints and pending receipts.
+Agent Bus keeps its default filesystem registry and publisher signing key private to the account that owns the installation. A shared filesystem registry uses separate directories for version history, staged publications, and session receipts, requiring a POSIX filesystem with atomic hard links within each directory. Each device keeps its own private Agent Bus state root (`~/.local/state/agent-bus`) for identity keys, anti-rewind verified checkpoints, and pending receipt retries.
 
-## Prepare a shared filesystem registry
+## 1. Prepare a Shared Filesystem Registry
 
-1. Mount the registry directory on each device. Assign its ownership to the publisher account and a group containing the authorized readers. Give the directory mode `2750`. The set-group-ID bit makes new subdirectories inherit its group. Match numeric users and groups on all clients, or provide equivalent ACLs through the filesystem.
-2. In the publisher's user config, set `protocol.registry.type` to `filesystem`, set `protocol.registry.directory` to the absolute mount path and configure distinct absolute `protocol.public_key_file` and `protocol.signing_key_file` paths outside the mount. Run `agent-bus protocol init` as the publisher. It creates `versions/`, `stages/` and `receipts/` with group-readable, publisher-writable permissions. It preserves permissions on existing directories. New signed records have mode `0640`.
-3. Distribute the **public** PEM to each reader through your trusted provisioning channel. Point each reader's `protocol.public_key_file` at that copy. Keep the signing PEM in the publisher account with mode `0600`.
-4. Obtain the session's exact address with `agent-bus identity status --json`. Compute its lowercase SHA-256 over the UTF-8 address with no trailing newline. A portable Node command is shown below. Under `receipts/`, create the directory with that hash as its name, owned by the session writer's OS account, group-owned by the registry readers, with mode `2750`. The session can then append its signed receipts. Grant just this receipt directory to the session writer. Keep the registry root, `versions/`, `stages/` and `receipts/` writable only by the publisher or administrator.
+1. **Mount and group-scope the registry root.** Mount the registry directory on each device. Assign ownership to the publisher account and a POSIX group containing all authorized readers, with mode `2750` (set-group-ID so new subdirectories inherit the reader group). Match numeric UIDs/GIDs across hosts or configure equivalent POSIX ACLs.
+2. **Initialize publisher keys and directories.** In the publisher's trusted user config, set `protocol.registry.type` to `"filesystem"`, set `protocol.registry.directory` to the absolute mount path, and configure distinct absolute `protocol.public_key_file` and `protocol.signing_key_file` paths **outside** the shared mount. Run `agent-bus protocol init` as the publisher to create `versions/`, `stages/`, and `receipts/` with group-readable, publisher-writable permissions (new signed records are written `0640`).
+3. **Distribute only the public key.** Copy `protocol.public_key_file` (public PEM) to each reader through your trusted provisioning channel and reference it in each reader's `protocol.public_key_file`. Keep the Ed25519 private signing PEM exclusively on publishing accounts with mode `0600`.
+4. **Provision per-session receipt directories.** Obtain each session's exact address with `agent-bus identity show --json` (or alias `agent-bus identity status --json`). Compute the lowercase SHA-256 hex digest of the UTF-8 address (with no trailing newline):
 
 ```sh
-node -e 'console.log(require("node:crypto").createHash("sha256").update(process.argv[1]).digest("hex"))' "$SESSION_ADDRESS"
+printf '%s' "$SESSION_ADDRESS" | shasum -a 256 | awk '{print $1}'
 ```
 
-For example, after setting `REGISTRY_DIR`, `SESSION_HASH`, `SESSION_USER` and `READER_GROUP`, a POSIX administrator can run the following commands for a new session.
+Create `receipts/<sha256>` owned by the session writer's OS account and group-owned by the reader group with mode `2750`:
 
 ```sh
 mkdir "$REGISTRY_DIR/receipts/$SESSION_HASH"
@@ -33,12 +33,27 @@ chown "$SESSION_USER:$READER_GROUP" "$REGISTRY_DIR/receipts/$SESSION_HASH"
 chmod 2750 "$REGISTRY_DIR/receipts/$SESSION_HASH"
 ```
 
-A session that reaches a registry before its receipt directory is provisioned keeps its signed observation in its private local outbox. Its next synchronization retries delivery. Distinct OS accounts exercise their own write permission and Agent Bus verifies each receipt's session signature. Read-only groups can inspect protocol history and published session receipts. Protect the filesystem's administrator credentials and backups.
+Keep the registry root, `versions/`, `stages/`, and `receipts/` writable strictly by the publisher or administrator.
 
-## JetStream permissions
+A session that connects before its receipt directory is provisioned buffers signed delivery observations in its local outbox and retries automatically on subsequent syncs. Distinct OS accounts enforce write isolation while Agent Bus verifies every receipt's Ed25519 session signature.
 
-Use a dedicated protocol KV bucket in the trusted user configuration. Provision it with an administrator credential and set `provision: false` on ordinary clients. A reader needs bucket-specific stream info and direct/message-get permissions and its own reply inbox prefix. Receiving immediate activation notifications also requires subscribe permission to `$KV.<bucket>.versions.*`. Polling reconciles missed notifications. Grant the session publish permission on `$KV.<bucket>.receipts.<session-address-sha256>.*`.
+## 2. Scoped NATS JetStream KV Permissions
 
-Reserve publish permission on `$KV.<bucket>.stages.*` and `$KV.<bucket>.versions.*` for the operator with the configured Ed25519 signing key. A publisher using managed NATS messaging needs read and append access to each configured messaging authority journal for the activation barrier. Untrusted sessions do not need stream-management or consumer-creation privileges to read the registry. [JetStream key-value storage](https://docs.nats.io/nats-concepts/jetstream/key-value-store)
+Use a dedicated JetStream KV bucket (`AGENT_BUS_PROTOCOL` by default, or a custom bucket such as `TEAM_PROTOCOL`) in trusted user configuration. Pre-provision it once with an operator credential (`agent-bus nats provision` or MCP `nats_provision`) and set `"provision": false` on ordinary clients.
 
-See also [Session Names & Shared Protocol](session-and-protocol.md) and [NATS JetStream Backbone](../backbone/nats-jetstream.md).
+Exact subject allowlists generated by `internal/natsutil/grants.go` (`ProtocolPublisherGrants` / `ProtocolReaderGrants`) and inspectable via `nats_grants`:
+
+| Role | Publish Allow | Subscribe Allow |
+| --- | --- | --- |
+| **Protocol Reader (ordinary session)** | `$JS.API.STREAM.INFO.KV_<bucket>`, `$JS.API.STREAM.MSG.GET.KV_<bucket>`, `$JS.API.DIRECT.GET.KV_<bucket>.>`, `$KV.<bucket>.receipts.<session-sha256>.*` | `<own-inbox-prefix>.>`, `$KV.<bucket>.versions.*` |
+| **Protocol Publisher** | `$JS.API.STREAM.INFO.KV_<bucket>`, `$JS.API.STREAM.MSG.GET.KV_<bucket>`, `$JS.API.DIRECT.GET.KV_<bucket>.>`, `$KV.<bucket>.>` | `<own-inbox-prefix>.>`, `$KV.<bucket>.versions.*` |
+
+Important least-privilege details:
+
+- **No direct event-stream write grants for publishers:** When managed NATS messaging authorities are active, the publisher coordinates activation cutovers by sending an authenticated `protocol_barrier` RPC to each configured messaging authority (using its normal messaging RPC grant). The authority verifies the activation signature and publisher allowlist before appending the barrier to `ABUS_<namespace>` — the publisher login needs **no** direct read or append access to `ABUS_<namespace>`.
+- **No consumer-creation privileges for readers:** Readers list keys via `$JS.API.STREAM.INFO.KV_<bucket>` and fetch values with bounded concurrency (`16` concurrent workers in `v2.2.7+`). Subscribing to `$KV.<bucket>.versions.*` enables immediate push notifications, while polling reconciles any missed events.
+- **Strict write separation:** Reserve `$KV.<bucket>.stages.*` and `$KV.<bucket>.versions.*` publish grants strictly for the publisher login holding `protocol.signing_key_file`.
+
+Reference: [NATS JetStream Key-Value Store](https://docs.nats.io/nats-concepts/jetstream/key-value-store).
+
+See also [Session Names, Operators & Shared Protocol](session-and-protocol.md), [Typed Protobuf v2 Wire Protocol](wire-protocol-v2.md), [NATS JetStream Backbone](../backbone/nats-jetstream.md), and [Run a Shared NATS Broker](../backbone/shared-nats-broker.md).

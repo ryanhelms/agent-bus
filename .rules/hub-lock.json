@@ -1,57 +1,65 @@
 {
   "version": 1,
-  "hub": "plugin-rulebook-hub",
-  "remote": "https://github.com/ryanhelms/plugin-rulebook-hub.git",
-  "commit": "b077660ddf6c65b433b315b3c5d0a4b74d016260",
-  "pulledAt": "2026-12-10T21:12:37.343Z",
+  "hub": "plugin-site-rulebook-hub",
+  "remote": "https://github.com/ryanhelms/plugin-site-rulebook-hub.git",
+  "commit": "69e07dddc1e79b0305db92901bf5a5d9f57cd668",
+  "pulledAt": "2026-12-10T22:31:05.719Z",
   "files": {
-    "hub/plugin-rulebook-hub/global/core.md": {
+    "hub/plugin-site-rulebook-hub/global/core.md": {
       "source": "rules/global/core.md",
       "sha256": "656bbaac8de60e7bdb1d2068a36e4cc29632780f55a7e7a22a15b0d6585549e9"
     },
-    "hub/plugin-rulebook-hub/global/documentation-standard.md": {
+    "hub/plugin-site-rulebook-hub/global/docs-code-parity.md": {
+      "source": "rules/global/docs-code-parity.md",
+      "sha256": "5f6b38db7a218b89466831304d1a38139b510c375663d4cf44132540689d376d"
+    },
+    "hub/plugin-site-rulebook-hub/global/documentation-standard.md": {
       "source": "rules/global/documentation-standard.md",
       "sha256": "204e16eab9907bf323f80875a7dcb0bed6b3ef459bf0496d91311a2e820b3ff9"
     },
-    "hub/plugin-rulebook-hub/global/security-no-secrets.md": {
+    "hub/plugin-site-rulebook-hub/global/security-no-secrets.md": {
       "source": "rules/global/security-no-secrets.md",
       "sha256": "02e12b2aac3d95c862d5b896b02be82c7135355bf2fa772eae8c65bdb6909526"
     },
-    "hub/plugin-rulebook-hub/stacks/helms-console-ui.md": {
+    "hub/plugin-site-rulebook-hub/stacks/helms-console-ui.md": {
       "source": "rules/stacks/helms-console-ui.md",
-      "sha256": "c0299fea9017d2f4e3f03e63c4d4958043b125afc1cabc142b2a3b10478d70a8"
+      "sha256": "a422a97976ab0c9c936a2bec422141ad5a09f320a92266b6143250136d0ca178"
     },
-    "hub/plugin-rulebook-hub/stacks/plugin-authoring.md": {
+    "hub/plugin-site-rulebook-hub/stacks/plugin-authoring.md": {
       "source": "rules/stacks/plugin-authoring.md",
       "sha256": "2b86d9181680365352b8a188771385461aed77656254d955ebb892d10598b494"
     },
-    "hub/plugin-rulebook-hub/stacks/react-vite-plugin-site.md": {
+    "hub/plugin-site-rulebook-hub/stacks/react-vite-plugin-site.md": {
       "source": "rules/stacks/react-vite-plugin-site.md",
-      "sha256": "5b5763131d7ef4b00bf2d4e760530145bf4ef1d3daea4a003a3941733f733ccb"
+      "sha256": "ed6b65ddfc07b1253832f3fe0777c866100d6d3b8204d216448a5ba52ed8d191"
     },
-    "hub/plugin-rulebook-hub/workflows/cloudflare-static-deploy.md": {
+    "hub/plugin-site-rulebook-hub/workflows/cloudflare-static-deploy.md": {
       "source": "rules/workflows/cloudflare-static-deploy.md",
       "sha256": "401360a779d8f85ee93f291fd41275a43726418309cbd9bd728eb51c28dea0a6"
     },
-    "hub/plugin-rulebook-hub/workflows/git-branching.md": {
+    "hub/plugin-site-rulebook-hub/workflows/git-branching.md": {
       "source": "rules/workflows/git-branching.md",
       "sha256": "3c7fc994bc8e0f63c08231a9ff4beb294cd8dd7e453380a5bca3c58692076e74"
     },
-    "hub/plugin-rulebook-hub/workflows/marketplace-vendoring.md": {
+    "hub/plugin-site-rulebook-hub/workflows/marketplace-vendoring.md": {
       "source": "rules/workflows/marketplace-vendoring.md",
       "sha256": "b2e7fe04a71f693c75ab9d1b2a1d7de825226a890e4d1cd432cfc6e51115e5a5"
     },
-    "hub/plugin-rulebook-hub/workflows/okf-documentation.md": {
+    "hub/plugin-site-rulebook-hub/workflows/okf-documentation.md": {
       "source": "rules/workflows/okf-documentation.md",
       "sha256": "3b07a18b8575d06955eecc82ceea8bf71a8cecbe12d7d2173deaa69602b1ed49"
     },
-    "hub/plugin-rulebook-hub/workflows/release-and-versioning.md": {
+    "hub/plugin-site-rulebook-hub/workflows/pre-commit-docs-sync.md": {
+      "source": "rules/workflows/pre-commit-docs-sync.md",
+      "sha256": "434b17e1e0339ef6e49085af67db6cb4574affc4032e608c3bf3603740855e5d"
+    },
+    "hub/plugin-site-rulebook-hub/workflows/release-and-versioning.md": {
       "source": "rules/workflows/release-and-versioning.md",
       "sha256": "694fabb0a98cbc218e0dcc913a6d8fce6d5b60cd705d14dac63e5dfce85a952f"
     },
-    "hub/plugin-rulebook-hub/workflows/rulebook-sync-ci.md": {
+    "hub/plugin-site-rulebook-hub/workflows/rulebook-sync-ci.md": {
       "source": "rules/workflows/rulebook-sync-ci.md",
-      "sha256": "ac07c43a78371d7b3da78d371425125438d059b61a2a9afb642add3fbd6d8823"
+      "sha256": "10ed88dfd5b40149d305dea5e4ab0828c4b73f46f4f3f3f6a60607962fa03c57"
     }
   }
 }

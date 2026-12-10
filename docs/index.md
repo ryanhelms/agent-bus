@@ -6,16 +6,20 @@ okf_version: "0.2"
 
 ## Guides
 
-- [Getting Started](getting-started/index.md) — Overview of the single-binary Go transport, NATS JetStream backbone, and multi-harness plugin
+- [Getting Started](getting-started/index.md) — Overview of the v2.3.1 single-binary Go transport, 5 deployment topologies, multi-harness plugin, and documentation map
 
-## Backbone & Deployment
+## Backbone & Operations
 
-- [NATS JetStream Backbone](backbone/index.md) — Local and shared JetStream broker deployment, ACL grants, and Backbone Extensions
+- [NATS JetStream Backbone & Operations](backbone/index.md) — Embedded and external TLS JetStream brokers, OS service lifecycle, secret blocking, signed updates, ACL grants, and Backbone Extensions
 
-## Protocol & Identity
+## Protocol, Wire Format & Identity
 
-- [Session Identity & Signed Protocol](protocol/index.md) — Session naming, collision policies, signed protocol bundles, route switching, and storage ACLs
+- [Session Identity, Wire v2 & Signed Protocol](protocol/index.md) — Human operator vs AI agent identity, viewing presence, typed Protobuf v2 wire framing, signed protocol bundles, route/codec switching, and storage ACLs
 
 ## Architecture & Extensibility
 
-- [Architecture & Extending](architecture/index.md) — Three-tier pluggability, out-of-process extensions, signed webhooks, interceptors, and Go v2 runtime architecture
+- [Architecture & Extending](architecture/index.md) — Go v2.3 runtime package layout, thin multi-harness plugin, three-tier pluggability, out-of-process JSON-RPC sidecars, signed webhooks, and interceptors
+
+## Reference
+
+- [CLI, MCP & Slash Commands Reference](reference/index.md) — Complete v2.3.1 CLI subcommands, exit codes, 71 in-process MCP tools, subscribable resources, URI templates, slash commands, and environment variables

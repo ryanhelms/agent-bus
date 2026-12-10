@@ -1,67 +1,79 @@
 ---
 type: Architecture
 title: Go v2 Runtime Architecture
-description: Single-binary Go module boundaries, pure-Go cryptography and TLS parity, thin marketplace plugin layout, and phased verification gates.
+description: Single-binary Go v2.3 module boundaries, pure-Go crypto and TLS, typed Protobuf v2 wire framing, thin multi-harness plugin layout, and CI verification gates.
 status: stable
-tags: [architecture, go, runtime, crypto, rfc]
+tags: [architecture, go, runtime, crypto, protobuf, mcp, plugin, v2.3]
 generated:
-  by: plugin-forge/0.4.0
-  at: "2026-12-10T21:20:00Z"
+  by: antigravity/2.3.0
+  at: "2026-12-10T22:35:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# Agent Bus v2.0.0 Go Runtime Architecture & Implementation Plan
+# Agent Bus Go v2 Runtime Architecture (`v2.3.1`)
 
-This document specifies the Go module, package boundaries, concurrency/state invariants, and phased delivery plan for converting `agent-bus` from Node.js v1.4.0 into a single static Go binary with 100% wire and cryptographic parity.
+`agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/`. It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`71` tools + `2` subscribable resources + `4` resource templates), signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
 
-## 1. Core Invariants
+## 1. Core Architectural Invariants
 
-1. **Transport-only boundary**: `agent-bus` transports envelopes, enforces signed protocols, manages room membership, and hosts backbone extensions. It never tracks tasks, schedules work, or embeds external tracker API clients.
-2. **NATS JetStream canonical backbone**: `ABUS_<namespace>` is the authoritative event log; `ABNONCE_<namespace>` guards replay nonces; JetStream KV buckets back identity directory (`AGENT_BUS_IDENTITIES`), signed protocol history (`TEAM_PROTOCOL` / `AGENT_BUS_PROTOCOL`), and mailboxes (`<bucket>_<sha256[:32]>`, `<bucket>_RECORDS`).
-3. **Fallback & compatibility**: Standalone `routes: ["local"]` filesystem mailboxes and `routes: ["slack"]` configs remain 100% compatible with v1.4.0 on-disk and wire formats.
-4. **Pure Go crypto & TLS**: Zero runtime dependencies on `node`, `bash`, or `openssl`. Ed25519, X25519 (`crypto/ecdh`), HKDF-SHA256 (`crypto/hkdf`), AES-256-GCM (`crypto/cipher`), X.509/TLS (`crypto/x509`, `crypto/ecdsa`), and NKeys Curve (`xkv1` / XSalsa20-Poly1305) execute natively in Go.
-5. **Canonical JSON parity**: `internal/canonical` uses a recursive serializer with HTML escaping disabled (`<`, `>`, `&` preserved literally, matching ECMAScript `JSON.stringify`), sorted UTF-16/lexicographic keys, compact framing, and strict rejection of non-JSON values.
+1. **Transport-only boundary:** `agent-bus` transports envelopes, enforces signed protocols, manages room membership and Claim Check `refs[]`, queues `RecordSink` items, and hosts Backbone Extensions. It never tracks tasks, calls external ticket tracker APIs, or schedules agent work.
+2. **NATS JetStream canonical backbone:** `ABUS_<namespace>` is the authoritative event journal; `ABNONCE_<namespace>` guards one-time replay nonces; JetStream KV buckets back the session identity directory (`AGENT_BUS_IDENTITIES`), signed protocol history (`AGENT_BUS_PROTOCOL` / `TEAM_PROTOCOL`), per-agent mailboxes (`<base>_<sha256[:32]>`), and shared records (`<base>_RECORDS`).
+3. **Dual-codec wire compatibility:** `internal/wire` supports both JSON v1 (`application/json`) and zero-reflection Protobuf v2 (`application/x-agent-bus-v2+protobuf` + `AB2\x00` prefix) with verify-before-parse `SignedFrame` and binary `SealedFrame` — see [Typed Protobuf v2 Wire Protocol](../protocol/wire-protocol-v2.md).
+4. **Offline & legacy fallback:** Standalone `routes: ["local"]` filesystem mailboxes and `routes: ["slack"]` configurations remain fully compatible with v1.4.0 on-disk and wire formats.
+5. **Pure-Go cryptography & TLS:** Zero runtime dependencies on `node`, `bash`, or `openssl` inside the binary. Ed25519, X25519 (`crypto/ecdh`), HKDF-SHA256 (`crypto/hkdf`), AES-256-GCM (`crypto/cipher`), X.509/TLS (`crypto/x509`, ECDSA P-256), and NKeys Curve (`xkv1` / XSalsa20-Poly1305) execute natively in Go.
+6. **Canonical JSON parity:** `internal/canonical` serializes deterministic JSON with HTML escaping disabled (`<`, `>`, `&` preserved literally to match ECMAScript `JSON.stringify`), sorted keys, compact framing, and strict rejection of unsafe keys (`__proto__`, `constructor`, `prototype`).
 
 ## 2. Go Module & Package Layout (`github.com/ryanhelms/agent-bus`)
 
-| Package | GoF / EIP Role | Responsibility |
-|---|---|---|
-| `cmd/agent-bus` | Entrypoint | CLI dispatch, exit codes (`0`/`1`/`2`/`3`/`4`), output secret scrubbing |
-| `internal/errors` | Error Taxonomy | `BusError` catalog matching `lib/errors.mjs` (`category`, `retryable`, `cliExit`, `mcpCode`) |
-| `internal/canonical` | Canonicalizer | Deterministic strict/non-strict JSON bytes, `DropUnsafeKeys`, `DeepMerge` |
-| `internal/crypto` | Crypto Primitives | Ed25519 domain signatures, X25519+HKDF-SHA256+AES-256-GCM grant seal/open, 8-word fingerprints, NKeys Curve `xkv1` |
-| `internal/secrets` | Guard / Scrubber | Secret ruleset (RE2-safe equivalents matching all 16 rules), process secret registry, `Scan`, `ScrubText`, `RedactDeep` |
-| `internal/envelope` | Envelope Wrapper | Envelope schema, `CreateEnvelope`, `Validate`, `ValidateRefs`, `DefaultThread`, `ToText`/`ParseText`, machine lines, person parser |
-| `internal/config` | Config Decorator | Layered trusted config + profiles + untrusted `.agent-bus.json` allowlist + trusted `update` policy |
-| `internal/events` | Observer | `BusEventBus` (`runtime`, `protocol`, `security` tiers) with secret scrubbing and pattern matching |
-| `internal/interceptors` | Chain of Responsibility | Named-slot `InterceptorPipeline` (immutable core slots, bypass/swallow guards) |
-| `internal/identity` | Strategy + Directory | Harness adapters, 4 collision policies (`separate`/`shared`/`ask`/`name`), `FileDirectory` + `NatsDirectory`, `--meta`, leased ACK claims |
-| `internal/protocol` | Control Bus | Bundle schema/enforcement, Markdown/YAML/Confluence codec, signed append-only chain, anti-rewind anchor, delivery receipts |
-| `internal/state` | Memento + Competing Consumers | `FileState` + `MailLog` + `Outbox`, `KVState` + `KVRows` (`$JS.API.STREAM.INFO` key listing), `RecordSink` + `KVRecordSink` |
-| `internal/natsutil` | NATS & Grants | `OpenNats`/`OpenJetStream`, connection pool, `Subjects`, `AgentToken`, least-privilege ACL grant builder & broker config renderer |
-| `internal/adapters` | Channel Adapters | `Adapter` interface + `LocalAdapter`, `NatsAdapter` (`nc.RTT()`, Curve sealed RPCs, `protocol_barrier`), `SlackAdapter`, `FakeAdapter` |
-| `internal/authority` | Authority Service | `Authority` & `ServeNatsAuthority` (`ABUS_<ns>`, `ABNONCE_<ns>`, session auth, room/post/barrier RPCs, stream provisioning) |
-| `internal/router` | Facade | `Router` coordinating `RegistryPolicy`, `DeliveryCoordinator`, `InboundPipeline`, `RoomManager`, `NotificationCoordinator` |
-| `internal/enroll` | Claim Check +tx | `FileStore`/`KeychainStore`/`EnvStore`, `Enroller`, `EnrollBlob` v2, standing `AutoState` rules |
-| `internal/extensions` | Messaging Bridge / Wire Tap | `ExtensionHost` (pipeline, DLQ, circuit breaker, checkpoints `File`/`Memory`/`KV`), `Slack`, `Wiretap`, `Webhook`, `Subprocess`, `Fake` |
-| `internal/tlsutil` | Pure-Go PKI | Private CA + server cert/key generation (`crypto/x509` + ECDSA P256), SANs, permission enforcement |
-| `internal/service` | Lifecycle Facade | Embedded `nats-server/v2` JetStream + Authority + `ExtensionHost` + `--external-nats`, trusted profile & `service.json`, `kardianos/service` |
-| `internal/updater` | Signed Auto-Update | GitHub Releases manifest/checksum/Ed25519 verifier, staged extract, preflight, atomic swap, graceful drain, 15s health check + rollback |
-| `internal/mcp` | In-Process MCP | JSON-RPC 2.0 stdio server, `ToolRegistry`, `ResourceRegistry` (templates + subscribable `protocol/active` and `inbox/unread`), `service_status`/`update_status` |
-| `internal/cli` | Command Registry | Declarative `CommandRegistry`, exact `parseArgs` semantics, all v1.4.0 subcommands + `service` + `update` |
+| Package | Architectural Role | Responsibility |
+| --- | --- | --- |
+| `cmd/agent-bus` | Entrypoint | Wires `cli.Run` with `service`, `setup`, and `updater` handlers and returns POSIX exit codes (`0`/`1`/`2`/`3`/`4`). |
+| `internal/version` | Release Metadata | `Version` (`2.3.1`), `WireVersion` (`1.4.0`), `WireVersions` (`["1.4.0", "2.0.0"]`), `DefaultWireCodec` (`auto`), `SenderTag`, and `--version --json` descriptor. |
+| `internal/errors` | Error Taxonomy | Canonical `BusError` catalog (`category`, `retryable`, `cliExit`, `mcpCode`) aligned with `lib/errors.mjs`. |
+| `internal/canonical` | Canonicalizer | Deterministic canonical JSON bytes, `DecodeRaw`, `DropUnsafeKeys`, `DeepMerge`. |
+| `internal/crypto` | Crypto Primitives | Ed25519 domain signatures, X25519+HKDF-SHA256+AES-256-GCM grant seal/open, 8-word fingerprints, NKeys Curve `xkv1`. |
+| `internal/secrets` | Guard & Scrubber | 16 RE2-safe secret patterns, 2,048-entry LRU process secret registry, `Scan`, `ScanFields`, `ScrubText`, `RedactDeep`. |
+| `internal/markers` | Marker Taxonomy | Default markers, gate/urgent/receipt/record marker sets, and inbox prioritization categories (`Control > Actionable > Info`). |
+| `internal/envelope` | Envelope Domain | Envelope schema, `CreateEnvelope`, `Validate`, `ValidateRefs`, `DefaultThread`, machine-line header parser, person interjection parser. |
+| `internal/gen/agentbus/v2` | Protobuf Codegen | Generated `vtprotobuf` types from `proto/agentbus/v2/{envelope,backbone,protocol,rpc}.proto`. |
+| `internal/wire` | Wire Strategy | `Codec` interface (`JSONv1Codec`, `ProtobufV2Codec`), `MagicV2` (`AB2\x00`), `Detect`/`Negotiate`, `SignedFrame` verify-before-parse, `SealedFrame`. |
+| `internal/config` | Layered Config | Built-in defaults, adjacent `registry.json`, user config, symlink-safe named profiles, untrusted `.agent-bus.json` allowlist, `operator` persistence (`0600`), trusted `update` policy. |
+| `internal/events` | Observer | `BusEventBus` (`runtime`, `protocol`, `security` tiers) with secret scrubbing and topic glob matching. |
+| `internal/interceptors` | Chain of Responsibility | Named-slot `InterceptorPipeline` enforcing immutable `core_*` stages and blocking silent bypasses or swallowed security errors. |
+| `internal/identity` | Strategy + Directory | Harness adapters (`claude`, `codex`, `antigravity`, slug hosts), 4 collision policies (`separate`/`shared`/`ask`/`name`), `FileDirectory` + single-scan `NatsDirectory`, advisory `--meta`, leased ACK claims, and `operator.go` (`actor_kind`, signed supervising `operator`, git inference, viewing presence). |
+| `internal/protocol` | Control Bus | Bundle validation/enforcement, Markdown & Confluence compilers/exporters, signed append-only chain, anti-rewind anchor, delivery receipts, route & `wire_codec` switching. |
+| `internal/state` | State & Competing Consumers | `FileState` + `MailLog` + `Outbox`, `KVState` + `NatsKVRows` (`$JS.API.STREAM.INFO` key listing + 16-worker bounded `FetchKVValues`), `RecordSink` + `KVRecordSink`, retention compaction. |
+| `internal/natsutil` | NATS & Grants | `OpenNats`/`OpenJetStream`, connection pooling, `Subjects`, hex `AgentToken`, least-privilege ACL builders (`MessagingGrants`, `AuthorityGrants`, `MailboxGrants`, `DirectoryGrants`, `ProtocolPublisherGrants`, `ProtocolReaderGrants`, `ExtensionGrants`). |
+| `internal/adapters` | Channel Adapters | `Adapter` interface + `LocalAdapter`, `NatsAdapter` (dual-codec RPCs, Curve sealed replies, `protocol_barrier`), `SlackAdapter`, `FakeAdapter`. |
+| `internal/authority` | Messaging Authority | `Authority` serving `ABUS_<ns>` and `ABNONCE_<ns>`, session auth verification, dual-codec RPC dispatch, room/post/barrier ordering, stream provisioning. |
+| `internal/router` | Router Facade | Coordinates outbound/inbound pipelines (blocking secrets in `subject`/`body`/`refs[]`), `RoomManager` (blocking secrets in room `purpose`/`subject`/`refs[]`, `Viewers()`), `kind: "person"` directory verification, and `NotificationCoordinator`. |
+| `internal/enroll` | Out-of-Band Enrollment | `FileStore`/`KeychainStore`/`EnvStore`, `Enroller`, `EnrollBlob` v2 (X25519 + Ed25519), standing `AutoState` rules, `enroll exec`. |
+| `internal/extensions` | Backbone Extensions | `ExtensionHost` (ordered pipeline, circuit breaker, DLQ, checkpoints), `Wiretap` (`json`/`protobuf`), `Slack`, `Webhook` (HMAC-SHA-256), `Subprocess` (SHA-256 pinned NDJSON JSON-RPC 2.0), `Fake`. |
+| `internal/tlsutil` | Pure-Go PKI | Private CA + ECDSA P-256 server cert/key generation, SAN validation, `0600` permission enforcement. |
+| `internal/bus` | Runtime Assembly | `bus.Open` context assembly, `BuildStatus`, `RunDoctor` + Linux `/proc/<pid>/stat` zombie detection, `WatchInbox` (with lease heartbeat), `Outstanding` requests, `ExtensionSummary`. |
+| `internal/service` | Service & Setup Facade | Embedded `nats-server/v2` + Authority + `ExtensionHost`, `kardianos/service` + detached daemon fallback with preserved fallback ports, Linux zombie PID detection, profile CA/auth isolation (`WriteTrustedProfile`), idempotent `setup`. |
+| `internal/updater` | Signed Auto-Update | GitHub Releases manifest/checksum/Ed25519 verifier, ETag caching, CI/container auto-disable, preflight `--version --json`, graceful drain, atomic swap, 15s health check + rollback. |
+| `internal/mcp` | In-Process MCP Server | JSON-RPC 2.0 stdio server exposing 71 tools (`tools.go`, `tools_ops.go`), 2 subscribable push resources, and 4 parameterized URI templates (`resources.go`) with background lease renewal. |
+| `internal/cli` | CLI Command Registry | Declarative GNU flag parser (`parse.go`), secret-scrubbed JSON/human output, and all subcommands (`commands_*.go`). |
 
 ## 3. Thin Text-Only Marketplace Plugin (`plugins/agent-bus/`)
 
-- Contains solely auditable text manifests, docs, commands, skills, and thin launcher/hook scripts (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.mcp.json`, `commands/bus*.md`, `hooks/`, `skills/agent-bus/SKILL.md`).
-- Zero compiled binaries in git.
-- `.mcp.json` locates the `agent-bus` binary exclusively from trusted user/system directories (never workspace `.`), verifies semver/`wire_version` compatibility via `agent-bus --version --json`, and execs `agent-bus mcp`.
+The shipped v2 plugin lives at `plugins/agent-bus/` (while legacy Node v1.4.0 compatibility files stay at the repo root and are hashed by `scripts/build-mcp-manifest.mjs --check`):
 
-## 4. Phased Delivery Verification Gates
+- **Zero binaries in git:** Contains exclusively auditable manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.antigravity-plugin/plugin.json`, `plugin.json`, `.mcp.json`, `mcp_config.json`, `hooks.json`, `hooks/claude.json`, `hooks/codex.json`), skill instructions (`skills/agent-bus/SKILL.md`), 9 slash commands (`commands/bus*.md`), and thin Node launcher/hook scripts (`scripts/mcp-launch.mjs`, `scripts/bootstrap.mjs`, `scripts/locate-binary.mjs`, `scripts/detect-state.mjs`, `hooks/session-start.mjs`, `hooks/pre-compact.mjs`).
+- **Trusted binary resolution:** `locate-binary.mjs` resolves `agent-bus` strictly from trusted user/system paths (never workspace `.`), verifies semver and wire compatibility via `agent-bus --version --json`, and hands off stdio directly to `agent-bus mcp`.
+- **Bootstrap Mode -> Live Hot-Upgrade:** When first-run auto-setup is skipped (`AGENT_BUS_NO_AUTO_SETUP=1` / CI) or offline, `mcp-launch.mjs` stays alive in Bootstrap Mode exposing `setup_status` and `setup_install`, hot-upgrading in place to the live Go MCP server without restarting the harness.
+- **Codex & multi-harness env passthrough:** `plugins/agent-bus/.mcp.json` declares `env_vars` covering `AGENT_BUS_NATS_*`, `AGENT_BUS_CA_FILE`, `AGENT_BUS_CONFIG`, `AGENT_BUS_ROOT`, `AGENT_BUS_PROFILE`, `AGENT_BUS_AGENT`, `AGENT_BUS_HOST`, `AGENT_BUS_SESSION_ID`, `AGENT_BUS_ACTOR_KIND`, `AGENT_BUS_OPERATOR_*`, `AGENT_BUS_PRESENCE`, `AGENT_BUS_VIEWING_ROOM`, `AGENT_BUS_WIRE_CODEC`, `AGENT_BUS_PLUGIN_ROOT`, `AGENT_BUS_BIN`, `AGENT_BUS_AUTO_SETUP`, `AGENT_BUS_SETUP_MODE`, and `SLACK_*`.
 
-1. **Phase 0**: Export deterministic golden conformance vectors from Node v1.4.0 (`testdata/golden-v1.4.0/*.json`) + verify via `test/golden-vectors.test.mjs` and `npm test`.
-2. **Phase 1**: Implement Go core CLI, adapters, crypto, router, authority client, and in-process MCP; pass 100% golden conformance vectors, `go test -race ./...`, and Node v1.4.0 live interop tests.
-3. **Phase 2**: Implement embedded NATS JetStream, Authority, ExtensionHost, pure-Go TLS, and OS-agnostic `agent-bus service` (`install|start|stop|restart|status|logs|uninstall|run`).
-4. **Phase 3**: Implement GoReleaser `.goreleaser.yml`, multi-arch OCI `Dockerfile`, signed updater (`update check|apply`) with fail-closed/drain/rollback tests, and thin marketplace plugin (`plugins/agent-bus/`).
-5. **Phase 4**: Wire `agent-bus-stadium` to the Go binary/OCI image and thin plugin, boot the 5-agent multi-harness swarm (`alpha`, `beta`, `gamma`, `delta`, `epsilon`) + `ui-bridge`, implement a bounded feature plan in `app/`, and pass `app/` unit tests, `npm run verify:logs`, and `npm run verify:ui`.
+## 4. CI Verification Gates
 
-See also [Extending Agent Bus](extending.md) and [Agent Bus Overview](../getting-started/overview.md).
+Every pull request and push to `main` passes these automated checks (`.github/workflows/ci.yml` and `.github/workflows/deploy-site.yml`):
+
+1. **Legacy MCP manifest integrity:** `node scripts/build-mcp-manifest.mjs --check` (verifies root `package.json` and legacy runtime digests).
+2. **Golden conformance vectors:** `node scripts/export-golden-vectors.mjs --check` guarantees Go and Node produce byte-identical canonical JSON, signatures, envelopes, and grants.
+3. **Protobuf lint & TS codegen:** `buf lint` against `proto/agentbus/v2/*.proto` and `node scripts/generate-ts-proto.mjs --check`.
+4. **Full Node + Go race test suites against live `nats-server`:** `AGENT_BUS_NATS_SERVER=$(which nats-server) npm test` and `AGENT_BUS_NATS_SERVER=$(which nats-server) go test -race -count=1 ./...`.
+5. **Strict multi-plugin validation:** `claude plugin validate --strict` on both the staged legacy root output (`vendor.json`) and `plugins/agent-bus`.
+6. **Documentation & rulebook CI gates:** `validate-deploy-config.mjs` (OKF 0.2 conformance + loose-doc hygiene), `.rules/sync.mjs --check`, and Vite static build verification of `agent-bus.helms.ai`.
+
+See also [Agent Bus Overview](../getting-started/overview.md), [Typed Protobuf v2 Wire Protocol](../protocol/wire-protocol-v2.md), [Service Lifecycle, Setup & Security](../backbone/service-and-security.md), [Extending Agent Bus](extending.md), and [CLI, MCP & Slash Commands Reference](../reference/cli-and-mcp.md).

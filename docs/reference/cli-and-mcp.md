@@ -1,0 +1,165 @@
+---
+type: Reference
+title: CLI, MCP & Slash Commands Reference
+description: Complete v2.3.1 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 71 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+status: stable
+tags: [reference, cli, mcp, tools, resources, commands, env, v2.3]
+generated:
+  by: antigravity/2.3.0
+  at: "2026-12-10T22:35:00Z"
+stale_after: "2027-06-10T00:00:00Z"
+---
+
+# CLI, MCP & Slash Commands Reference (`v2.3.1`)
+
+Every operation in `agent-bus` is implemented natively in the single Go binary (`cmd/agent-bus`) and exposed across the **CLI**, the **in-process stdio MCP server** (`agent-bus mcp`), and the **9 harness slash commands** shipped in `plugins/agent-bus/commands/`.
+
+## 1. Global CLI Flags & POSIX Exit Codes
+
+```sh
+agent-bus [--profile NAME] [--config PATH] [--scope exact|ancestors|global] \
+  [--agent ID] [--host SLUG] [--session ID] [--json] <command> [args...]
+```
+
+Common session & operator overrides accepted across bus commands:
+
+- `--profile NAME` — load trusted profile `<configDir>/profiles/<NAME>.json`
+- `--config PATH` — override trusted user config path
+- `--agent ID`, `--host SLUG`, `--session ID`, `--title TEXT` — explicit session coordinates
+- `--as-operator` / `--actor-kind agent|operator` — act as a human operator or AI agent (`v2.3.0+`)
+- `--operator-handle SLUG`, `--operator-name TEXT`, `--operator-email EMAIL` — explicit operator override
+- `--presence active|viewing`, `--viewing-room ROOM`, `--clear-viewing` — live viewing presence flags
+- `--meta K=V` (repeatable), `--no-meta`, `--clear-meta` — bounded advisory session metadata
+- `--json` — structured, secret-redacted JSON output on stdout (errors as JSON on stderr)
+- `--version` / `-v`, `--help` / `-h`
+
+### Canonical Exit Codes (`internal/errors/errors.go`)
+
+| Exit Code | Constant | Meaning |
+| --- | --- | --- |
+| `0` | `ExitOK` | Success |
+| `1` | `ExitError` | General failure (auth, policy, secret detected, protocol, network, internal) |
+| `2` | `ExitUsage` | Invalid CLI syntax, missing required flags, or invalid arguments |
+| `3` | `ExitTimeout` | `wait`, `watch --once/--timeout`, or `enroll accept --timeout` returned without matching items |
+| `4` | `ExitPartial` | Partial success across multi-route delivery, `retry-acks`, `timeouts`, or `extension dlq replay` |
+
+---
+
+## 2. CLI Subcommand Reference
+
+### Core Messaging
+
+| Command | Key Flags / Arguments |
+| --- | --- |
+| `send` | `<to> <marker> <subject> [body...]` (or `--to`, `--marker`, `--subject`, `--body`, `--body-file -\|PATH`), `--room`, `--thread`, `--needs none\|ack\|answer`, `--reply-to`, `--ref URI` (repeatable), `--ttl 30m`, `--record`/`--no-record`, `--submission-id`, `--fields JSON` / `--field K=V`, machine header flags (`--key`, `--state`, `--pr`, `--head`/`--commit`, `--asof`, `--re`, `--ref-id`/`--jira`, `--turn`) |
+| `reply` | `<message-id> <body...\|--body TEXT\|--body-file>` `[--marker M] [--needs ...] [--keep] [--submission-id ID]` |
+| `inbox` | `[--thread T] [--room R] [--marker M,...] [--needs ...] [--info-only] [--metadata-only] [--all\|--include-handled] [--peek] [--limit N]` |
+| `ack` | `[<id>...] [--all] [--info-only] [--marker M,...] [--needs ...] [--thread T] [--room R] [--no-reply]` |
+| `wait` | `[--timeout SEC] [--room R] [--thread T] [--marker M,...] [--needs ...] [--include-handled] [--auto-receipt] [--as-operator]` |
+| `watch` | `[--room R] [--thread T] [--marker M,...] [--interval MS] [--timeout SEC] [--once] [--auto-receipt] [--as-operator] [--json]` |
+| `threads` | List conversations with total and unhandled counts |
+| `requests` | List outstanding replies to requests sent by this identity |
+| `timeouts` | `[--post]` — list expired `needs=answer` requests and optionally post `TIMEOUT` once |
+| `retry` | `<submission-id>` — retry failed routes for a durable outbox submission |
+| `retry-acks` | Flush pending failed ACK replies queued for retry |
+
+### Rooms, Records & Identity
+
+| Command | Subcommands & Key Flags |
+| --- | --- |
+| `room` | `list [--state open\|archived] [--idle]`, `show <room>`, `create <name> [--purpose T] [--subject S] [--private\|--public] [--ref URI]... [--invite a,b]`, `update <name> [--purpose T] [--subject S] [--ref URI]... [--clear-refs]`, `invite <room> <agent...>`, `join <room>`, `leave <room>`, `members <room>`, `viewers <room>`, `archive <room>`, `sync [room]` |
+| `records` | `list [--state pending\|claimed\|done\|failed]`, `get <id>`, `next`, `claim [--limit N]`, `done <id> [--lease TOKEN] [--ref URI] [--meta-json JSON]`, `fail <id> [--reason T] [--lease TOKEN]`, `skip <id> [--reason T] [--lease TOKEN]` |
+| `identity` | `list [--kind agent\|operator] [--operator HANDLE] [--viewing-room ROOM] [--repo SLUG] [--host HOST] [--meta K=V] [--active]`, `show` (aliases: `status`, `ensure`), `lookup <name>`, `rename <name>`, `join <name>`, `takeover`, `clear-meta`, `export-binding <abs-path>`, `set-operator [--from-git] [--name N] [--handle H] [--email E] [--share-email] [--clear-email] [--clear] [--non-interactive]`, `presence [--as-operator] [--presence active\|viewing] [--viewing-room ROOM \| --clear-viewing]` |
+
+### Protocol, Enrollment, Extensions & NATS
+
+| Command | Subcommands & Key Flags |
+| --- | --- |
+| `protocol` | `show`, `reload`, `versions`, `export [--source markdown\|confluence]`, `init`, `status [--agents]`, `compile --title T --markdown FILE\|- [--source markdown\|confluence] [--url URL] [--page-id ID] [--page-version N] [--id SLUG] [--out FILE]`, `validate --in FILE\|-`, `publish --in FILE\|- [--expected REV]`, `switch <route...> \| --clear \| --wire protobuf-v2\|json-v1\|auto \| --clear-wire`, `rollback <rev> [--expected REV]`, `resume [--expected REV]` |
+| `enroll` | `key`, `request [--to A] [--adapters a,b] [--out FILE\|-] [--post] [--replace] [--approver-key HEX]`, `pending`, `approve <words> [--in FILE\|-] [--out FILE\|-] [--adapters a,b] [--role R] [--may-send ...]`, `approve --auto --in FILE\|- --authenticated-as <src>:<id> [--where W]`, `accept [--in FILE\|-] [--timeout SEC] [--approver-key HEX]`, `revoke <agent>`, `auto-status`, `auto --pause\|--resume`, `auto-release <agent>`, `auto-rule-template <agent> --identity <src>:<id> --adapters a,b`, `exec -- <cmd...>` |
+| `extension` | `list [name]`, `status [name]`, `health [name]`, `run [name] [--once] [--timeout SEC]`, `pause <name\|ALL>`, `resume <name\|ALL>`, `dlq list [name]`, `dlq replay <name> [id]`, `dlq purge <name>` |
+| `nats` | `serve [adapter] [--namespace NS]`, `provision [--namespace NS]`, `provision-mailbox <agent>` |
+
+### Operations, Setup, Service & Updates
+
+| Command | Subcommands & Key Flags |
+| --- | --- |
+| `mcp` | Run in-process JSON-RPC 2.0 MCP server on stdio (`[--profile NAME] [--config PATH] [--agent ID]`) |
+| `setup` | `[--mode auto\|service\|local\|external] [--external-nats URL] [--host H] [--port P] [--namespace NS] [--ca-file PATH] [--token-env VAR \| --user-env VAR --password-env VAR \| --creds-file PATH] [--wire-codec auto\|protobuf-v2\|json-v1] [--no-tls] [--operator-from-git] [--operator-name N] [--operator-handle H] [--operator-email E] [--share-email] [--non-interactive]` |
+| `init` | Initialize minimal local config (`[--agent ID] [--root DIR] [--force]`) |
+| `status` | Live identity (resolved automatically even when `AGENT_BUS_AGENT` is unset in `v2.3.1+`), routes, adapters, extensions, rooms, records, and service summary |
+| `doctor` | `[--offline] [--read]` — read-only health & preflight diagnostics |
+| `config` | `explain [--profile NAME] [--scope exact\|ancestors\|global]` — effective config, provenance, and `project_ignored` |
+| `pause` / `resume` | `<adapter\|ALL> [--reason TEXT]` — session-scoped transport adapter kill switch (supports `ALL` across CLI & MCP in `v2.3.1+`) |
+| `compact` | `[--older-than DAYS \| --days DAYS] [--dry-run]` — prune expired local retention history |
+| `service` | `install`, `start`, `stop`, `restart`, `status`, `logs [--lines N] [--follow]`, `uninstall`, `run [--foreground]` |
+| `update` | `status`, `check`, `apply [--stage-only] [--force]` |
+| `version` | Print binary version, wire versions (`["1.4.0", "2.0.0"]`), and default wire codec |
+
+---
+
+## 3. In-Process MCP Server Surface (`agent-bus mcp`)
+
+### Subscribable Push Resources
+
+| URI | Behavior |
+| --- | --- |
+| `agent-bus://protocol/active` | Active verified protocol revision, rules, and instructions; emits `notifications/resources/updated` on activation and maintains session lease heartbeats. |
+| `agent-bus://inbox/unread` | Prioritized unread inbox metadata (`Control > Actionable > Info`, non-consuming peek); pushes notifications on message arrival and renews session leases automatically. |
+
+### Parameterized Read-Only Resource Templates
+
+| URI Template | Description |
+| --- | --- |
+| `agent-bus://status` | Live identity, routes, adapters, extensions, rooms, records, and service summary. |
+| `agent-bus://rooms/{name}` | Tracked room metadata, Claim Check `refs[]`, active `viewers[]`, and adapter bindings. |
+| `agent-bus://threads/{thread}` | Metadata-only unread messages for one conversation thread (non-consuming peek). |
+| `agent-bus://extensions/{name}` | Mode, capabilities, pause state, sequence checkpoint, and DLQ count for one extension. |
+
+### Complete Live MCP Tool Catalog (71 Tools)
+
+| Category | Tools (`internal/mcp/tools.go` & `tools_ops.go`) |
+| --- | --- |
+| **Identity & Operator (8)** | `identity_ensure`, `identity_set_operator`, `identity_set_presence`, `identity_list`, `identity_lookup`, `identity_rename`, `identity_join`, `identity_takeover` |
+| **Messaging & Delivery (13)** | `send`, `reply`, `inbox`, `ack`, `wait` (120s max/call with auto lease renewal), `requests`, `threads`, `timeouts`, `retry`, `retry_acks`, `compact` (`apply: false` dry-run default), `adapter_pause` (adapter or `ALL`, session-scoped), `adapter_resume` (adapter or `ALL`, session-scoped) |
+| **Rooms (11)** | `room_list`, `room_create`, `room_show`, `room_update`, `room_invite`, `room_join`, `room_members`, `room_viewers`, `room_leave`, `room_archive`, `room_sync` |
+| **Records (1)** | `records` (`action`: `list` \| `next` \| `claim` \| `show` \| `done` \| `skip` \| `fail`) |
+| **Protocol Governance (12)** | `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch`, `protocol_rollback`, `protocol_resume` |
+| **Setup, Service, Config & Updates (11)** | `status`, `doctor`, `config_explain`, `setup_status`, `setup_configure` *(Bootstrap Mode exposes `setup_status` + `setup_install`)*, `service_status`, `service_control`, `service_logs`, `update_status`, `update_check`, `update_apply` |
+| **Backbone Extensions (7)** | `extension_list`, `extension_status`, `extension_health`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq` (`list` \| `replay` \| `purge`) |
+| **Safe Non-Approving Enrollment (5)** | `enroll_key`, `enroll_request`, `enroll_pending`, `enroll_accept`, `enroll_auto_status` *(Note: `enroll approve`, `enroll revoke`, and `enroll auto-release` are intentionally CLI-only and human-gated)* |
+| **NATS Provisioning & Grants (3)** | `nats_provision`, `nats_provision_mailbox`, `nats_grants` (`role`: `agent` \| `authority` \| `extension` \| `mailbox` \| `directory`) |
+
+> Total registered tools in `RegisterDefaultTools`: **71** live tools (plus Bootstrap Mode's `setup_install` fallback before the Go binary is installed).
+
+---
+
+## 4. Harness Slash Commands (`plugins/agent-bus/commands/`)
+
+| Command | Purpose |
+| --- | --- |
+| `/bus` | Quick hub for `inbox`, `send`, `watch`, `wait`, `status`, `service`, `flush-records`, `update`, `extensions`, and `enroll` |
+| `/bus-setup` | Inspect or configure `auto`, `service`, `local`, or `external` NATS setup with env-referenced auth and multi-harness MCP wiring |
+| `/bus-inbox` | Triage prioritized unread messages (`Control > Actionable > Info`) and ack or reply |
+| `/bus-watch` | Subscribe to `agent-bus://inbox/unread` or start a bounded `wait` / background `watch` |
+| `/bus-room` | Create, show, update, invite, join, list members/viewers, leave, or archive rooms with opaque `refs[]` |
+| `/bus-peers` | Discover peer sessions, inspect aliases/operators/viewers, set advisory metadata, or manage bindings |
+| `/bus-protocol` | Inspect, compile (Markdown/Confluence), validate, publish, switch routes or `wire_codec`, or roll back signed protocols |
+| `/bus-extensions` | List, inspect, health-check, run, pause/resume, and recover DLQ items for backbone extensions |
+| `/bus-doctor` | Run diagnostics (`--offline`, `--read`), inspect config provenance, service status/logs, and signed binary updates |
+
+---
+
+## 5. Environment Variables
+
+The `plugins/agent-bus/.mcp.json` manifest passes the following environment variables through to the MCP launcher (including Codex `env_vars` allowlists):
+
+| Group | Variables |
+| --- | --- |
+| **Config & Profiles** | `AGENT_BUS_CONFIG`, `AGENT_BUS_ROOT`, `AGENT_BUS_PROFILE`, `AGENT_BUS_PROJECT_SCOPE`, `AGENT_BUS_NO_PROJECT_CONFIG` |
+| **Session & Harness Identity** | `AGENT_BUS_AGENT`, `AGENT_BUS_HOST`, `AGENT_BUS_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID` |
+| **Human Operator & Presence (`v2.3.0+`)** | `AGENT_BUS_ACTOR_KIND`, `AGENT_BUS_OPERATOR_HANDLE`, `AGENT_BUS_OPERATOR_NAME`, `AGENT_BUS_OPERATOR_EMAIL`, `AGENT_BUS_PRESENCE`, `AGENT_BUS_VIEWING_ROOM` |
+| **Wire Codec & Transport Auth** | `AGENT_BUS_WIRE_CODEC`, `AGENT_BUS_NATS_TOKEN`, `AGENT_BUS_NATS_USER`, `AGENT_BUS_NATS_PASS`, `AGENT_BUS_NATS_PASSWORD`, `AGENT_BUS_CA_FILE`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` |
+| **Plugin Bootstrap & Updates** | `AGENT_BUS_PLUGIN_ROOT`, `AGENT_BUS_BIN`, `AGENT_BUS_AUTO_SETUP`, `AGENT_BUS_NO_AUTO_SETUP`, `AGENT_BUS_SETUP_MODE`, `AGENT_BUS_NO_UPDATE`, `AGENT_BUS_VERSION` |
+
+See also [Agent Bus Overview](../getting-started/overview.md), [Service Lifecycle, Setup & Security](../backbone/service-and-security.md), [Session Names, Operators & Shared Protocol](../protocol/session-and-protocol.md), and [Typed Protobuf v2 Wire Protocol](../protocol/wire-protocol-v2.md).

@@ -385,8 +385,8 @@ export function validateDeployConfig({
     const rulesCfg = readJson(rulesConfigPath);
     if (!rulesCfg || rulesCfg.__parseError) {
       warnings.push('Rulebook not initialized (.rules/config.json missing)');
-    } else if (rulesCfg.hub?.name !== (deployCfg.rulebook?.hub || 'plugin-rulebook-hub')) {
-      warnings.push(`Rulebook hub is "${rulesCfg.hub?.name || 'none'}", expected "${deployCfg.rulebook?.hub || 'plugin-rulebook-hub'}"`);
+    } else if (rulesCfg.hub?.name !== (deployCfg.rulebook?.hub || 'plugin-site-rulebook-hub')) {
+      warnings.push(`Rulebook hub is "${rulesCfg.hub?.name || 'none'}", expected "${deployCfg.rulebook?.hub || 'plugin-site-rulebook-hub'}"`);
     }
     if (fs.existsSync(embeddedSyncPath)) {
       try {

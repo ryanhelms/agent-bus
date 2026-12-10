@@ -489,8 +489,8 @@ export function configureDeploy({
       ...(existingDeploy.docs?.ignorePaths ? { ignorePaths: existingDeploy.docs.ignorePaths } : {}),
     },
     rulebook: {
-      hub: existingDeploy.rulebook?.hub || 'plugin-rulebook-hub',
-      remote: existingDeploy.rulebook?.remote || 'https://github.com/ryanhelms/plugin-rulebook-hub.git',
+      hub: existingDeploy.rulebook?.hub || 'plugin-site-rulebook-hub',
+      remote: existingDeploy.rulebook?.remote || 'https://github.com/ryanhelms/plugin-site-rulebook-hub.git',
       checkInCi: existingDeploy.rulebook?.checkInCi ?? true,
     },
     orgDeps: {
