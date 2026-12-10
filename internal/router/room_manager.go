@@ -192,11 +192,55 @@ func (rm *RoomManager) Create(ctx context.Context, in adapters.CreateRoomInput, 
 	return firstRes, nil
 }
 
+func (rm *RoomManager) lookupRoomMeta(ctx context.Context, roomName string, ads []adapters.Adapter) (stateStr, subject, purpose string, refs []string) {
+	for _, ad := range ads {
+		if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
+			if r, err := rc.VisibleRoom(ctx, roomName); err == nil && r != nil {
+				stateStr = r.State
+				if r.Subject != nil {
+					subject = *r.Subject
+				}
+				purpose = r.Purpose
+				refs = slices.Clone(r.Refs)
+				return stateStr, subject, purpose, refs
+			}
+		}
+	}
+	if cached, _ := rm.router.State.GetRoom(ctx, roomName); cached != nil {
+		stateStr, _ = cached["state"].(string)
+		subject, _ = cached["subject"].(string)
+		purpose, _ = cached["purpose"].(string)
+		refs = strSlice(cached["refs"])
+	}
+	return stateStr, subject, purpose, refs
+}
+
 // Invite invites targets on room adapters that support invite, and delivers INVITE notice envelopes when possible.
 func (rm *RoomManager) Invite(ctx context.Context, roomName string, targets []string) ([]map[string]any, error) {
 	c := rm.cfg()
 	ads := rm.roomAdapters(c)
 	out := make([]map[string]any, 0, len(targets))
+
+	_, roomSubject, roomPurpose, roomRefs := rm.lookupRoomMeta(ctx, roomName, ads)
+	inviteThread := roomName
+	if roomSubject != "" {
+		inviteThread = roomSubject
+	}
+	inviteRefs := make([]string, 0, 1+len(roomRefs))
+	inviteRefs = append(inviteRefs, "room:"+roomName)
+	for _, rf := range roomRefs {
+		if rf == "" || slices.Contains(inviteRefs, rf) {
+			continue
+		}
+		if len(inviteRefs) >= envelope.MaxRefsCount {
+			break
+		}
+		inviteRefs = append(inviteRefs, rf)
+	}
+	inviteBody := fmt.Sprintf("%s invites you to room %s", rm.router.Self, roomName)
+	if roomPurpose != "" {
+		inviteBody += ": " + roomPurpose
+	}
 
 	for _, rawT := range targets {
 		t := rm.router.resolveTarget(rawT)
@@ -243,11 +287,13 @@ func (rm *RoomManager) Invite(ctx context.Context, roomName string, targets []st
 			rmCopy := roomName
 			env, err := envelope.CreateEnvelope(envelope.CreateInput{
 				Room:    &rmCopy,
+				Thread:  inviteThread,
 				From:    rm.router.Self,
 				To:      t,
 				Marker:  "INVITE",
-				Subject: "Invite to " + roomName,
-				Body:    fmt.Sprintf("%s invited you to join %s", rm.router.Self, roomName),
+				Subject: roomName,
+				Body:    inviteBody,
+				Refs:    inviteRefs,
 			})
 			if err == nil {
 				if rm.router.Protocol != nil {
@@ -319,7 +365,8 @@ func (rm *RoomManager) Leave(ctx context.Context, roomName string) (*adapters.Ro
 	return last, nil
 }
 
-// Archive archives a room if caller is owner or configured admin and all room adapters support Archive.
+// Archive archives a room if caller is owner or configured admin and all room adapters support Archive,
+// then delivers a ROOM-ARCHIVED control notice to joined members on transition from open to archived.
 func (rm *RoomManager) Archive(ctx context.Context, roomName string) (map[string]any, error) {
 	c := rm.cfg()
 	ads := rm.roomAdapters(c)
@@ -328,6 +375,9 @@ func (rm *RoomManager) Archive(ctx context.Context, roomName string) (map[string
 			return nil, errors.New("archive_unsupported", fmt.Sprintf("adapter %s does not support archiving rooms", ad.Name()))
 		}
 	}
+	prevState, roomSubject, _, _ := rm.lookupRoomMeta(ctx, roomName, ads)
+	wasArchived := prevState == "archived"
+
 	for _, ad := range ads {
 		rc, ok := ad.(adapters.RoomCapable)
 		if !ok {
@@ -338,11 +388,37 @@ func (rm *RoomManager) Archive(ctx context.Context, roomName string) (map[string
 		}
 	}
 	nowISO := rm.router.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-	return rm.router.State.MergeRoom(ctx, roomName, map[string]any{
+	merged, err := rm.router.State.MergeRoom(ctx, roomName, map[string]any{
 		"state":       "archived",
 		"archived_at": nowISO,
 		"archived_by": rm.router.Self,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if !wasArchived {
+		rmCopy := roomName
+		noticeThread := roomName
+		if roomSubject != "" {
+			noticeThread = roomSubject
+		}
+		_, _ = rm.router.Send(ctx, SendRequest{
+			To:      roomName,
+			Room:    &rmCopy,
+			Thread:  noticeThread,
+			Marker:  "ROOM-ARCHIVED",
+			Subject: roomName,
+			Body:    fmt.Sprintf("%s archived the room", rm.router.Self),
+			Needs:   "none",
+			System:  true,
+		})
+		rm.router.emit("room.archived", "router", map[string]any{
+			"room":        roomName,
+			"archived_by": rm.router.Self,
+			"archived_at": nowISO,
+		})
+	}
+	return merged, nil
 }
 
 // Update updates purpose, subject, or refs on room adapters and local room cache.

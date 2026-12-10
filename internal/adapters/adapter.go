@@ -57,7 +57,7 @@ type SendReceipt struct {
 	Delivered []string `json:"delivered"`
 }
 
-// HistoryFilter parameterizes Adapter.History.
+// HistoryFilter parameterizes Adapter.History and Adapter.Subscribe.
 type HistoryFilter struct {
 	Address string
 	Box     string // inbox | outbox
@@ -66,6 +66,7 @@ type HistoryFilter struct {
 	Since   string
 	Limit   int
 	DryRun  bool
+	OnError func(error) `json:"-"`
 }
 
 // Room describes an adapter room/channel record.

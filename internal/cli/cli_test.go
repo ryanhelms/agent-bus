@@ -174,4 +174,73 @@ func TestCLIEndToEndCommandsAndExitCodes(t *testing.T) {
 	if code != ExitOK || !strings.Contains(out, `"dry_run": true`) {
 		t.Fatalf("compact exit=%d out=%s err=%s", code, out, errOut)
 	}
+
+	// 10. Regression checks: INVITE forwards room refs[], requests tracks unanswered needs=answer,
+	//     inbox auto-closes ANSWER replies to own sends, and room archive delivers ROOM-ARCHIVED.
+	code, out, errOut = runCLITest(t, repo, envAlpha, "", "room", "create", "proj-qa", "--private", "--ref", "doc:agent-bus/smoke-test", "--json")
+	if code != ExitOK {
+		t.Fatalf("room create proj-qa exit=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, envAlpha, "", "room", "invite", "proj-qa", "agent-beta", "--json")
+	if code != ExitOK {
+		t.Fatalf("room invite proj-qa exit=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, envBeta, "", "inbox", "--marker", "INVITE", "--room", "proj-qa", "--peek", "--json")
+	if code != ExitOK {
+		t.Fatalf("beta inbox INVITE exit=%d out=%s err=%s", code, out, errOut)
+	}
+	if !strings.Contains(out, `"doc:agent-bus/smoke-test"`) || !strings.Contains(out, `"room:proj-qa"`) {
+		t.Fatalf("expected INVITE envelope to forward room refs, got %s", out)
+	}
+	code, _, errOut = runCLITest(t, repo, envBeta, "", "room", "join", "proj-qa", "--json")
+	if code != ExitOK {
+		t.Fatalf("room join proj-qa: %s", errOut)
+	}
+
+	code, out, errOut = runCLITest(t, repo, envAlpha, "", "send", "proj-qa", "QUESTION", "Need answer in room", "Question body", "--needs", "answer", "--thread", "qa-req-thr", "--json")
+	if code != ExitOK {
+		t.Fatalf("send QUESTION exit=%d out=%s err=%s", code, out, errOut)
+	}
+	var sentQA struct {
+		Envelope struct {
+			ID string `json:"id"`
+		} `json:"envelope"`
+	}
+	if err := json.Unmarshal([]byte(out), &sentQA); err != nil || sentQA.Envelope.ID == "" {
+		t.Fatalf("parse sent QUESTION: %v (%s)", err, out)
+	}
+
+	code, out, errOut = runCLITest(t, repo, envAlpha, "", "requests", "--json")
+	if code != ExitOK || !strings.Contains(out, sentQA.Envelope.ID) {
+		t.Fatalf("expected requests to list unanswered QUESTION %s, exit=%d out=%s err=%s", sentQA.Envelope.ID, code, out, errOut)
+	}
+
+	code, _, errOut = runCLITest(t, repo, envBeta, "", "reply", sentQA.Envelope.ID, "Here is the answer", "--json")
+	if code != ExitOK {
+		t.Fatalf("reply QUESTION: %s", errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, envAlpha, "", "requests", "--json")
+	if code != ExitOK || strings.Contains(out, sentQA.Envelope.ID) {
+		t.Fatalf("expected answered QUESTION %s cleared from requests, exit=%d out=%s err=%s", sentQA.Envelope.ID, code, out, errOut)
+	}
+
+	// Reading ANSWER via inbox auto-closes it so subsequent unread inbox is empty.
+	code, out, errOut = runCLITest(t, repo, envAlpha, "", "inbox", "--thread", "qa-req-thr", "--json")
+	if code != ExitOK || !strings.Contains(out, `"handled": true`) || !strings.Contains(out, `"closed": true`) {
+		t.Fatalf("expected inbox to auto-close ANSWER to own send, exit=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, envAlpha, "", "inbox", "--thread", "qa-req-thr", "--json")
+	if code != ExitOK || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("expected empty unread inbox after auto-close, exit=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// Archiving proj-qa delivers ROOM-ARCHIVED to beta's inbox.
+	code, _, errOut = runCLITest(t, repo, envAlpha, "", "room", "archive", "proj-qa", "--json")
+	if code != ExitOK {
+		t.Fatalf("room archive proj-qa: %s", errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, envBeta, "", "inbox", "--marker", "ROOM-ARCHIVED", "--room", "proj-qa", "--peek", "--json")
+	if code != ExitOK || !strings.Contains(out, `"ROOM-ARCHIVED"`) {
+		t.Fatalf("expected beta to receive ROOM-ARCHIVED notice, exit=%d out=%s err=%s", code, out, errOut)
+	}
 }

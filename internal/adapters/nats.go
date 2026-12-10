@@ -409,21 +409,48 @@ func (n *NatsAdapter) RPC(ctx context.Context, op string, input any) (json.RawMe
 		protoRef = ref
 	}
 
-	codec, allowFallback := n.resolveCodec(rpcCtx)
-	if codec == wireCodecProtobufV2 {
-		res, fallback, pErr := n.rpcProtobufV2(rpcCtx, nc, op, input, protoRef, allowFallback)
-		if pErr == nil {
-			return res, nil
+	// Proactively renew an expiring session lease before invoking a signed authority RPC.
+	if n.ident != nil {
+		renewThreshold := n.ident.LeaseTTL() / 3
+		if renewThreshold < 50*time.Millisecond {
+			renewThreshold = 50 * time.Millisecond
 		}
-		if fallback {
-			n.mu.Lock()
-			n.negotiatedCodec = wireCodecJSONV1
-			n.mu.Unlock()
-			return n.rpcJSONv1(rpcCtx, nc, op, input, protoRef)
+		if n.ident.LeaseRemaining() <= renewThreshold {
+			if rErr := n.ident.RenewLease(rpcCtx); rErr != nil && errors.HasCode(rErr, "lease_held") {
+				return nil, rErr
+			}
 		}
-		return nil, pErr
 	}
-	return n.rpcJSONv1(rpcCtx, nc, op, input, protoRef)
+
+	invokeOnce := func() (json.RawMessage, error) {
+		codec, allowFallback := n.resolveCodec(rpcCtx)
+		if codec == wireCodecProtobufV2 {
+			res, fallback, pErr := n.rpcProtobufV2(rpcCtx, nc, op, input, protoRef, allowFallback)
+			if pErr == nil {
+				return res, nil
+			}
+			if fallback {
+				n.mu.Lock()
+				n.negotiatedCodec = wireCodecJSONV1
+				n.mu.Unlock()
+				return n.rpcJSONv1(rpcCtx, nc, op, input, protoRef)
+			}
+			return nil, pErr
+		}
+		return n.rpcJSONv1(rpcCtx, nc, op, input, protoRef)
+	}
+
+	res, rpcErr := invokeOnce()
+	if rpcErr != nil && n.ident != nil && errors.HasCode(rpcErr, "identity") {
+		if rErr := n.ident.RenewLease(rpcCtx); rErr != nil {
+			if errors.HasCode(rErr, "lease_held") {
+				return nil, rErr
+			}
+			return nil, rpcErr
+		}
+		return invokeOnce()
+	}
+	return res, rpcErr
 }
 
 func (n *NatsAdapter) rpcProtobufV2(ctx context.Context, nc *nats.Conn, op string, input any, protoRef *envelope.ProtocolRef, allowFallback bool) (json.RawMessage, bool, error) {
@@ -825,6 +852,12 @@ func (n *NatsAdapter) Subscribe(ctx context.Context, filter HistoryFilter, onMsg
 	var cursorMu sync.Mutex
 	cursor := since
 
+	reportErr := func(e error) {
+		if e != nil && ctx.Err() == nil && filter.OnError != nil {
+			filter.OnError(e)
+		}
+	}
+
 	drain := func() {
 		cursorMu.Lock()
 		cur := cursor
@@ -834,6 +867,7 @@ func (n *NatsAdapter) Subscribe(ctx context.Context, filter HistoryFilter, onMsg
 		f.Since = cur
 		rows, err := n.History(ctx, f)
 		if err != nil {
+			reportErr(err)
 			return
 		}
 		for _, r := range rows {
@@ -852,12 +886,32 @@ func (n *NatsAdapter) Subscribe(ctx context.Context, filter HistoryFilter, onMsg
 		drain()
 		ticker := time.NewTicker(n.pollDur)
 		defer ticker.Stop()
+
+		var hbTicker *time.Ticker
+		var hbCh <-chan time.Time
+		if n.ident != nil {
+			hbDur := n.ident.LeaseTTL() / 3
+			if hbDur < 50*time.Millisecond {
+				hbDur = 50 * time.Millisecond
+			}
+			hbTicker = time.NewTicker(hbDur)
+			defer hbTicker.Stop()
+			hbCh = hbTicker.C
+		}
+
 		for {
 			select {
 			case <-stopCh:
 				return
 			case <-ctx.Done():
 				return
+			case <-hbCh:
+				hbCtx, hbCancel := context.WithTimeout(ctx, n.timeout)
+				hbErr := n.ident.RenewLease(hbCtx)
+				hbCancel()
+				if hbErr != nil {
+					reportErr(hbErr)
+				}
 			case <-wakeCh:
 				drain()
 			case <-ticker.C:

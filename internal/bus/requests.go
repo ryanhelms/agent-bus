@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"slices"
 	"strings"
 	"sync"
@@ -93,6 +94,39 @@ func FlushAcks(ctx context.Context, r *router.Router) (sent []map[string]any, fa
 	return sent, failed, nil
 }
 
+func decodeOutboxEnvelope(saved map[string]any) *envelope.Envelope {
+	if saved == nil {
+		return nil
+	}
+	raw := saved["envelope"]
+	if raw == nil {
+		return nil
+	}
+	if envPtr, ok := raw.(*envelope.Envelope); ok {
+		return envPtr
+	}
+	if envMap, ok := raw.(map[string]any); ok {
+		if inner, hasInner := envMap["envelope"]; hasInner && inner != nil {
+			if envPtr, ok := inner.(*envelope.Envelope); ok {
+				return envPtr
+			}
+			if b, err := json.Marshal(inner); err == nil {
+				var e envelope.Envelope
+				if json.Unmarshal(b, &e) == nil && e.ID != "" {
+					return &e
+				}
+			}
+		}
+		if b, err := json.Marshal(envMap); err == nil {
+			var e envelope.Envelope
+			if json.Unmarshal(b, &e) == nil && e.ID != "" {
+				return &e
+			}
+		}
+	}
+	return nil
+}
+
 // Outstanding inspects sent needs!=none messages awaiting ACK or ANSWER replies.
 func Outstanding(ctx context.Context, r *router.Router) (map[string]any, error) {
 	if r.Self == "" {
@@ -108,20 +142,42 @@ func Outstanding(ctx context.Context, r *router.Router) (map[string]any, error) 
 			replies[*m.Envelope.ReplyTo] = append(replies[*m.Envelope.ReplyTo], m.Envelope)
 		}
 	}
-	pending := []map[string]any{}
+
+	type sentRecord struct {
+		env    *envelope.Envelope
+		recips []string
+	}
+	seenIDs := map[string]struct{}{}
+	records := []sentRecord{}
+
+	resolveFallbackRecips := func(e *envelope.Envelope) []string {
+		if e.Room == nil || e.To != *e.Room {
+			return []string{e.To}
+		}
+		members, mErr := r.Rooms.Members(ctx, *e.Room)
+		if mErr != nil {
+			return nil
+		}
+		out := make([]string, 0, len(members))
+		for _, m := range members {
+			if m.Status == "member" && m.Address != e.From {
+				out = append(out, m.Address)
+			}
+		}
+		return out
+	}
+
 	if r.State != nil {
 		savedList, _ := r.State.Outbox(r.Self).List(ctx)
 		for _, saved := range savedList {
-			envRaw, _ := saved["envelope"].(map[string]any)
-			var e *envelope.Envelope
-			if envPtr, ok := envRaw["envelope"].(*envelope.Envelope); ok {
-				e = envPtr
-			} else if envPtr, ok := saved["envelope"].(*envelope.Envelope); ok {
-				e = envPtr
-			}
-			if e == nil || e.Needs == "none" {
+			e := decodeOutboxEnvelope(saved)
+			if e == nil || e.Needs == "" || e.Needs == "none" {
 				continue
 			}
+			if _, dup := seenIDs[e.ID]; dup {
+				continue
+			}
+			seenIDs[e.ID] = struct{}{}
 			recips := []string{}
 			if dests, _ := saved["destinations"].(map[string]any); dests != nil {
 				for _, rawDest := range dests {
@@ -136,33 +192,95 @@ func Outstanding(ctx context.Context, r *router.Router) (map[string]any, error) 
 								recips = append(recips, rec)
 							}
 						}
+						for _, del := range anyToStrings(dm["delivered"]) {
+							if !slices.Contains(recips, del) {
+								recips = append(recips, del)
+							}
+						}
 					}
 				}
 			}
-			if len(recips) == 0 && e.Room == nil {
-				recips = append(recips, e.To)
+			if len(recips) == 0 {
+				recips = resolveFallbackRecips(e)
 			}
-			wantMarker := "ANSWER"
-			if e.Needs == "ack" {
-				wantMarker = "ACK"
+			records = append(records, sentRecord{env: e, recips: recips})
+		}
+	}
+
+	// Merge any needs!=none outbound envelopes from adapter outbox history not present in local outbox state.
+	for _, ad := range r.Adapters {
+		if ad == nil {
+			continue
+		}
+		if r.State != nil {
+			if paused, _ := r.State.IsPaused(ctx, ad.Name()); paused {
+				continue
 			}
-			for _, rep := range replies[e.ID] {
-				if rep.Marker != wantMarker || rep.Thread != e.Thread {
-					continue
+		}
+		hist, hErr := ad.History(ctx, adapters.HistoryFilter{Address: r.Self, Box: "outbox"})
+		if hErr != nil {
+			continue
+		}
+		for _, item := range hist {
+			e := item.Envelope
+			if e == nil || e.From != r.Self || e.Needs == "" || e.Needs == "none" {
+				continue
+			}
+			if _, dup := seenIDs[e.ID]; dup {
+				continue
+			}
+			seenIDs[e.ID] = struct{}{}
+			records = append(records, sentRecord{env: e, recips: resolveFallbackRecips(e)})
+		}
+	}
+
+	principalOf := func(addr string) string {
+		if r.Identity == nil || addr == "" {
+			return ""
+		}
+		if owner := r.Identity.OwnerOf(addr); owner != "" {
+			return owner
+		}
+		if d, lErr := r.Identity.Lookup(addr); lErr == nil && d != nil && d.Principal != "" {
+			return d.Principal
+		}
+		return ""
+	}
+
+	pending := []map[string]any{}
+	for _, sr := range records {
+		e := sr.env
+		recips := slices.Clone(sr.recips)
+		wantMarker := "ANSWER"
+		if e.Needs == "ack" {
+			wantMarker = "ACK"
+		}
+		for _, rep := range replies[e.ID] {
+			if rep.Marker != wantMarker || rep.Thread != e.Thread {
+				continue
+			}
+			recips = removeString(recips, rep.From)
+			if repPrin := principalOf(rep.From); repPrin != "" {
+				filtered := recips[:0]
+				for _, cand := range recips {
+					if strings.EqualFold(cand, repPrin) || strings.EqualFold(principalOf(cand), repPrin) {
+						continue
+					}
+					filtered = append(filtered, cand)
 				}
-				recips = removeString(recips, rep.From)
+				recips = filtered
 			}
-			if len(recips) > 0 {
-				pending = append(pending, map[string]any{
-					"id":       e.ID,
-					"thread":   e.Thread,
-					"subject":  e.Subject,
-					"needs":    e.Needs,
-					"from":     e.From,
-					"awaiting": recips,
-					"ts":       e.TS,
-				})
-			}
+		}
+		if len(recips) > 0 {
+			pending = append(pending, map[string]any{
+				"id":       e.ID,
+				"thread":   e.Thread,
+				"subject":  e.Subject,
+				"needs":    e.Needs,
+				"from":     e.From,
+				"awaiting": recips,
+				"ts":       e.TS,
+			})
 		}
 	}
 	errs := rcv.Errors
@@ -215,10 +333,19 @@ func WatchInbox(ctx context.Context, r *router.Router, opts WatchOptions) (int, 
 			Box:     "inbox",
 			Thread:  opts.Filter.Thread,
 			Room:    opts.Filter.Room,
+			OnError: func(subErr error) {
+				if opts.OnError != nil {
+					opts.OnError(subErr)
+				}
+			},
 		}, func(_ adapters.InboundMessage) {
 			signalWake()
 		})
-		if err == nil && unsub != nil {
+		if err != nil {
+			if opts.OnError != nil {
+				opts.OnError(err)
+			}
+		} else if unsub != nil {
 			unsubs = append(unsubs, unsub)
 		}
 	}
@@ -238,6 +365,11 @@ func WatchInbox(ctx context.Context, r *router.Router, opts WatchOptions) (int, 
 		if err != nil {
 			if opts.OnError != nil {
 				opts.OnError(err)
+			}
+		}
+		if rcv != nil && len(rcv.Errors) > 0 && opts.OnError != nil {
+			for _, rf := range rcv.Errors {
+				opts.OnError(buserr.New(rf.Code, rf.Error))
 			}
 		}
 		if !readySignaled {
@@ -285,6 +417,18 @@ func WatchInbox(ctx context.Context, r *router.Router, opts WatchOptions) (int, 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var hbTicker *time.Ticker
+	var hbCh <-chan time.Time
+	if r.Identity != nil {
+		hbDur := r.Identity.LeaseTTL() / 3
+		if hbDur < 50*time.Millisecond {
+			hbDur = 50 * time.Millisecond
+		}
+		hbTicker = time.NewTicker(hbDur)
+		defer hbTicker.Stop()
+		hbCh = hbTicker.C
+	}
+
 	var deadlineCh <-chan time.Time
 	var timer *time.Timer
 	if !opts.Deadline.IsZero() {
@@ -303,6 +447,10 @@ func WatchInbox(ctx context.Context, r *router.Router, opts WatchOptions) (int, 
 			return count, ctx.Err()
 		case <-deadlineCh:
 			return count, nil
+		case <-hbCh:
+			if rErr := r.Identity.RenewLease(ctx); rErr != nil && ctx.Err() == nil && opts.OnError != nil {
+				opts.OnError(rErr)
+			}
 		case <-wakeCh:
 			if pollOnce() {
 				return count, nil

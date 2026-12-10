@@ -11,6 +11,7 @@ import (
 
 	"github.com/ryanhelms/agent-bus/internal/adapters"
 	"github.com/ryanhelms/agent-bus/internal/canonical"
+	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/state"
@@ -338,5 +339,150 @@ func TestRouterSendWithProtocolFieldsAndReloadBarrier(t *testing.T) {
 	}
 	if res2.Envelope.Protocol == nil || res2.Envelope.Protocol.Revision != v2.Revision {
 		t.Fatalf("expected v2 revision %s, got %+v", v2.Revision, res2.Envelope.Protocol)
+	}
+}
+
+func TestRoomInviteForwardsRefsAndArchiveDeliversRoomArchived(t *testing.T) {
+	ctx := context.Background()
+	hub := adapters.NewFakeHub()
+	now := time.Date(2026, 12, 10, 19, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	makeR := func(agent string) *Router {
+		dir := t.TempDir()
+		ad := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: agent, Hub: hub})
+		return New(Options{
+			RawConfig: map[string]any{
+				"rooms": map[string]any{"create_by": "*", "max_open": 10, "private_by_default": true},
+			},
+			Adapters: map[string]adapters.Adapter{"fake": ad},
+			Routes:   []string{"fake"},
+			Self:     agent,
+			State:    state.NewFileState(filepath.Join(dir, "state"), clock),
+			Sink:     state.NewRecordSink(filepath.Join(dir, "records"), "", clock),
+			Now:      clock,
+		})
+	}
+
+	a := makeR("agent-a")
+	b := makeR("agent-b")
+	c := makeR("agent-c")
+
+	refs := []string{"doc:agent-bus/smoke-test", "https://example.test/spec/1"}
+	sub := "PROJ-42"
+	cr, err := a.Rooms.Create(ctx, adapters.CreateRoomInput{
+		Name:    "private-smoke",
+		Purpose: "Room refs and archive test",
+		Subject: &sub,
+		Refs:    refs,
+	}, nil)
+	if err != nil || !cr.Created {
+		t.Fatalf("Create room failed: %+v err=%v", cr, err)
+	}
+
+	// Bug 4: INVITE envelope must forward room refs (prefixed by room:<name>, capped at MaxRefsCount).
+	invRes, err := a.Rooms.Invite(ctx, "private-smoke", []string{"agent-b"})
+	if err != nil || len(invRes) != 1 || invRes[0]["invite_sent"] != true {
+		t.Fatalf("Invite failed: %+v err=%v", invRes, err)
+	}
+	recB, err := b.Receive(ctx, ReceiveFilter{})
+	if err != nil || len(recB.Messages) != 1 {
+		t.Fatalf("expected 1 INVITE for B, got %+v err=%v", recB, err)
+	}
+	invEnv := recB.Messages[0].Envelope
+	if invEnv.Marker != "INVITE" {
+		t.Fatalf("expected INVITE marker, got %s", invEnv.Marker)
+	}
+	wantRefs := []string{"room:private-smoke", "doc:agent-bus/smoke-test", "https://example.test/spec/1"}
+	if !slices.Equal(invEnv.Refs, wantRefs) {
+		t.Fatalf("INVITE refs = %v, want %v", invEnv.Refs, wantRefs)
+	}
+	if invEnv.Thread != "PROJ-42" {
+		t.Fatalf("INVITE thread = %q, want PROJ-42", invEnv.Thread)
+	}
+	if err := b.MarkHandled(ctx, recB.Messages); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update room refs and invite C -> C gets updated refs.
+	if _, err := a.Rooms.Update(ctx, adapters.UpdateRoomInput{
+		Name: "private-smoke",
+		Refs: []string{"doc:agent-bus/updated-ref"},
+	}); err != nil {
+		t.Fatalf("Update room failed: %v", err)
+	}
+	if _, err := a.Rooms.Invite(ctx, "private-smoke", []string{"agent-c"}); err != nil {
+		t.Fatalf("Invite C failed: %v", err)
+	}
+	recC, err := c.Receive(ctx, ReceiveFilter{})
+	if err != nil || len(recC.Messages) != 1 {
+		t.Fatalf("expected 1 INVITE for C, got %+v err=%v", recC, err)
+	}
+	wantUpdatedRefs := []string{"room:private-smoke", "doc:agent-bus/updated-ref"}
+	if !slices.Equal(recC.Messages[0].Envelope.Refs, wantUpdatedRefs) {
+		t.Fatalf("updated INVITE refs = %v, want %v", recC.Messages[0].Envelope.Refs, wantUpdatedRefs)
+	}
+
+	// B joins, C does NOT join. Then A archives the room.
+	if _, err := b.Rooms.Join(ctx, "private-smoke"); err != nil {
+		t.Fatalf("B Join failed: %v", err)
+	}
+
+	// Bug 2: Archiving must emit and deliver ROOM-ARCHIVED wakeup to room members.
+	woke := make(chan *envelope.Envelope, 4)
+	unsub, err := b.Adapters["fake"].Subscribe(ctx, adapters.HistoryFilter{Address: "agent-b", Box: "inbox"}, func(m adapters.InboundMessage) {
+		if m.Envelope != nil {
+			woke <- m.Envelope
+		}
+	})
+	if err != nil {
+		t.Fatalf("B Subscribe failed: %v", err)
+	}
+	defer unsub()
+
+	if _, err := a.Rooms.Archive(ctx, "private-smoke"); err != nil {
+		t.Fatalf("Archive failed: %v", err)
+	}
+	select {
+	case env := <-woke:
+		if env.Marker != "ROOM-ARCHIVED" || env.Room == nil || *env.Room != "private-smoke" {
+			t.Fatalf("unexpected wakeup envelope: %+v", env)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ROOM-ARCHIVED wakeup on member subscription")
+	}
+
+	recB2, err := b.Receive(ctx, ReceiveFilter{})
+	if err != nil || len(recB2.Messages) != 1 || recB2.Messages[0].Envelope.Marker != "ROOM-ARCHIVED" {
+		t.Fatalf("expected 1 ROOM-ARCHIVED in B inbox, got %+v err=%v", recB2, err)
+	}
+	if err := b.MarkHandled(ctx, recB2.Messages); err != nil {
+		t.Fatal(err)
+	}
+
+	// Archiving an already-archived room must be idempotent and NOT deliver a second ROOM-ARCHIVED.
+	if _, err := a.Rooms.Archive(ctx, "private-smoke"); err != nil {
+		t.Fatalf("second Archive failed: %v", err)
+	}
+	recB3, err := b.Receive(ctx, ReceiveFilter{})
+	if err != nil || len(recB3.Messages) != 0 {
+		t.Fatalf("expected 0 duplicate ROOM-ARCHIVED messages on second Archive, got %+v err=%v", recB3, err)
+	}
+
+	// Max 32 refs on room still produces a valid capped INVITE envelope.
+	maxRefs := make([]string, envelope.MaxRefsCount)
+	for i := range maxRefs {
+		maxRefs[i] = "doc:agent-bus/ref-" + string(rune('a'+(i%26))) + "-" + time.Duration(i).String()
+	}
+	if _, err := a.Rooms.Create(ctx, adapters.CreateRoomInput{Name: "private-max-refs", Refs: maxRefs}, nil); err != nil {
+		t.Fatalf("Create max-refs room failed: %v", err)
+	}
+	invMax, err := a.Rooms.Invite(ctx, "private-max-refs", []string{"agent-b"})
+	if err != nil || len(invMax) != 1 || invMax[0]["invite_sent"] != true {
+		t.Fatalf("Invite max-refs room failed: %+v err=%v", invMax, err)
+	}
+	recBMax, err := b.Receive(ctx, ReceiveFilter{})
+	if err != nil || len(recBMax.Messages) != 1 || len(recBMax.Messages[0].Envelope.Refs) != envelope.MaxRefsCount {
+		t.Fatalf("expected capped %d refs on INVITE, got %+v err=%v", envelope.MaxRefsCount, recBMax, err)
 	}
 }

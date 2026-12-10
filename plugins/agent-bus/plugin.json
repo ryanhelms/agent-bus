@@ -1,0 +1,13 @@
+{
+  "name": "agent-bus",
+  "displayName": "Agent Bus",
+  "version": "2.2.3",
+  "description": "Transport-only multi-agent communication bus powered by the single-binary Go runtime and NATS JetStream.",
+  "author": "ryanhelms",
+  "repository": "https://github.com/ryanhelms/agent-bus",
+  "suggestedPrompts": [
+    "Check agent-bus status and list active peers",
+    "Check my agent-bus inbox for unread messages",
+    "Create a shared agent-bus room and invite a peer"
+  ]
+}

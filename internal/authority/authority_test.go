@@ -1282,3 +1282,297 @@ func TestProtobufV2SoloRoomEmptyRecipients(t *testing.T) {
 		t.Fatalf("unexpected legacy send response: %+v", replyResp)
 	}
 }
+
+func TestAuthoritySubscribeAndRPCSurviveShortLeaseBoundaryAndSurfaceErrors(t *testing.T) {
+	url, stopBroker := startTestJetStreamServer(t)
+	defer stopBroker()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const ns = "leasebound"
+	const shortTTLMS = int64(450)
+
+	dir := identity.NewFileDirectory(t.TempDir())
+	authJS, err := natsutil.OpenJetStream(ctx, natsutil.ClientConfig{
+		Servers:   []string{url},
+		Namespace: ns,
+		Provision: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authJS.Close()
+
+	alphaRoot := t.TempDir()
+	betaRoot := t.TempDir()
+	betaCWD := t.TempDir()
+	alphaID, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: alphaRoot, CWD: t.TempDir(), Host: "claude", Principal: "alpha", Session: "s-alpha", Directory: dir, LeaseTTLMS: shortTTLMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	betaID, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: betaRoot, CWD: betaCWD, Host: "codex", Principal: "beta", Session: "s-beta", ConnectionID: "conn-1", Directory: dir, LeaseTTLMS: shortTTLMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readyCh := make(chan struct{})
+	auth, err := New(authJS, Options{
+		Client:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+		Provision: true,
+		Admins:    []string{"admin"},
+		Directory: dir,
+		OnReady:   func() { close(readyCh) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+	go func() { _ = auth.Serve(serveCtx) }()
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("authority did not become ready")
+	}
+
+	alphaAd, err := adapters.NewNatsAdapter(adapters.NatsOptions{
+		Agent:     alphaID.Address,
+		Principal: "alpha",
+		Identity:  alphaID,
+		Config:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+		WireCodec: wire.CodecProtobufV2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = alphaAd.Close() }()
+
+	betaAd, err := adapters.NewNatsAdapter(adapters.NatsOptions{
+		Agent:     betaID.Address,
+		Principal: "beta",
+		Identity:  betaID,
+		Config:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+		PollMS:    120,
+		WireCodec: wire.CodecProtobufV2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = betaAd.Close() }()
+
+	// Subscribe on beta BEFORE its 450ms lease expires, capture messages and any subscribe errors.
+	gotCh := make(chan string, 16)
+	errCh := make(chan error, 16)
+	unsub, err := betaAd.Subscribe(ctx, adapters.HistoryFilter{
+		Address: betaID.Address,
+		Box:     "inbox",
+		OnError: func(e error) {
+			select {
+			case errCh <- e:
+			default:
+			}
+		},
+	}, func(m adapters.InboundMessage) {
+		if m.Envelope != nil {
+			gotCh <- m.Envelope.ID
+		}
+	})
+	if err != nil {
+		t.Fatalf("beta Subscribe: %v", err)
+	}
+	defer unsub()
+
+	// Sleep well past two lease TTLs (> 950ms > 2 * 450ms) so an unrenewed lease would be expired on both alpha and beta.
+	time.Sleep(1050 * time.Millisecond)
+
+	// Send 4 consecutive messages from alpha (whose lease also expired while idle, proving RPC auto-renew/retry!)
+	// to beta across another lease boundary.
+	wantIDs := []string{"lease-msg-1", "lease-msg-2", "lease-msg-3", "lease-msg-4"}
+	for idx, id := range wantIDs {
+		if idx == 2 {
+			time.Sleep(550 * time.Millisecond)
+		}
+		env, err := envelope.CreateEnvelope(envelope.CreateInput{
+			ID: id, From: alphaID.Address, To: betaID.Address,
+			Marker: "QUESTION", Subject: "Lease survival " + id, Body: "ping " + id, Needs: "answer",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err = alphaID.SignEnvelope(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := alphaAd.Send(ctx, env, adapters.SendOptions{Recipients: []string{betaID.Address}}); err != nil {
+			t.Fatalf("alpha Send %s after lease boundary failed: %v", id, err)
+		}
+	}
+
+	received := map[string]bool{}
+	deadline := time.After(4 * time.Second)
+	for len(received) < len(wantIDs) {
+		select {
+		case id := <-gotCh:
+			received[id] = true
+		case <-deadline:
+			t.Fatalf("beta Subscribe went silently deaf across lease boundary: received %v, want %v", received, wantIDs)
+		}
+	}
+
+	// Now simulate another connection taking over beta's session lease -> betaAd.Subscribe MUST surface error via OnError
+	// rather than silently swallowing History() / RenewLease() failures!
+	_, err = identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: betaRoot, CWD: betaCWD, Host: "codex", Principal: "beta", Session: "s-beta",
+		ConnectionID: "conn-2-takeover", Takeover: true, Directory: dir, LeaseTTLMS: 30_000,
+	})
+	if err != nil {
+		t.Fatalf("takeover EnsureIdentity: %v", err)
+	}
+	// Send another message to trigger wake + drain on betaAd with its invalidated lease.
+	env5, _ := envelope.CreateEnvelope(envelope.CreateInput{
+		ID: "lease-msg-after-takeover", From: alphaID.Address, To: betaID.Address,
+		Marker: "PROGRESS", Subject: "Post takeover", Body: "should surface error on old holder",
+	})
+	env5, _ = alphaID.SignEnvelope(env5)
+	_, _ = alphaAd.Send(ctx, env5, adapters.SendOptions{Recipients: []string{betaID.Address}})
+
+	select {
+	case subErr := <-errCh:
+		if subErr == nil {
+			t.Fatal("expected non-nil subscribe error after lease takeover")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Subscribe silently swallowed error after lease takeover; expected OnError callback")
+	}
+}
+
+func TestAuthorityRoomArchiveNoticeAndInviteRefsCrossCodec(t *testing.T) {
+	url, stopBroker := startTestJetStreamServer(t)
+	defer stopBroker()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const ns = "archrefs"
+	dir := identity.NewFileDirectory(t.TempDir())
+	authJS, err := natsutil.OpenJetStream(ctx, natsutil.ClientConfig{
+		Servers:   []string{url},
+		Namespace: ns,
+		Provision: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authJS.Close()
+
+	alphaID, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: t.TempDir(), CWD: t.TempDir(), Host: "claude", Principal: "alpha", Session: "ar-alpha", Directory: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	betaID, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: t.TempDir(), CWD: t.TempDir(), Host: "codex", Principal: "beta", Session: "ar-beta", Directory: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readyCh := make(chan struct{})
+	auth, err := New(authJS, Options{
+		Client:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+		Provision: true,
+		Admins:    []string{"admin"},
+		Directory: dir,
+		OnReady:   func() { close(readyCh) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+	go func() { _ = auth.Serve(serveCtx) }()
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("authority did not become ready")
+	}
+
+	// Alpha uses protobuf-v2, Beta uses json-v1 to verify cross-codec room INVITE refs + ROOM-ARCHIVED wakeup!
+	alphaAd, err := adapters.NewNatsAdapter(adapters.NatsOptions{
+		Agent: alphaID.Address, Principal: "alpha", Identity: alphaID,
+		Config: natsutil.ClientConfig{Servers: []string{url}, Namespace: ns}, WireCodec: wire.CodecProtobufV2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = alphaAd.Close() }()
+
+	betaAd, err := adapters.NewNatsAdapter(adapters.NatsOptions{
+		Agent: betaID.Address, Principal: "beta", Identity: betaID,
+		Config: natsutil.ClientConfig{Servers: []string{url}, Namespace: ns}, PollMS: 100, WireCodec: wire.CodecJSONV1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = betaAd.Close() }()
+
+	const roomName = "nats-private-smoke"
+	roomRefs := []string{"doc:agent-bus/smoke-test", "https://example.test/arch"}
+	if _, err := alphaAd.CreateRoom(ctx, adapters.CreateRoomInput{
+		Name: roomName, Purpose: "Smoke test", Private: true, Refs: roomRefs,
+	}); err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	if _, err := alphaAd.Invite(ctx, roomName, []string{betaID.Address}); err != nil {
+		t.Fatalf("Invite: %v", err)
+	}
+	if _, err := betaAd.Join(ctx, roomName); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+
+	// Subscribe on beta, then archive room + post system ROOM-ARCHIVED notice as owner (matching RoomManager.Archive).
+	wokeCh := make(chan *envelope.Envelope, 4)
+	unsub, err := betaAd.Subscribe(ctx, adapters.HistoryFilter{Address: betaID.Address, Box: "inbox"}, func(m adapters.InboundMessage) {
+		if m.Envelope != nil {
+			wokeCh <- m.Envelope
+		}
+	})
+	if err != nil {
+		t.Fatalf("beta Subscribe: %v", err)
+	}
+	defer unsub()
+
+	if _, err := alphaAd.ArchiveRoom(ctx, roomName); err != nil {
+		t.Fatalf("ArchiveRoom: %v", err)
+	}
+	rmPtr := roomName
+	archEnv, err := envelope.CreateEnvelope(envelope.CreateInput{
+		Room: &rmPtr, Thread: roomName, From: alphaID.Address, To: roomName,
+		Marker: "ROOM-ARCHIVED", Subject: roomName, Body: alphaID.Address + " archived the room", Needs: "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archEnv, err = alphaID.SignEnvelope(archEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alphaAd.Send(ctx, archEnv, adapters.SendOptions{Recipients: []string{betaID.Address}, System: true}); err != nil {
+		t.Fatalf("system ROOM-ARCHIVED Send failed on archived room: %v", err)
+	}
+
+	select {
+	case got := <-wokeCh:
+		if got.Marker != "ROOM-ARCHIVED" || got.Room == nil || *got.Room != roomName {
+			t.Fatalf("unexpected ROOM-ARCHIVED envelope: %+v", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ROOM-ARCHIVED wakeup over NATS")
+	}
+}

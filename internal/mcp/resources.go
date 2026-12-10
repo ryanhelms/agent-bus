@@ -348,10 +348,36 @@ func (m *subManager) Subscribe(ctx context.Context, uri string, env map[string]s
 			_ = bc.Close()
 			return err
 		}
+		var hbDone chan struct{}
+		if bc.Identity != nil {
+			hbDone = make(chan struct{})
+			hbDur := bc.Identity.LeaseTTL() / 3
+			if hbDur < 50*time.Millisecond {
+				hbDur = 50 * time.Millisecond
+			}
+			go func() {
+				defer close(hbDone)
+				hbTicker := time.NewTicker(hbDur)
+				defer hbTicker.Stop()
+				for {
+					select {
+					case <-subCtx.Done():
+						return
+					case <-hbTicker.C:
+						if rErr := bc.Identity.RenewLease(subCtx); rErr != nil && subCtx.Err() == nil && m.onError != nil {
+							m.onError(uri, rErr)
+						}
+					}
+				}
+			}()
+		}
 		m.mu.Lock()
 		m.cancels[uri] = func() {
 			cancel()
 			unsub()
+			if hbDone != nil {
+				<-hbDone
+			}
 			_ = bc.Close()
 		}
 		m.mu.Unlock()
@@ -378,7 +404,15 @@ func (m *subManager) Subscribe(ctx context.Context, uri string, env map[string]s
 			if ad == nil {
 				continue
 			}
-			if u, uErr := ad.Subscribe(subCtx, adapters.HistoryFilter{Address: bc.Router.Self, Box: "inbox"}, func(_ adapters.InboundMessage) {
+			if u, uErr := ad.Subscribe(subCtx, adapters.HistoryFilter{
+				Address: bc.Router.Self,
+				Box:     "inbox",
+				OnError: func(e error) {
+					if subCtx.Err() == nil && m.onError != nil {
+						m.onError(uri, e)
+					}
+				},
+			}, func(_ adapters.InboundMessage) {
 				select {
 				case wakeCh <- struct{}{}:
 				default:
@@ -396,6 +430,17 @@ func (m *subManager) Subscribe(ctx context.Context, uri string, env map[string]s
 		go func() {
 			ticker := time.NewTicker(pollDur)
 			defer ticker.Stop()
+			var hbTicker *time.Ticker
+			var hbCh <-chan time.Time
+			if bc.Identity != nil {
+				hbDur := bc.Identity.LeaseTTL() / 3
+				if hbDur < 50*time.Millisecond {
+					hbDur = 50 * time.Millisecond
+				}
+				hbTicker = time.NewTicker(hbDur)
+				defer hbTicker.Stop()
+				hbCh = hbTicker.C
+			}
 			defer func() {
 				for _, u := range unsubs {
 					u()
@@ -409,6 +454,11 @@ func (m *subManager) Subscribe(ctx context.Context, uri string, env map[string]s
 						m.onError(uri, err)
 					}
 					return
+				}
+				if len(rcv.Errors) > 0 && subCtx.Err() == nil && m.onError != nil {
+					for _, rf := range rcv.Errors {
+						m.onError(uri, buserr.New(rf.Code, rf.Error))
+					}
 				}
 				curIDs := make(map[string]struct{}, len(rcv.Messages))
 				hasNew := false
@@ -430,6 +480,10 @@ func (m *subManager) Subscribe(ctx context.Context, uri string, env map[string]s
 				select {
 				case <-subCtx.Done():
 					return
+				case <-hbCh:
+					if rErr := bc.Identity.RenewLease(subCtx); rErr != nil && subCtx.Err() == nil && m.onError != nil {
+						m.onError(uri, rErr)
+					}
 				case <-wakeCh:
 					check()
 				case <-ticker.C:

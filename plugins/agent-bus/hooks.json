@@ -4,7 +4,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node ./hooks/session-start.mjs --antigravity",
+        "command": "PATH=\"/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.local/share/mise/shims:$PATH\"; NODE_BIN=\"$(command -v node || true)\"; if [ -z \"$NODE_BIN\" ]; then for d in \"$HOME\"/.nvm/versions/node/*/bin \"$HOME\"/.fnm/node-versions/*/installation/bin; do [ -x \"$d/node\" ] && NODE_BIN=\"$d/node\"; done; fi; exec \"${NODE_BIN:-node}\" ./hooks/session-start.mjs --antigravity",
         "timeout": 60
       }
     ]
