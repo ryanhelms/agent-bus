@@ -389,3 +389,88 @@ func TestServiceStatusUnhealthyNoNil(t *testing.T) {
 		t.Fatalf("unexpected stale PID status output: code=%d out=%q", code, staleOut)
 	}
 }
+
+func TestRecordsListReadsSharedNATSKVWithoutConfiguredAgent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve tcp port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	readyCh := make(chan map[string]any, 1)
+	errCh := make(chan error, 1)
+	var logBuf bytes.Buffer
+	go func() {
+		errCh <- Run(ctx, Options{
+			CWD:          tmp,
+			Env:          env,
+			Root:         root,
+			Host:         "127.0.0.1",
+			Port:         port,
+			Namespace:    "recns",
+			WriteProfile: true,
+			OnReady: func(desc map[string]any) {
+				readyCh <- desc
+			},
+		}, &logBuf)
+	}()
+
+	select {
+	case <-readyCh:
+	case err := <-errCh:
+		t.Fatalf("embedded service failed to start: %v\nlogs:\n%s", err, logBuf.String())
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for embedded service\nlogs:\n%s", logBuf.String())
+	}
+
+	// Send a HANDOFF record as agent-alpha into the shared NATS KV records bucket.
+	senderEnv := map[string]string{
+		"HOME":                 home,
+		"XDG_CONFIG_HOME":      filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":       filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_AGENT":      "agent-alpha",
+		"AGENT_BUS_HOST":       "cli",
+		"AGENT_BUS_SESSION_ID": "rec-sender",
+	}
+	var sendOut, sendErr bytes.Buffer
+	code := cli.Run(ctx, []string{"send", "--to", "agent-alpha", "--marker", "HANDOFF", "--subject", "PROJ-777 handoff", "--body", "Queue PROJ-777 into NATS KV", "--json"}, cli.Runtime{
+		CWD:    tmp,
+		Env:    senderEnv,
+		Stdout: &sendOut,
+		Stderr: &sendErr,
+	})
+	if code != cli.ExitOK {
+		t.Fatalf("send HANDOFF failed: code=%d out=%s err=%s", code, sendOut.String(), sendErr.String())
+	}
+
+	// Now run `agent-bus records list --json` WITHOUT AGENT_BUS_AGENT configured (same as fresh `setup` config & pre-compact.mjs).
+	var listOut, listErr bytes.Buffer
+	code = cli.Run(ctx, []string{"records", "list", "--json"}, cli.Runtime{
+		CWD:    tmp,
+		Env:    env,
+		Stdout: &listOut,
+		Stderr: &listErr,
+	})
+	if code != cli.ExitOK {
+		t.Fatalf("records list failed: code=%d out=%s err=%s", code, listOut.String(), listErr.String())
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(listOut.Bytes(), &rows); err != nil {
+		t.Fatalf("parse records list json: %v (%s)", err, listOut.String())
+	}
+	if len(rows) != 1 || rows[0]["marker"] != "HANDOFF" {
+		t.Fatalf("expected 1 HANDOFF record from shared NATS KV records bucket without AGENT_BUS_AGENT, got %+v", rows)
+	}
+}

@@ -1969,3 +1969,95 @@ func TestWriteTrustedProfile_DoesNotLeakLocalCAOrExternalAuthAcrossModeSwitch(t 
 	assertNatsBlockFields(t, "adapters.nats(local)", adsLocal["nats"].(map[string]any),
 		"tls://127.0.0.1:4222", false, localCA, "", "", "", "")
 }
+
+func TestDetachedServiceStartRestartPreservesDescriptorPortAndVerifiesHealth(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+
+	prevHooks := mcpControlHooksOverride
+	t.Cleanup(func() { mcpControlHooksOverride = prevHooks })
+
+	// 1. Detached restart/start must hydrate fallback port (14222), namespace, wire_codec, and tls=false from service.json.
+	var capturedOpts []Options
+	desc := map[string]any{
+		"running":    true,
+		"healthy":    true,
+		"pid":        4100,
+		"mode":       "embedded",
+		"nats_url":   "nats://127.0.0.1:14222",
+		"tls":        false,
+		"namespace":  "customns",
+		"wire_codec": "json-v1",
+	}
+	nextPID := 4200
+	mcpControlHooksOverride = &controlHooks{
+		statusFn:  func(Options) (string, error) { return "unsupported", errors.New("no systemd") },
+		controlFn: func(Options, string) (string, error) { return "Agent Bus Runtime", errors.New("no os service manager") },
+		startDetachedFn: func(o Options) (int, error) {
+			capturedOpts = append(capturedOpts, o)
+			nextPID++
+			desc = map[string]any{
+				"running":    true,
+				"healthy":    true,
+				"pid":        nextPID,
+				"mode":       "embedded",
+				"nats_url":   fmt.Sprintf("nats://127.0.0.1:%d", o.Port),
+				"tls":        !o.NoTLS,
+				"namespace":  o.Namespace,
+				"wire_codec": o.WireCodec,
+			}
+			return nextPID, nil
+		},
+		stopDetachedFn: func(string) error {
+			desc["running"] = false
+			desc["healthy"] = false
+			return nil
+		},
+		readDescriptorFn: func(string) map[string]any { return desc },
+	}
+
+	resRestart, err := MCPServiceControl(ctx, tmp, env, map[string]any{"action": "restart", "root": root})
+	if err != nil {
+		t.Fatalf("detached restart failed: %v", err)
+	}
+	if len(capturedOpts) != 1 {
+		t.Fatalf("expected 1 detached start call, got %d", len(capturedOpts))
+	}
+	got := capturedOpts[0]
+	if got.Port != 14222 || !got.NoTLS || got.Namespace != "customns" || got.WireCodec != "json-v1" {
+		t.Fatalf("detached restart failed to preserve descriptor settings: port=%d noTLS=%v ns=%q codec=%q", got.Port, got.NoTLS, got.Namespace, got.WireCodec)
+	}
+	mRes := resRestart.(map[string]any)
+	if mRes["ok"] != true || mRes["pid"] != 4201 {
+		t.Fatalf("unexpected restart result: %+v", mRes)
+	}
+
+	// 2. When spawned detached daemon dies immediately (e.g. port in use), start must NOT falsely return ok:true.
+	deadDesc := map[string]any{
+		"running":    false,
+		"healthy":    false,
+		"pid":        4100,
+		"mode":       "embedded",
+		"nats_url":   "tls://127.0.0.1:14222",
+		"last_error": "cannot bind embedded NATS on 127.0.0.1:14222: address already in use",
+	}
+	mcpControlHooksOverride = &controlHooks{
+		statusFn:         func(Options) (string, error) { return "unsupported", errors.New("no systemd") },
+		controlFn:        func(Options, string) (string, error) { return "Agent Bus Runtime", errors.New("no os service manager") },
+		startDetachedFn:  func(Options) (int, error) { return 99999999, nil },
+		stopDetachedFn:   func(string) error { return nil },
+		readDescriptorFn: func(string) map[string]any { return deadDesc },
+	}
+	if _, err := MCPServiceControl(ctx, tmp, env, map[string]any{"action": "start", "root": root}); err == nil {
+		t.Fatal("expected detached start to fail when spawned process dies immediately with last_error")
+	} else if !strings.Contains(err.Error(), "address already in use") {
+		t.Fatalf("expected error to include last_error detail, got: %v", err)
+	}
+}

@@ -5,6 +5,26 @@
       "args": [
         "-e",
         "const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process');const hasLaunch=(d)=>typeof d==='string'&&path.isAbsolute(d)&&fs.existsSync(path.join(d,'scripts','mcp-launch.mjs'));const readVer=(p)=>{for(const r of ['plugin.json',path.join('.claude-plugin','plugin.json'),path.join('.codex-plugin','plugin.json'),path.join('.antigravity-plugin','plugin.json')]){try{const j=JSON.parse(fs.readFileSync(path.join(p,r),'utf8'));const m=String(j&&j.version||'').trim().replace(/^v/,'').match(/^(\\d+)\\.(\\d+)\\.(\\d+)/);if(m)return[+m[1],+m[2],+m[3]];}catch{}}return[0,0,0];};const statM=(p)=>{try{return fs.statSync(p).mtimeMs||0;}catch{return 0;}};const cmpCand=(a,b)=>{for(let i=0;i<3;i++)if(a.v[i]!==b.v[i])return b.v[i]-a.v[i];return b.m-a.m;};const checkInstalled=(claudeDir)=>{try{const d=JSON.parse(fs.readFileSync(path.join(claudeDir,'plugins','installed_plugins.json'),'utf8'));const plugs=d&&d.plugins&&typeof d.plugins==='object'?d.plugins:{};for(const [k,arr] of Object.entries(plugs)){if(k!=='agent-bus'&&!k.startsWith('agent-bus@'))continue;const list=Array.isArray(arr)?arr:(arr&&typeof arr==='object'?[arr]:[]);for(const ent of list){if(ent&&hasLaunch(ent.installPath))return ent.installPath;}}}catch{}return null;};const checkCache=(c)=>{const hits=[];try{for(const m of fs.readdirSync(c)){const b=path.join(c,m,'agent-bus');let ents=[];try{ents=fs.readdirSync(b,{withFileTypes:true}).filter(e=>e.isDirectory()).map(e=>e.name);}catch{continue;}for(const v of ents){const p=path.join(b,v);if(hasLaunch(p))hits.push({p,v:readVer(p),m:statM(p)});}}}catch{}hits.sort(cmpCand);return hits.length?hits[0].p:null;};const findRoot=()=>{const envHit=[process.env.AGENT_BUS_PLUGIN_ROOT,process.env.CLAUDE_PLUGIN_ROOT,process.env.CODEX_PLUGIN_ROOT,process.env.ANTIGRAVITY_PLUGIN_ROOT,process.env.GEMINI_PLUGIN_ROOT,process.env.CURSOR_PLUGIN_ROOT,process.env.OPENCODE_PLUGIN_ROOT,process.env.PLUGIN_ROOT].find(hasLaunch);if(envHit)return envHit;const h=os.homedir();const claudeDir=process.env.CLAUDE_CONFIG_DIR||path.join(h,'.claude');const instHit=checkInstalled(claudeDir);if(instHit)return instHit;const bases=[process.env.CODEX_HOME||path.join(h,'.codex'),claudeDir,process.env.GEMINI_CONFIG_DIR||path.join(h,'.gemini','antigravity'),path.join(h,'.gemini','config'),path.join(h,'.gemini'),process.env.CURSOR_CONFIG_DIR||path.join(h,'.cursor'),process.env.OPENCODE_CONFIG_DIR||path.join(h,'.opencode')];for(const b of bases){const hit=checkCache(path.join(b,'plugins','cache'));if(hit)return hit;for(const cand of [path.join(b,'plugins','agent-bus'),path.join(b,'antigravity','plugins','agent-bus'),path.join(b,'config','plugins','agent-bus')]){if(hasLaunch(cand))return cand;}}return null;};const root=findRoot();if(!root){process.stderr.write('[agent-bus] plugin root not found; reinstall agent-bus plugin or set AGENT_BUS_PLUGIN_ROOT.\\n');process.exit(1);}const child=spawn(process.execPath,[path.join(root,'scripts','mcp-launch.mjs')],{stdio:'inherit',env:process.env,windowsHide:true});child.on('exit',(code,sig)=>{if(sig)process.kill(process.pid,sig);else process.exit(code??0);});child.on('error',()=>process.exit(1));for(const s of ['SIGINT','SIGTERM'])process.once(s,()=>{if(!child.killed)child.kill(s);});"
+      ],
+      "env_vars": [
+        "AGENT_BUS_NATS_TOKEN",
+        "AGENT_BUS_NATS_USER",
+        "AGENT_BUS_NATS_PASS",
+        "AGENT_BUS_NATS_PASSWORD",
+        "AGENT_BUS_CA_FILE",
+        "AGENT_BUS_CONFIG",
+        "AGENT_BUS_ROOT",
+        "AGENT_BUS_PROFILE",
+        "AGENT_BUS_AGENT",
+        "AGENT_BUS_HOST",
+        "AGENT_BUS_SESSION_ID",
+        "AGENT_BUS_WIRE_CODEC",
+        "AGENT_BUS_PLUGIN_ROOT",
+        "AGENT_BUS_BIN",
+        "AGENT_BUS_AUTO_SETUP",
+        "AGENT_BUS_SETUP_MODE",
+        "SLACK_BOT_TOKEN",
+        "SLACK_APP_TOKEN"
       ]
     }
   }
