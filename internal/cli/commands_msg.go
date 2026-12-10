@@ -79,9 +79,13 @@ func parseMachineAndProtocolFields(flags ParsedFlags) (*envelope.MachineLineFiel
 	}
 
 	var pf map[string]any
-	if fj := flags.Str("fields-json"); fj != "" {
+	fj := flags.Str("fields-json")
+	if fj == "" {
+		fj = flags.Str("fields")
+	}
+	if fj != "" {
 		if err := json.Unmarshal([]byte(fj), &pf); err != nil {
-			return nil, nil, buserr.New("usage", "--fields-json must be valid JSON object")
+			return nil, nil, buserr.New("usage", "--fields / --fields-json must be valid JSON object")
 		}
 	}
 	if fkv := flags.Strs("field"); len(fkv) > 0 {
