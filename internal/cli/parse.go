@@ -297,6 +297,10 @@ func (rt *Runtime) fail(flags ParsedFlags, err error) int {
 }
 
 func (rt *Runtime) openBus(ctx context.Context, flags ParsedFlags, readOnly, needProto, skipIdent bool) (*bus.Context, error) {
+	return rt.openBusMode(ctx, flags, readOnly, needProto, skipIdent, false)
+}
+
+func (rt *Runtime) openBusMode(ctx context.Context, flags ParsedFlags, readOnly, needProto, skipIdent, offline bool) (*bus.Context, error) {
 	runEnv := copyEnv(rt.Env)
 	if cfgFlag := flags.Str("config"); cfgFlag != "" {
 		runEnv["AGENT_BUS_CONFIG"] = cfgFlag
@@ -327,6 +331,7 @@ func (rt *Runtime) openBus(ctx context.Context, flags ParsedFlags, readOnly, nee
 		SkipIdentity: skipIdent,
 		NeedProtocol: needProto,
 		ReadOnly:     readOnly,
+		Offline:      offline,
 	})
 }
 

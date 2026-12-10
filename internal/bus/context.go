@@ -48,6 +48,7 @@ type OpenOptions struct {
 	NeedProtocol    bool
 	ReadOnly        bool
 	IdentityWrite   bool
+	Offline         bool
 	Now             func() time.Time
 	Events          *events.BusEventBus
 	Directory       identity.Directory
@@ -140,7 +141,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			dirCfg = mbCfg
 			fellBackToMailbox = true
 		}
-		if dirType == "nats" && dirCfg != nil {
+		if dirType == "nats" && dirCfg != nil && !opts.Offline {
 			cc := natsutil.ClientConfigFromMap(dirCfg)
 			if fellBackToMailbox {
 				cc.Bucket = ""
@@ -226,7 +227,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			}
 		}
 		fsFallback := state.NewFileState(filepath.Join(root, "state"), nowFn)
-		if mbType == "nats" && mbCfg != nil {
+		if mbType == "nats" && mbCfg != nil && !opts.Offline {
 			cc := natsutil.ClientConfigFromMap(mbCfg)
 			jsClient, jErr := natsutil.OpenJetStream(ctx, cc, env)
 			if jErr != nil {
@@ -236,7 +237,11 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 				return nil, jErr
 			}
 			ownsJS = append(ownsJS, jsClient)
-			buckets := natsutil.MailboxBuckets(cc.Namespace, endpoint)
+			mbBase := cc.Bucket
+			if mbBase == "" {
+				mbBase = natsutil.DefaultMailboxBucket
+			}
+			buckets := natsutil.MailboxBuckets(mbBase, endpoint)
 			provision := cc.Provision && !opts.ReadOnly
 			if st == nil {
 				stateRows, sErr := state.NewNatsKVRows(jsClient, buckets.Mailbox, provision)
@@ -292,7 +297,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 
 	var protoReg *protocol.Registry
 	var protoRT *protocol.Runtime
-	if opts.NeedProtocol || opts.Config != nil || cfg.Raw["protocol"] != nil {
+	if !opts.Offline && (opts.NeedProtocol || opts.Config != nil || cfg.Raw["protocol"] != nil) {
 		protoCfg, _ := cfg.Raw["protocol"].(map[string]any)
 		var ri protocol.ReceiptIdentity
 		if sess != nil {
@@ -446,7 +451,20 @@ type adapterDeps struct {
 
 // AdapterFactory instantiates an Adapter from the fixed type table (local, slack, nats, fake).
 func AdapterFactory(cfg *config.Config, env map[string]string, name, adType, agent string) (adapters.Adapter, error) {
-	return createAdapter(name, map[string]any{"type": adType}, adapterDeps{
+	adCfg := map[string]any{"type": adType}
+	if cfg != nil {
+		if ads, _ := cfg.Raw["adapters"].(map[string]any); ads != nil {
+			if raw, _ := ads[name].(map[string]any); raw != nil {
+				for k, v := range raw {
+					adCfg[k] = v
+				}
+				if adType != "" {
+					adCfg["type"] = adType
+				}
+			}
+		}
+	}
+	return createAdapter(name, adCfg, adapterDeps{
 		Agent:     agent,
 		Principal: agent,
 		Root:      cfg.Root(),

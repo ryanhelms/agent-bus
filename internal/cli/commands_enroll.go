@@ -56,8 +56,8 @@ func writeEnrollBlob(rt *Runtime, dest, line string) error {
 	return os.WriteFile(dest, []byte(line+"\n"), 0o600)
 }
 
-func openEnroller(ctx context.Context, rt *Runtime, flags ParsedFlags, readOnly bool) (*enroll.Enroller, *bus.Context, error) {
-	bc, err := rt.openBus(ctx, flags, readOnly, false, false)
+func openEnroller(ctx context.Context, rt *Runtime, flags ParsedFlags, readOnly, offline bool) (*enroll.Enroller, *bus.Context, error) {
+	bc, err := rt.openBusMode(ctx, flags, readOnly, false, false, offline)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -101,6 +101,24 @@ func openEnroller(ctx context.Context, rt *Runtime, flags ParsedFlags, readOnly 
 			}
 		}
 	}
+	if enCfg, _ := bc.Config.Raw["enroll"].(map[string]any); enCfg != nil {
+		if akMap, _ := enCfg["approver_keys"].(map[string]any); akMap != nil {
+			for ag, rawK := range akMap {
+				switch v := rawK.(type) {
+				case string:
+					if v != "" {
+						approverKeys[ag] = append(approverKeys[ag], v)
+					}
+				case []any:
+					for _, k := range v {
+						if ks, _ := k.(string); ks != "" {
+							approverKeys[ag] = append(approverKeys[ag], ks)
+						}
+					}
+				}
+			}
+		}
+	}
 
 	enr, err := enroll.New(enroll.Options{
 		Router:         bc.Router,
@@ -130,6 +148,9 @@ func cmdEnroll(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlag
 	a := rest[1:]
 
 	readOnly := sub == "key" || sub == "pending" || sub == "auto-status" || sub == "auto-rule-template" || sub == "exec"
+	offline := sub == "exec" || sub == "key" || sub == "auto-status" || sub == "auto" ||
+		(sub == "request" && flags.Has("out") && !flags.Bool("post")) ||
+		(sub == "accept" && flags.Has("in"))
 	if sub == "auto-rule-template" {
 		agent := ""
 		if len(a) > 0 {
@@ -163,7 +184,7 @@ func cmdEnroll(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlag
 		return ExitOK, nil
 	}
 
-	enr, bc, err := openEnroller(ctx, rt, flags, readOnly)
+	enr, bc, err := openEnroller(ctx, rt, flags, readOnly, offline)
 	if err != nil {
 		return ExitError, err
 	}
