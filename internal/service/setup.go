@@ -448,7 +448,8 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 			if opts.Service.CredsFile == "" && existingCC.CredsFile != "" {
 				opts.Service.CredsFile = existingCC.CredsFile
 			}
-			if opts.Service.CAFile == "" && !opts.Service.NoTLS && existingCC.TLS != nil && existingCC.TLS.CAFile != "" {
+			if opts.Service.CAFile == "" && !opts.Service.NoTLS && existingCC.TLS != nil && existingCC.TLS.CAFile != "" &&
+				!isManagedLocalCAFile(existingCC.TLS.CAFile, opts.Service.Root, opts.Service.TLSDir) {
 				opts.Service.CAFile = existingCC.TLS.CAFile
 			}
 		} else if targetCfgExists && len(nonLocalNonNatsRoutes) > 0 && !hasNatsRoute {

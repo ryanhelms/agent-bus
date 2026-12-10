@@ -1871,3 +1871,101 @@ func TestConfigBackupCreatedOnMutationAndSkippedWhenIdentical(t *testing.T) {
 		t.Fatalf("expected 2 backups after switching to local profile, got %v", backups3)
 	}
 }
+
+func TestWriteTrustedProfile_DoesNotLeakLocalCAOrExternalAuthAcrossModeSwitch(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+	localCA := filepath.Join(root, "tls", "ca.pem")
+
+	// 1. Simulate initial SessionStart auto-bootstrap writing local embedded NATS with local self-signed CA.
+	written, err := WriteTrustedProfile(Options{
+		Env:       env,
+		Root:      root,
+		Namespace: "bus",
+	}, "tls://127.0.0.1:4222", localCA)
+	if err != nil {
+		t.Fatalf("initial local WriteTrustedProfile failed: %v", err)
+	}
+
+	// 2. Switch to an external public-CA TLS broker without --ca-file: stale local CA must NOT be inherited!
+	_, err = WriteTrustedProfile(Options{
+		Env:          env,
+		Root:         root,
+		Namespace:    "bus",
+		ExternalNATS: "tls://public.broker.example:4222",
+		TokenEnv:     "TEAM_NATS_TOKEN",
+	}, "tls://public.broker.example:4222", "")
+	if err != nil {
+		t.Fatalf("external switch WriteTrustedProfile failed: %v", err)
+	}
+	raw, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	ads := doc["adapters"].(map[string]any)
+	protoDoc := doc["protocol"].(map[string]any)
+	assertNatsBlockFields(t, "adapters.nats", ads["nats"].(map[string]any),
+		"tls://public.broker.example:4222", false, "", "TEAM_NATS_TOKEN", "", "", "")
+	assertNatsBlockFields(t, "directory", doc["directory"].(map[string]any),
+		"tls://public.broker.example:4222", false, "", "TEAM_NATS_TOKEN", "", "", "")
+	assertNatsBlockFields(t, "mailbox", doc["mailbox"].(map[string]any),
+		"tls://public.broker.example:4222", true, "", "TEAM_NATS_TOKEN", "", "", "")
+	assertNatsBlockFields(t, "protocol.registry", protoDoc["registry"].(map[string]any),
+		"tls://public.broker.example:4222", false, "", "TEAM_NATS_TOKEN", "", "", "")
+
+	// 3. Switching from external broker with custom CA to plain non-TLS nats:// must drop tls.ca_file.
+	_, err = WriteTrustedProfile(Options{
+		Env:          env,
+		Root:         root,
+		Namespace:    "bus",
+		ExternalNATS: "tls://private.broker.example:4222",
+		CAFile:       "/etc/certs/private-ca.pem",
+		TokenEnv:     "TEAM_NATS_TOKEN",
+	}, "tls://private.broker.example:4222", "/etc/certs/private-ca.pem")
+	if err != nil {
+		t.Fatalf("private external WriteTrustedProfile failed: %v", err)
+	}
+	_, err = WriteTrustedProfile(Options{
+		Env:          env,
+		Root:         root,
+		Namespace:    "bus",
+		ExternalNATS: "nats://plain.broker.example:4222",
+	}, "nats://plain.broker.example:4222", "")
+	if err != nil {
+		t.Fatalf("plain external WriteTrustedProfile failed: %v", err)
+	}
+	rawPlain, _ := os.ReadFile(written)
+	var docPlain map[string]any
+	_ = json.Unmarshal(rawPlain, &docPlain)
+	adsPlain := docPlain["adapters"].(map[string]any)
+	assertNatsBlockFields(t, "adapters.nats(plain)", adsPlain["nats"].(map[string]any),
+		"nats://plain.broker.example:4222", false, "", "TEAM_NATS_TOKEN", "", "", "")
+
+	// 4. Switching from external broker back to local embedded service must NOT inherit stale external token/auth.
+	_, err = WriteTrustedProfile(Options{
+		Env:       env,
+		Root:      root,
+		Namespace: "bus",
+	}, "tls://127.0.0.1:4222", localCA)
+	if err != nil {
+		t.Fatalf("switch back to local WriteTrustedProfile failed: %v", err)
+	}
+	rawLocal, _ := os.ReadFile(written)
+	var docLocal map[string]any
+	_ = json.Unmarshal(rawLocal, &docLocal)
+	adsLocal := docLocal["adapters"].(map[string]any)
+	assertNatsBlockFields(t, "adapters.nats(local)", adsLocal["nats"].(map[string]any),
+		"tls://127.0.0.1:4222", false, localCA, "", "", "", "")
+}

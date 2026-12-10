@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.2.4",
+  "version": "2.2.5",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, rooms, protocol barriers, and native MCP across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -81,6 +81,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.2.5",
+      "date": "2026-12-10",
+      "summary": "Prevent local self-signed CA and external auth credentials from leaking across embedded/external NATS profile switches."
+    },
     {
       "version": "2.2.4",
       "date": "2026-12-10",
