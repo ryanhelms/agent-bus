@@ -1,12 +1,22 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   EXPECTED_WIRE_VERSION,
   MIN_BINARY_VERSION,
   isWorkspaceOrUnsafePath,
   resolveTrustedBinary,
 } from "./locate-binary.mjs";
+
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
 
 export function mapPlatformArch(platform = process.platform, arch = process.arch) {
   const goosMap = {
@@ -110,6 +120,169 @@ function readJSONSafe(filePath) {
   }
 }
 
+function readTextSafe(filePath) {
+  try {
+    if (!filePath || !existsSync(filePath)) return "";
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function hasMcpServerEntry(doc, name = "agent-bus") {
+  if (!doc || typeof doc !== "object") return false;
+  if (
+    doc.mcpServers &&
+    typeof doc.mcpServers === "object" &&
+    Object.prototype.hasOwnProperty.call(doc.mcpServers, name)
+  ) {
+    return true;
+  }
+  if (
+    doc.mcp &&
+    typeof doc.mcp === "object" &&
+    Object.prototype.hasOwnProperty.call(doc.mcp, name)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Inspect local harness config directories (read-only, offline, <5ms, zero writes)
+ * to report which AI harnesses are installed and whether agent-bus is wired into them.
+ */
+export function detectHarnesses(env = process.env) {
+  const home = resolveHome(env);
+
+  // Claude Code
+  const claudeDir = env.CLAUDE_CONFIG_DIR || join(home, ".claude");
+  const claudeInstalled = existsSync(claudeDir);
+  const claudeSettingsPath = join(claudeDir, "settings.json");
+  const claudeInstalledPluginsPath = join(claudeDir, "plugins", "installed_plugins.json");
+  let claudeConfigured = false;
+  if (claudeInstalled) {
+    const settingsDoc = readJSONSafe(claudeSettingsPath);
+    const enabledInSettings =
+      settingsDoc?.enabledPlugins && typeof settingsDoc.enabledPlugins === "object"
+        ? Object.entries(settingsDoc.enabledPlugins).some(
+            ([k, v]) => (k === "agent-bus" || k.startsWith("agent-bus@")) && Boolean(v),
+          )
+        : false;
+    const mcpInSettings = hasMcpServerEntry(settingsDoc, "agent-bus");
+    const installedDoc = readJSONSafe(claudeInstalledPluginsPath);
+    const pluginsMap =
+      installedDoc?.plugins && typeof installedDoc.plugins === "object" ? installedDoc.plugins : null;
+    const inInstalledPlugins = pluginsMap
+      ? Object.entries(pluginsMap).some(([k, v]) => {
+          if (k !== "agent-bus" && !k.startsWith("agent-bus@")) return false;
+          if (Array.isArray(v)) return v.length > 0;
+          return Boolean(v && typeof v === "object");
+        })
+      : false;
+    claudeConfigured = enabledInSettings || mcpInSettings || inInstalledPlugins;
+  }
+
+  // Codex
+  const codexDir = env.CODEX_HOME || join(home, ".codex");
+  const codexInstalled = existsSync(codexDir);
+  const codexConfigPath = join(codexDir, "config.toml");
+  let codexConfigured = false;
+  if (codexInstalled) {
+    const toml = readTextSafe(codexConfigPath);
+    const inToml = toml.split(/\r?\n/).some((line) => {
+      const trimmed = line.trim();
+      return trimmed !== "" && !trimmed.startsWith("#") && trimmed.includes("agent-bus");
+    });
+    codexConfigured = inToml || existsSync(join(codexDir, "plugins", "agent-bus"));
+  }
+
+  // Antigravity
+  let geminiRoot = join(home, ".gemini");
+  let agDir = join(geminiRoot, "antigravity");
+  let geminiConfigDir = join(geminiRoot, "config");
+  if (env.GEMINI_CONFIG_DIR) {
+    const base = basename(env.GEMINI_CONFIG_DIR);
+    if (base === "config") {
+      geminiConfigDir = env.GEMINI_CONFIG_DIR;
+      geminiRoot = dirname(env.GEMINI_CONFIG_DIR);
+      agDir = join(geminiRoot, "antigravity");
+    } else if (base === "antigravity") {
+      agDir = env.GEMINI_CONFIG_DIR;
+      geminiRoot = dirname(env.GEMINI_CONFIG_DIR);
+      geminiConfigDir = join(geminiRoot, "config");
+    } else {
+      geminiRoot = env.GEMINI_CONFIG_DIR;
+      agDir = join(geminiRoot, "antigravity");
+      geminiConfigDir = join(geminiRoot, "config");
+    }
+  }
+  const agInstalled = existsSync(agDir) || existsSync(geminiConfigDir);
+  const agConfigPath = join(agDir, "mcp_config.json");
+  let agConfigured = false;
+  if (agInstalled) {
+    const agMcpDoc = readJSONSafe(agConfigPath);
+    const inMcpConfig = Boolean(
+      agMcpDoc?.mcpServers &&
+        typeof agMcpDoc.mcpServers === "object" &&
+        Object.prototype.hasOwnProperty.call(agMcpDoc.mcpServers, "agent-bus"),
+    );
+    const inGeminiPlugin =
+      existsSync(join(geminiConfigDir, "plugins", "agent-bus", "scripts", "mcp-launch.mjs")) ||
+      existsSync(join(agDir, "plugins", "agent-bus", "scripts", "mcp-launch.mjs"));
+    agConfigured = inMcpConfig || inGeminiPlugin;
+  }
+
+  // Cursor
+  const cursorDir = env.CURSOR_CONFIG_DIR || join(home, ".cursor");
+  const cursorInstalled = existsSync(cursorDir);
+  const cursorConfigPath = join(cursorDir, "mcp.json");
+  const cursorConfigured = cursorInstalled && hasMcpServerEntry(readJSONSafe(cursorConfigPath), "agent-bus");
+
+  // OpenCode
+  const opencodeDir = env.OPENCODE_CONFIG_DIR || join(home, ".opencode");
+  const opencodeInstalled = existsSync(opencodeDir);
+  const opencodeJsonPath = join(opencodeDir, "opencode.json");
+  const opencodeMcpPath = join(opencodeDir, "mcp.json");
+  const opencodeConfigured =
+    opencodeInstalled &&
+    (hasMcpServerEntry(readJSONSafe(opencodeJsonPath), "agent-bus") ||
+      hasMcpServerEntry(readJSONSafe(opencodeMcpPath), "agent-bus"));
+  const opencodeConfigPath = existsSync(opencodeJsonPath)
+    ? opencodeJsonPath
+    : existsSync(opencodeMcpPath)
+      ? opencodeMcpPath
+      : opencodeJsonPath;
+
+  return {
+    claude: {
+      installed: claudeInstalled,
+      configured: claudeConfigured,
+      configPath: claudeSettingsPath,
+    },
+    codex: {
+      installed: codexInstalled,
+      configured: codexConfigured,
+      configPath: codexConfigPath,
+    },
+    antigravity: {
+      installed: agInstalled,
+      configured: agConfigured,
+      configPath: agConfigPath,
+    },
+    cursor: {
+      installed: cursorInstalled,
+      configured: cursorConfigured,
+      configPath: cursorConfigPath,
+    },
+    opencode: {
+      installed: opencodeInstalled,
+      configured: opencodeConfigured,
+      configPath: opencodeConfigPath,
+    },
+  };
+}
+
 function firstNatsUrl(cfg) {
   if (!cfg || typeof cfg !== "object") return "";
   const adapters = cfg.adapters && typeof cfg.adapters === "object" ? cfg.adapters : {};
@@ -163,14 +336,28 @@ export function detectState({
 
   const binary = resolveTrustedBinary({ env, cwd, expectedWireVersion, minVersion });
   const routes = Array.isArray(cfgDoc?.routes) ? cfgDoc.routes.map(String) : [];
+  const hasSlack = routes.includes("slack");
+  const hasCustomRoutes = routes.some((r) => r !== "local" && r !== "nats");
   const natsUrl = firstNatsUrl(cfgDoc);
   const isExternalNats = Boolean(natsUrl && !isLoopbackUrl(natsUrl));
+  const servicePid =
+    Number.isInteger(serviceDoc?.pid) && serviceDoc.pid > 0 ? serviceDoc.pid : null;
+  const pidStale =
+    servicePid !== null &&
+    (serviceDoc?.running === true || serviceDoc?.healthy === true) &&
+    !isPidAlive(servicePid);
+  const stalePid = pidStale ? servicePid : null;
   const serviceHealthy = Boolean(
     serviceDoc &&
       serviceDoc.running === true &&
       serviceDoc.healthy === true &&
-      serviceDoc.draining !== true,
+      serviceDoc.draining !== true &&
+      !pidStale,
   );
+  const harnesses = detectHarnesses(env);
+  const unconfiguredHarnesses = Object.entries(harnesses)
+    .filter(([, info]) => info.installed && !info.configured)
+    .map(([name]) => name);
 
   let state = "ready";
   const recommendedActions = [];
@@ -184,14 +371,20 @@ export function detectState({
     state = incompatible ? "incompatible_binary" : "missing_binary";
     recommendedActions.push(
       `Install signed agent-bus (>= ${minVersion}, wire ${expectedWireVersion}) into ${installDir}`,
-      "Run agent-bus setup --mode auto",
     );
+    if (!(hasSlack || hasCustomRoutes || isExternalNats || serviceHealthy)) {
+      recommendedActions.push("Run agent-bus setup --mode auto");
+    }
   } else if (cfgDoc && routes.includes("nats")) {
     if (isExternalNats || serviceHealthy) {
       state = "ready";
     } else {
       state = "service_stopped";
-      recommendedActions.push("Start local Agent Bus service via agent-bus setup --mode service");
+      recommendedActions.push(
+        stalePid
+          ? `Start local Agent Bus service via agent-bus setup --mode service (previous service PID ${stalePid} is no longer running)`
+          : "Start local Agent Bus service via agent-bus setup --mode service",
+      );
     }
   } else if (
     (cfgDoc && routes.length > 0) ||
@@ -232,21 +425,29 @@ export function detectState({
       routes,
       natsUrl: natsUrl || null,
       isExternalNats,
+      hasSlack,
+      hasCustomRoutes,
     },
     onboarding: {
       exists: Boolean(onboardingDoc),
       mode: onboardingDoc?.mode || null,
       version: onboardingDoc?.version || null,
       completedAt: onboardingDoc?.completed_at || null,
+      fallbackReason: onboardingDoc?.fallback_reason || null,
     },
     service: {
       exists: Boolean(serviceDoc),
-      running: Boolean(serviceDoc?.running),
+      running: Boolean(serviceDoc?.running) && !pidStale,
       healthy: serviceHealthy,
       draining: Boolean(serviceDoc?.draining),
+      pid: servicePid,
+      stalePid,
       mode: serviceDoc?.mode || null,
       natsUrl: serviceDoc?.nats_url || null,
+      lastError: serviceDoc?.last_error || null,
     },
+    harnesses,
+    unconfiguredHarnesses,
     recommendedActions,
   };
 }

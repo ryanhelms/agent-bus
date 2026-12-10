@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/signal"
@@ -91,7 +92,102 @@ type Descriptor struct {
 	StartedAt     string   `json:"started_at"`
 	UpdatedAt     string   `json:"updated_at"`
 	StoppedAt     string   `json:"stopped_at,omitempty"`
+	LastError     string   `json:"last_error,omitempty"`
 	Hosts         []string `json:"hosts,omitempty"`
+}
+
+func probeTCPPort(host string, port int) error {
+	if strings.TrimSpace(host) == "" {
+		host = "127.0.0.1"
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return err
+	}
+	_ = ln.Close()
+	return nil
+}
+
+func isIsolatedHomeEnv(env map[string]string) bool {
+	if env == nil {
+		return false
+	}
+	envHome := strings.TrimSpace(env["HOME"])
+	if envHome == "" {
+		return false
+	}
+	realHome, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(realHome) == "" {
+		return false
+	}
+	return filepath.Clean(envHome) != filepath.Clean(realHome)
+}
+
+func strOrNone(v any) string {
+	if v == nil {
+		return "none"
+	}
+	s := strings.TrimSpace(fmt.Sprint(v))
+	if s == "" || s == "<nil>" {
+		return "none"
+	}
+	return s
+}
+
+func backupConfigIfModified(target string, nextDoc map[string]any) (string, error) {
+	existing, err := os.ReadFile(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	nextRaw, err := json.MarshalIndent(nextDoc, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	nextRaw = append(nextRaw, '\n')
+	if bytes.Equal(existing, nextRaw) {
+		return "", nil
+	}
+	stamp := time.Now().UTC().Format("20060102150405")
+	backupPath := fmt.Sprintf("%s.bak-%s", target, stamp)
+	for i := 1; ; i++ {
+		if _, statErr := os.Stat(backupPath); os.IsNotExist(statErr) {
+			break
+		}
+		backupPath = fmt.Sprintf("%s.bak-%s-%d", target, stamp, i)
+	}
+	if err := os.WriteFile(backupPath, existing, 0o600); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(backupPath, 0o600)
+	return backupPath, nil
+}
+
+func persistServiceFailure(opts Options, mode, logPath, errMsg string) {
+	descPath := filepath.Join(opts.Root, "service.json")
+	doc := map[string]any{}
+	if raw, err := os.ReadFile(descPath); err == nil {
+		_ = json.Unmarshal(raw, &doc)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	doc["installed"] = isServiceInstalled(opts)
+	doc["running"] = false
+	doc["healthy"] = false
+	doc["draining"] = false
+	if mode != "" {
+		doc["mode"] = mode
+	}
+	if opts.Namespace != "" {
+		doc["namespace"] = opts.Namespace
+	}
+	if logPath != "" {
+		doc["log_file"] = logPath
+	}
+	doc["last_error"] = secrets.ScrubText(errMsg)
+	doc["updated_at"] = nowStr
+	_ = writeJSONAtomic(descPath, doc, 0o600)
 }
 
 func writeJSONAtomic(path string, v any, mode os.FileMode) error {
@@ -345,6 +441,9 @@ func WriteTrustedProfile(opts Options, natsURL, caFile string) (string, error) {
 	protoDoc["registry"] = buildNatsBlock(false)
 	doc["protocol"] = protoDoc
 
+	if _, err := backupConfigIfModified(target, doc); err != nil {
+		return "", err
+	}
 	if err := writeJSONAtomic(target, doc, 0o600); err != nil {
 		return "", err
 	}
@@ -421,6 +520,24 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 			}
 		}
 	} else {
+		port := opts.Port
+		if port == 0 {
+			port = 4222
+		}
+		if port > 0 {
+			if probeErr := probeTCPPort(opts.Host, port); probeErr != nil {
+				suggestPort := 14222
+				if port == suggestPort {
+					suggestPort = 14223
+				}
+				msg := fmt.Sprintf("cannot bind embedded NATS on %s: address already in use (another process such as a standalone nats-server is listening on this port). Re-run with --port %d or --external-nats <url>",
+					net.JoinHostPort(opts.Host, strconv.Itoa(port)), suggestPort)
+				logLine("ERROR: %s (%v)", msg, probeErr)
+				persistServiceFailure(opts, mode, logPath, msg)
+				return buserr.New("port_in_use", msg)
+			}
+		}
+
 		sanHosts := collectSANHosts(opts)
 		var natsTLS *tls.Config
 		if !opts.NoTLS {
@@ -441,10 +558,6 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 			logLine("TLS PKI ready (ca_fingerprint=%s)", caFP)
 		}
 
-		port := opts.Port
-		if port == 0 {
-			port = 4222
-		}
 		storeDir := filepath.Join(opts.Root, "nats-store")
 		_ = os.MkdirAll(storeDir, 0o700)
 		srvOpts := &natsserver.Options{
@@ -463,12 +576,17 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		}
 		embeddedSrv, err = natsserver.NewServer(srvOpts)
 		if err != nil {
+			logLine("ERROR: embedded NATS initialization failed: %v", err)
+			persistServiceFailure(opts, mode, logPath, err.Error())
 			return err
 		}
 		go embeddedSrv.Start()
 		if !embeddedSrv.ReadyForConnections(10 * time.Second) {
 			embeddedSrv.Shutdown()
-			return buserr.New("nats_unavailable", "embedded NATS JetStream did not become ready within 10s")
+			msg := "embedded NATS JetStream did not become ready within 10s"
+			logLine("ERROR: %s", msg)
+			persistServiceFailure(opts, mode, logPath, msg)
+			return buserr.New("nats_unavailable", msg)
 		}
 		clientURL := embeddedSrv.ClientURL()
 		if parsed, pErr := url.Parse(clientURL); pErr == nil {
@@ -716,7 +834,7 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 	descPath := filepath.Join(opts.Root, "service.json")
 	startedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	desc := Descriptor{
-		Installed:     isServiceInstalled(opts.Profile),
+		Installed:     isServiceInstalled(opts),
 		Running:       true,
 		Healthy:       true,
 		Draining:      false,
@@ -924,8 +1042,11 @@ func serviceConfig(opts Options) *kservice.Config {
 	}
 }
 
-func isServiceInstalled(profile string) bool {
-	s, err := kservice.New(&serviceProgram{}, serviceConfig(Options{Profile: profile}))
+func isServiceInstalled(opts Options) bool {
+	if isIsolatedHomeEnv(opts.Env) {
+		return false
+	}
+	s, err := kservice.New(&serviceProgram{}, serviceConfig(Options{Profile: opts.Profile}))
 	if err != nil {
 		return false
 	}
@@ -1025,34 +1146,33 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 		return cli.ExitOK, nil
 
 	case "status":
-		desc := bus.ReadServiceDescriptor(opts.Root)
-		if pid := descriptorPID(desc); pid > 0 && !isPIDAlive(pid) {
-			desc["running"] = false
-			desc["healthy"] = false
-			desc["stale_pid"] = pid
-		}
-		svc, err := kservice.New(&serviceProgram{opts: opts}, serviceConfig(opts))
-		osStatus := "unsupported"
-		if err == nil {
-			if st, sErr := svc.Status(); sErr == nil {
-				osStatus = kserviceStatusString(st)
-			} else if strings.Contains(sErr.Error(), "not installed") {
-				osStatus = "not_installed"
-			}
-		}
-		desc["os_service"] = osStatus
+		desc := inspectServiceStatus(opts, resolveControlHooks(serviceStatusHooksOverride))
+		running, _ := desc["running"].(bool)
+		healthy, _ := desc["healthy"].(bool)
+		draining, _ := desc["draining"].(bool)
+		effectiveStatus := strOrNone(desc["effective_status"])
+		osStatus := strOrNone(desc["os_service"])
 		out, _ := json.MarshalIndent(desc, "", "  ")
 		if flags.Bool("json") {
 			_, _ = fmt.Fprintln(rt.Stdout, string(out))
 		} else {
-			_, _ = fmt.Fprintf(rt.Stdout, "service status=%s running=%v mode=%v nats=%v\n", osStatus, desc["running"], desc["mode"], desc["nats_url"])
+			_, _ = fmt.Fprintf(rt.Stdout, "service status=%s os_service=%s running=%v healthy=%v mode=%s nats=%s\n",
+				effectiveStatus, osStatus, running, healthy, strOrNone(desc["mode"]), strOrNone(desc["nats_url"]))
+			if effectiveStatus == "unhealthy" {
+				detail := strOrNone(desc["last_error"])
+				if detail == "none" {
+					detail = "OS service is running but runtime has not reported healthy"
+				}
+				_, _ = fmt.Fprintf(rt.Stdout, "detail: %s (run 'agent-bus service logs' or 'agent-bus setup --mode service' to repair, or 'agent-bus service uninstall' to remove)\n", detail)
+			}
 		}
 		if flags.Bool("healthy") {
-			running, _ := desc["running"].(bool)
-			healthy, _ := desc["healthy"].(bool)
-			draining, _ := desc["draining"].(bool)
 			if !running || !healthy || draining {
-				return cli.ExitError, buserr.New("service_unhealthy", fmt.Sprintf("service not healthy (running=%v healthy=%v draining=%v)", running, healthy, draining))
+				msg := fmt.Sprintf("service not healthy (status=%s running=%v healthy=%v draining=%v)", effectiveStatus, running, healthy, draining)
+				if le := strOrNone(desc["last_error"]); le != "none" {
+					msg += ": " + le
+				}
+				return cli.ExitError, buserr.New("service_unhealthy", msg)
 			}
 		}
 		return cli.ExitOK, nil
@@ -1120,7 +1240,80 @@ type controlHooks struct {
 	readDescriptorFn func(root string) map[string]any
 }
 
-var mcpControlHooksOverride *controlHooks
+var (
+	mcpControlHooksOverride    *controlHooks
+	serviceStatusHooksOverride *controlHooks
+)
+
+func inspectServiceStatus(opts Options, hooks controlHooks) map[string]any {
+	desc := cloneDescriptorMap(hooks.readDescriptorFn(opts.Root))
+	if pid := descriptorPID(desc); pid > 0 && !isPIDAlive(pid) {
+		desc["running"] = false
+		desc["healthy"] = false
+		desc["stale_pid"] = pid
+	}
+	osStatus := "unsupported"
+	if st, sErr := hooks.statusFn(opts); sErr == nil && st != "" {
+		osStatus = st
+	}
+	desc["os_service"] = osStatus
+
+	running, _ := desc["running"].(bool)
+	healthy, _ := desc["healthy"].(bool)
+	draining, _ := desc["draining"].(bool)
+	desc["running"] = running
+	desc["healthy"] = healthy
+
+	effectiveStatus := osStatus
+	switch {
+	case running && healthy && !draining:
+		effectiveStatus = "healthy"
+	case draining:
+		effectiveStatus = "draining"
+	case osStatus == "running" && (!running || !healthy):
+		effectiveStatus = "unhealthy"
+		desc["crash_loop_suspected"] = true
+		if strOrNone(desc["last_error"]) == "none" {
+			if logErr := lastErrorFromServiceLog(filepath.Join(opts.Root, "logs", "service.log")); logErr != "" {
+				desc["last_error"] = logErr
+			}
+		}
+	case running && !healthy:
+		effectiveStatus = "unhealthy"
+	case osStatus == "stopped":
+		effectiveStatus = "stopped"
+	case osStatus == "not_installed":
+		effectiveStatus = "not_installed"
+	}
+	desc["effective_status"] = effectiveStatus
+	return desc
+}
+
+func lastErrorFromServiceLog(logPath string) string {
+	lines, _, exists, err := readTailLogLines(logPath, 50)
+	if err != nil || !exists || len(lines) == 0 {
+		return ""
+	}
+	errorMarkers := []string{"error", "failed", "cannot bind", "address already in use", "port_in_use", "unavailable", "fatal", "panic"}
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		for _, m := range errorMarkers {
+			if strings.Contains(lower, m) {
+				return line
+			}
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return ""
+}
 
 func defaultControlHooks() controlHooks {
 	return controlHooks{

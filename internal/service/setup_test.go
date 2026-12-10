@@ -1305,3 +1305,569 @@ func TestCreateExtensionHostForwardsWiretapFormat(t *testing.T) {
 		t.Fatalf("expected bad_config for invalid wiretap format in CreateExtensionHost, got %v", err)
 	}
 }
+
+func TestSetupAutoPreservesExistingSlackConfig(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_AGENT": "agent-slack",
+	}
+
+	slackCfg := map[string]any{
+		"agent":  "agent-slack",
+		"root":   root,
+		"routes": []string{"slack"},
+		"adapters": map[string]any{
+			"slack": map[string]any{
+				"type":      "slack",
+				"token_env": "AGENT_BUS_SLACK_TOK",
+				"channel":   "C12345678",
+			},
+		},
+	}
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	origBytes, _ := json.MarshalIndent(slackCfg, "", "  ")
+	origBytes = append(origBytes, '\n')
+	if err := os.WriteFile(cfgPath, origBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	res, err := Setup(ctx, SetupOptions{
+		Service: Options{
+			CWD:  tmp,
+			Env:  env,
+			Root: root,
+		},
+		Mode: "auto",
+		ServiceStatusFn: func(opts Options) (string, error) {
+			t.Fatal("ServiceStatusFn must not be called when preserving existing Slack config")
+			return "", nil
+		},
+		ServiceControlFn: func(opts Options, action string) error {
+			t.Fatalf("ServiceControlFn(%q) must not be called when preserving existing Slack config", action)
+			return nil
+		},
+		StartDetachedFn: func(opts Options) (int, error) {
+			t.Fatal("StartDetachedFn must not be called when preserving existing Slack config")
+			return 0, nil
+		},
+		ProbePortFn: func(host string, port int) error {
+			t.Fatalf("ProbePortFn(%s:%d) must not be called when preserving existing Slack config", host, port)
+			return nil
+		},
+		VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+			if mode != "slack" {
+				t.Fatalf("expected verify mode=slack, got %q", mode)
+			}
+			return "agent-slack@host", []string{"slack"}, nil
+		},
+	}, &buf)
+	if err != nil {
+		t.Fatalf("Setup(auto with existing slack config) failed: %v\nlog:\n%s", err, buf.String())
+	}
+	if !res.OK || !res.Ready || res.Mode != "slack" || res.ServiceHealthy || res.ConfigPath != cfgPath {
+		t.Fatalf("unexpected result preserving slack config: %+v", res)
+	}
+	if !strings.Contains(buf.String(), "Preserving existing configured routes ([slack])") {
+		t.Fatalf("expected preservation log line, got:\n%s", buf.String())
+	}
+	afterBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(origBytes, afterBytes) {
+		t.Fatalf("existing Slack config.json was mutated!\nbefore:\n%s\nafter:\n%s", string(origBytes), string(afterBytes))
+	}
+	if rec := ReadOnboarding(root); rec == nil || rec.Mode != "slack" {
+		t.Fatalf("expected onboarding mode=slack, got %+v", rec)
+	}
+
+	// Verification failure on preserved Slack config must NEVER overwrite config.json to local.
+	_, verifyErr := Setup(ctx, SetupOptions{
+		Service: Options{
+			CWD:  tmp,
+			Env:  env,
+			Root: root,
+		},
+		Mode: "auto",
+		VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+			return "", nil, buserr.New("credential_missing", "slack credential not present in shell env")
+		},
+	}, nil)
+	if verifyErr == nil || !buserr.HasCode(verifyErr, "setup_verify_failed") {
+		t.Fatalf("expected setup_verify_failed, got %v", verifyErr)
+	}
+	afterErrBytes, _ := os.ReadFile(cfgPath)
+	if !bytes.Equal(origBytes, afterErrBytes) {
+		t.Fatalf("failed verification must not mutate existing Slack config.json")
+	}
+
+	// Non-slack custom route (e.g. fake) is preserved with mode="preserved".
+	customDir := t.TempDir()
+	customHome := filepath.Join(customDir, "home")
+	customRoot := filepath.Join(customHome, ".local", "state", "agent-bus")
+	customCfgDir := filepath.Join(customHome, ".config", "agent-bus")
+	_ = os.MkdirAll(customCfgDir, 0o700)
+	customEnv := map[string]string{
+		"HOME":            customHome,
+		"XDG_CONFIG_HOME": filepath.Join(customHome, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(customHome, ".local", "state"),
+	}
+	customCfgPath := filepath.Join(customCfgDir, "config.json")
+	customRaw, _ := json.MarshalIndent(map[string]any{
+		"root":   customRoot,
+		"routes": []string{"fake"},
+		"adapters": map[string]any{
+			"fake": map[string]any{"type": "fake"},
+		},
+	}, "", "  ")
+	_ = os.WriteFile(customCfgPath, customRaw, 0o600)
+
+	customRes, err := Setup(ctx, SetupOptions{
+		Service: Options{CWD: customDir, Env: customEnv, Root: customRoot},
+		Mode:    "auto",
+		VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+			return "agent-custom@host", []string{"fake"}, nil
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Setup(auto custom route) failed: %v", err)
+	}
+	if customRes.Mode != "preserved" {
+		t.Fatalf("expected mode=preserved for non-slack custom route, got %+v", customRes)
+	}
+	gotCustomRaw, _ := os.ReadFile(customCfgPath)
+	if !bytes.Equal(customRaw, gotCustomRaw) {
+		t.Fatalf("custom config.json must not be modified")
+	}
+}
+
+func TestSetupAutoPortConflictSelectsFallbackPort(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fresh install selects 14222 when 4222 is busy", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		root := filepath.Join(home, ".local", "state", "agent-bus")
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+			"AGENT_BUS_AGENT": "agent-port",
+		}
+
+		var actions []string
+		installedPort := 0
+		var desc map[string]any
+		var buf bytes.Buffer
+		res, err := Setup(ctx, SetupOptions{
+			Service: Options{
+				CWD:  tmp,
+				Env:  env,
+				Root: root,
+			},
+			Mode:          "auto",
+			HealthTimeout: 2 * time.Second,
+			PollInterval:  10 * time.Millisecond,
+			ProbePortFn: func(host string, port int) error {
+				if port == 4222 {
+					return errors.New("listen tcp 127.0.0.1:4222: bind: address already in use")
+				}
+				return nil
+			},
+			ServiceStatusFn: func(opts Options) (string, error) {
+				if installedPort == 0 {
+					return "not_installed", nil
+				}
+				return "stopped", nil
+			},
+			ServiceControlFn: func(opts Options, action string) error {
+				actions = append(actions, action)
+				if action == "install" {
+					installedPort = opts.Port
+				}
+				if action == "start" {
+					desc = map[string]any{
+						"running":  true,
+						"healthy":  true,
+						"draining": false,
+						"mode":     "embedded",
+						"nats_url": fmt.Sprintf("tls://127.0.0.1:%d", opts.Port),
+					}
+				}
+				return nil
+			},
+			ReadDescriptorFn: func(string) map[string]any { return desc },
+			VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+				return "agent-port@host", []string{"nats"}, nil
+			},
+		}, &buf)
+		if err != nil {
+			t.Fatalf("Setup(auto with 4222 busy) failed: %v\nlog:\n%s", err, buf.String())
+		}
+		if res.Mode != "service" || !res.ServiceHealthy || res.NATSURL != "tls://127.0.0.1:14222" {
+			t.Fatalf("expected service on fallback port 14222, got %+v", res)
+		}
+		if installedPort != 14222 {
+			t.Fatalf("expected OS service installed with port 14222, got %d", installedPort)
+		}
+		wantLog := "Port 127.0.0.1:4222 is already in use by another process; using non-conflicting port 127.0.0.1:14222 for embedded NATS."
+		if !strings.Contains(buf.String(), wantLog) {
+			t.Fatalf("expected conflict log %q, got:\n%s", wantLog, buf.String())
+		}
+		cfgRaw, err := os.ReadFile(res.ConfigPath)
+		if err != nil || !strings.Contains(string(cfgRaw), "tls://127.0.0.1:14222") {
+			t.Fatalf("expected config.json to reference tls://127.0.0.1:14222, err=%v raw=%s", err, string(cfgRaw))
+		}
+		if strings.Join(actions, ",") != "install,start" {
+			t.Fatalf("expected [install,start], got %v", actions)
+		}
+	})
+
+	t.Run("previously installed service on conflicting port is reinstalled on fallback port", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		root := filepath.Join(home, ".local", "state", "agent-bus")
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		}
+
+		osState := "running"
+		var actions []string
+		installedPort := 4222
+		var desc map[string]any
+		res, err := Setup(ctx, SetupOptions{
+			Service:       Options{CWD: tmp, Env: env, Root: root},
+			Mode:          "auto",
+			HealthTimeout: 2 * time.Second,
+			PollInterval:  10 * time.Millisecond,
+			ProbePortFn: func(host string, port int) error {
+				if port == 4222 {
+					return errors.New("address already in use")
+				}
+				return nil
+			},
+			ServiceStatusFn: func(opts Options) (string, error) { return osState, nil },
+			ServiceControlFn: func(opts Options, action string) error {
+				actions = append(actions, action)
+				switch action {
+				case "stop":
+					osState = "stopped"
+				case "uninstall":
+					osState = "not_installed"
+				case "install":
+					osState = "stopped"
+					installedPort = opts.Port
+				case "start":
+					osState = "running"
+					desc = map[string]any{
+						"running":  true,
+						"healthy":  true,
+						"mode":     "embedded",
+						"nats_url": fmt.Sprintf("tls://127.0.0.1:%d", installedPort),
+					}
+				}
+				return nil
+			},
+			ReadDescriptorFn: func(string) map[string]any { return desc },
+			VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+				return "agent@host", []string{"nats"}, nil
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Setup reinstall on fallback port failed: %v", err)
+		}
+		if res.NATSURL != "tls://127.0.0.1:14222" || installedPort != 14222 {
+			t.Fatalf("expected reinstalled service on 14222, got res=%+v installedPort=%d", res, installedPort)
+		}
+		if strings.Join(actions, ",") != "stop,uninstall,install,start" {
+			t.Fatalf("expected [stop,uninstall,install,start], got %v", actions)
+		}
+	})
+
+	t.Run("existing loopback NATS config preserves custom port under auto mode", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		root := filepath.Join(home, ".local", "state", "agent-bus")
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		}
+		if _, err := WriteTrustedProfile(Options{Env: env, Root: root, Namespace: "default"}, "tls://127.0.0.1:14225", ""); err != nil {
+			t.Fatal(err)
+		}
+
+		var desc map[string]any
+		installedPort := 0
+		res, err := Setup(ctx, SetupOptions{
+			Service:       Options{CWD: tmp, Env: env, Root: root},
+			Mode:          "auto",
+			HealthTimeout: 2 * time.Second,
+			PollInterval:  10 * time.Millisecond,
+			ProbePortFn: func(host string, port int) error {
+				return nil
+			},
+			ServiceStatusFn: func(opts Options) (string, error) { return "not_installed", nil },
+			ServiceControlFn: func(opts Options, action string) error {
+				if action == "install" {
+					installedPort = opts.Port
+				}
+				if action == "start" {
+					desc = map[string]any{
+						"running":  true,
+						"healthy":  true,
+						"mode":     "embedded",
+						"nats_url": fmt.Sprintf("tls://127.0.0.1:%d", installedPort),
+					}
+				}
+				return nil
+			},
+			ReadDescriptorFn: func(string) map[string]any { return desc },
+			VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+				return "agent@host", []string{"nats"}, nil
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Setup preserving loopback port failed: %v", err)
+		}
+		if installedPort != 14225 || res.NATSURL != "tls://127.0.0.1:14225" {
+			t.Fatalf("expected preserved port 14225, got installedPort=%d res=%+v", installedPort, res)
+		}
+	})
+}
+
+func TestSetupExplicitPortConflictFailsFast(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+
+	// Seed an existing config to ensure explicit port_in_use failure never clobbers it.
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	origCfg := []byte("{\n  \"routes\": [\n    \"local\"\n  ],\n  \"adapters\": {\n    \"local\": {\n      \"type\": \"local\"\n    }\n  }\n}\n")
+	if err := os.WriteFile(cfgPath, origCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	_, err := Setup(ctx, SetupOptions{
+		Service: Options{
+			CWD:  tmp,
+			Env:  env,
+			Root: root,
+			Port: 4222,
+		},
+		Mode:         "service",
+		PortExplicit: true,
+		ProbePortFn: func(host string, port int) error {
+			if port == 4222 {
+				return errors.New("address already in use")
+			}
+			return nil
+		},
+		ServiceControlFn: func(opts Options, action string) error {
+			t.Fatalf("ServiceControlFn(%q) must not be called when explicit port is busy", action)
+			return nil
+		},
+		ReadDescriptorFn: func(string) map[string]any { return map[string]any{"running": false} },
+	}, nil)
+	elapsed := time.Since(start)
+
+	if err == nil || !buserr.HasCode(err, "port_in_use") {
+		t.Fatalf("expected port_in_use error, got %v", err)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected immediate fail-fast, took %v", elapsed)
+	}
+	if !strings.Contains(err.Error(), "--port 14222") {
+		t.Fatalf("expected suggested fallback port in error message, got %q", err.Error())
+	}
+	afterCfg, _ := os.ReadFile(cfgPath)
+	if !bytes.Equal(origCfg, afterCfg) {
+		t.Fatalf("explicit port_in_use failure must not clobber existing config.json")
+	}
+}
+
+func TestSetupAutoFallbackCleansUpFailedOSService(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+
+	osState := "not_installed"
+	var actions []string
+	var buf bytes.Buffer
+	res, err := Setup(ctx, SetupOptions{
+		Service: Options{
+			CWD:  tmp,
+			Env:  env,
+			Root: root,
+		},
+		Mode:          "auto",
+		HealthTimeout: 60 * time.Millisecond,
+		PollInterval:  10 * time.Millisecond,
+		ProbePortFn:   func(host string, port int) error { return nil },
+		ServiceStatusFn: func(opts Options) (string, error) {
+			return osState, nil
+		},
+		ServiceControlFn: func(opts Options, action string) error {
+			actions = append(actions, action)
+			switch action {
+			case "install":
+				osState = "stopped"
+			case "start":
+				// Simulates launchd crash-loop: OS reports running, but service.json is never written!
+				osState = "running"
+			case "stop":
+				osState = "stopped"
+			case "uninstall":
+				osState = "not_installed"
+			}
+			return nil
+		},
+		ReadDescriptorFn: func(string) map[string]any { return nil },
+		// Use real defaultVerifyBus to prove fallback local config works cleanly.
+	}, &buf)
+	if err != nil {
+		t.Fatalf("Setup(auto fallback with crash-looping OS service) failed: %v\nlog:\n%s", err, buf.String())
+	}
+	if res.Mode != "local" || !res.Ready || res.ServiceHealthy {
+		t.Fatalf("expected clean fallback to local mode, got %+v", res)
+	}
+	if osState != "not_installed" {
+		t.Fatalf("expected failed OS service to be uninstalled, final osState=%q actions=%v", osState, actions)
+	}
+	if strings.Join(actions, ",") != "install,start,stop,uninstall" {
+		t.Fatalf("expected [install,start,stop,uninstall], got %v", actions)
+	}
+
+	// Also verify explicit --mode service failure cleans up OS service and does NOT overwrite existing config.json.
+	tmp2 := t.TempDir()
+	home2 := filepath.Join(tmp2, "home")
+	root2 := filepath.Join(home2, ".local", "state", "agent-bus")
+	cfgDir2 := filepath.Join(home2, ".config", "agent-bus")
+	_ = os.MkdirAll(cfgDir2, 0o700)
+	env2 := map[string]string{
+		"HOME":            home2,
+		"XDG_CONFIG_HOME": filepath.Join(home2, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home2, ".local", "state"),
+	}
+	cfgPath2 := filepath.Join(cfgDir2, "config.json")
+	origCfg2 := []byte("{\n  \"routes\": [\n    \"slack\"\n  ],\n  \"adapters\": {\n    \"slack\": {\n      \"type\": \"slack\"\n    }\n  }\n}\n")
+	_ = os.WriteFile(cfgPath2, origCfg2, 0o600)
+
+	osState2 := "not_installed"
+	var actions2 []string
+	_, err2 := Setup(ctx, SetupOptions{
+		Service:       Options{CWD: tmp2, Env: env2, Root: root2},
+		Mode:          "service",
+		HealthTimeout: 50 * time.Millisecond,
+		PollInterval:  10 * time.Millisecond,
+		ProbePortFn:   func(host string, port int) error { return nil },
+		ServiceStatusFn: func(opts Options) (string, error) {
+			return osState2, nil
+		},
+		ServiceControlFn: func(opts Options, action string) error {
+			actions2 = append(actions2, action)
+			switch action {
+			case "install":
+				osState2 = "stopped"
+			case "start":
+				osState2 = "running"
+			case "stop":
+				osState2 = "stopped"
+			case "uninstall":
+				osState2 = "not_installed"
+			}
+			return nil
+		},
+		ReadDescriptorFn: func(string) map[string]any { return nil },
+	}, nil)
+	if err2 == nil || !buserr.HasCode(err2, "service_unhealthy") {
+		t.Fatalf("expected service_unhealthy on explicit mode=service timeout, got %v", err2)
+	}
+	if osState2 != "not_installed" || strings.Join(actions2, ",") != "install,start,stop,uninstall" {
+		t.Fatalf("expected failed explicit service install cleaned up, osState=%q actions=%v", osState2, actions2)
+	}
+	gotCfg2, _ := os.ReadFile(cfgPath2)
+	if !bytes.Equal(origCfg2, gotCfg2) {
+		t.Fatalf("failed explicit mode=service must never clobber existing config.json!\nbefore:\n%s\nafter:\n%s", string(origCfg2), string(gotCfg2))
+	}
+}
+
+func TestConfigBackupCreatedOnMutationAndSkippedWhenIdentical(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	orig := []byte("{\n  \"routes\": [\"slack\"],\n  \"adapters\": {\"slack\": {\"type\": \"slack\"}}\n}\n")
+	if err := os.WriteFile(cfgPath, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutating via WriteTrustedProfile creates a 0600 backup containing original bytes.
+	if _, err := WriteTrustedProfile(Options{Env: env, Root: root, Namespace: "default"}, "tls://127.0.0.1:4222", ""); err != nil {
+		t.Fatal(err)
+	}
+	backups, err := filepath.Glob(cfgPath + ".bak-*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("expected 1 backup after mutation, got %v (err=%v)", backups, err)
+	}
+	bakRaw, err := os.ReadFile(backups[0])
+	if err != nil || !bytes.Equal(bakRaw, orig) {
+		t.Fatalf("backup content mismatch: err=%v got=%q want=%q", err, string(bakRaw), string(orig))
+	}
+	info, err := os.Stat(backups[0])
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected backup mode 0600, got %v (err=%v)", info.Mode().Perm(), err)
+	}
+
+	// Identical WriteTrustedProfile call creates NO extra backup.
+	if _, err := WriteTrustedProfile(Options{Env: env, Root: root, Namespace: "default"}, "tls://127.0.0.1:4222", ""); err != nil {
+		t.Fatal(err)
+	}
+	backups2, _ := filepath.Glob(cfgPath + ".bak-*")
+	if len(backups2) != 1 {
+		t.Fatalf("expected no duplicate backup on identical rewrite, got %v", backups2)
+	}
+
+	// Mutating via WriteLocalProfile creates a second backup.
+	if _, err := WriteLocalProfile(Options{Env: env, Root: root}); err != nil {
+		t.Fatal(err)
+	}
+	backups3, _ := filepath.Glob(cfgPath + ".bak-*")
+	if len(backups3) != 2 {
+		t.Fatalf("expected 2 backups after switching to local profile, got %v", backups3)
+	}
+}
