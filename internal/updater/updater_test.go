@@ -392,3 +392,32 @@ func TestMCPUpdateCheckAndApply(t *testing.T) {
 		t.Fatalf("expected usage error for non-boolean force, got %v", err)
 	}
 }
+
+func TestRunPreflight_IncludesScrubbedDetailOnFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture is POSIX-only")
+	}
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "fake-agent-bus")
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo '{"version":"2.2.4","wire_version":"1.4.0"}'
+  exit 0
+fi
+if [ "$1" = "doctor" ]; then
+  echo '{"fail":1,"checks":[{"level":"fail","id":"config.load","text":"malformed config json"}]}'
+  exit 1
+fi
+exit 0
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := runPreflight(context.Background(), bin, "2.2.4", nil)
+	if !buserr.HasCode(err, "update_preflight") {
+		t.Fatalf("expected update_preflight error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "malformed config json") {
+		t.Fatalf("expected preflight error to include offline doctor output detail, got: %v", err)
+	}
+}

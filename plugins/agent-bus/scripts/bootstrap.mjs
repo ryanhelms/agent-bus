@@ -520,6 +520,7 @@ async function runGoSetup(
     passwordEnv = "",
     credsFile = "",
     env = process.env,
+    cwd = process.cwd(),
   },
 ) {
   const args = buildSetupArgs({
@@ -536,6 +537,7 @@ async function runGoSetup(
   const childEnv = { ...env };
   try {
     const { stdout } = await execFileAsync(binPath, args, {
+      cwd,
       encoding: "utf8",
       env: childEnv,
       timeout: 45000,
@@ -730,6 +732,7 @@ export async function ensureReady({
         passwordEnv,
         credsFile,
         env,
+        cwd,
       });
 
       if (Array.isArray(setupRes?.steps)) {

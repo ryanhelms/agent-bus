@@ -26,6 +26,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/cli"
 	"github.com/ryanhelms/agent-bus/internal/config"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
 	"github.com/ryanhelms/agent-bus/internal/version"
 )
 
@@ -495,10 +496,18 @@ func runPreflight(ctx context.Context, binPath, expectedVer string, env map[stri
 		}
 		cmdDoc.Env = el
 	}
-	if err := cmdDoc.Run(); err != nil {
+	docOut, err := cmdDoc.CombinedOutput()
+	if err != nil {
 		if ex, ok := err.(*exec.ExitError); ok && ex.ExitCode() == buserr.CLIExitPartial {
 			// Warnings-only exit 4 is allowed for offline doctor preflight
 			return nil
+		}
+		detail := strings.TrimSpace(secrets.ScrubText(string(docOut)))
+		if len(detail) > 300 {
+			detail = detail[:300] + "..."
+		}
+		if detail != "" {
+			return buserr.Wrap("update_preflight", "staged binary offline doctor failed: "+detail, err)
 		}
 		return buserr.Wrap("update_preflight", "staged binary offline doctor failed", err)
 	}
