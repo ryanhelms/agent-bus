@@ -158,7 +158,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 
 	var sess *identity.Session
 	endpoint := principal
-	if !opts.SkipIdentity && principal != "" {
+	if !opts.SkipIdentity {
 		idCfg, _ := cfg.Raw["identity"].(map[string]any)
 		policy := ""
 		if idCfg != nil {
@@ -202,10 +202,15 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			}
 			return nil, err
 		}
-		if sess.Legacy {
+		if sess.Legacy && sess.Principal != "" {
 			endpoint = sess.Principal
-		} else {
+		} else if sess.Mailbox != "" {
 			endpoint = sess.Mailbox
+		} else {
+			endpoint = sess.Agent
+		}
+		if principal == "" {
+			principal = endpoint
 		}
 	}
 

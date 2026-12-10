@@ -888,6 +888,11 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 
 	case "status":
 		desc := bus.ReadServiceDescriptor(opts.Root)
+		if pid := descriptorPID(desc); pid > 0 && !isPIDAlive(pid) {
+			desc["running"] = false
+			desc["healthy"] = false
+			desc["stale_pid"] = pid
+		}
 		svc, err := kservice.New(&serviceProgram{opts: opts}, serviceConfig(opts))
 		osStatus := "unsupported"
 		if err == nil {
@@ -980,7 +985,49 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 			}
 		}
 		if err := kservice.Control(svc, sub); err != nil {
-			return cli.ExitError, err
+			switch sub {
+			case "start":
+				pid, dErr := startDetachedDaemon(opts)
+				if dErr != nil {
+					return cli.ExitError, err
+				}
+				out := map[string]any{"ok": true, "action": sub, "service": svc.String(), "mode": "detached", "pid": pid}
+				if flags.Bool("json") {
+					b, _ := json.MarshalIndent(out, "", "  ")
+					_, _ = fmt.Fprintln(rt.Stdout, string(b))
+				} else {
+					_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (detached pid=%d)\n", sub, pid)
+				}
+				return cli.ExitOK, nil
+			case "stop":
+				if sErr := stopDetachedService(opts.Root); sErr != nil {
+					return cli.ExitError, sErr
+				}
+				out := map[string]any{"ok": true, "action": sub, "service": svc.String(), "mode": "detached"}
+				if flags.Bool("json") {
+					b, _ := json.MarshalIndent(out, "", "  ")
+					_, _ = fmt.Fprintln(rt.Stdout, string(b))
+				} else {
+					_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (detached)\n", sub)
+				}
+				return cli.ExitOK, nil
+			case "restart":
+				_ = stopDetachedService(opts.Root)
+				pid, dErr := startDetachedDaemon(opts)
+				if dErr != nil {
+					return cli.ExitError, err
+				}
+				out := map[string]any{"ok": true, "action": sub, "service": svc.String(), "mode": "detached", "pid": pid}
+				if flags.Bool("json") {
+					b, _ := json.MarshalIndent(out, "", "  ")
+					_, _ = fmt.Fprintln(rt.Stdout, string(b))
+				} else {
+					_, _ = fmt.Fprintf(rt.Stdout, "service %s: ok (detached pid=%d)\n", sub, pid)
+				}
+				return cli.ExitOK, nil
+			default:
+				return cli.ExitError, err
+			}
 		}
 		out := map[string]any{"ok": true, "action": sub, "service": svc.String()}
 		if flags.Bool("json") {

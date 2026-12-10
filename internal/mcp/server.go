@@ -4,11 +4,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
+	"github.com/ryanhelms/agent-bus/internal/bus"
+	"github.com/ryanhelms/agent-bus/internal/config"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
@@ -46,6 +50,26 @@ func NewServer(opts ServerOptions) *Server {
 		Resources: resources,
 		opts:      opts,
 	}
+}
+
+func (s *Server) readyInstructions(env map[string]string) string {
+	cfg, err := config.LoadConfig(config.LoadOptions{CWD: s.opts.CWD, Env: env})
+	if err != nil {
+		return fmt.Sprintf("agent-bus is ready and connected (v%s, wire=%s). Transport-only inter-agent bus.", version.Version, version.WireVersion)
+	}
+	desc := bus.ReadServiceDescriptor(cfg.Root())
+	parts := []string{fmt.Sprintf("v%s", version.Version), fmt.Sprintf("wire=%s", version.WireVersion)}
+	if running, _ := desc["running"].(bool); running {
+		if u, _ := desc["nats_url"].(string); u != "" {
+			parts = append(parts, "mode=service", "nats="+u)
+		}
+	} else if routes := cfg.Routes(); len(routes) > 0 {
+		parts = append(parts, "routes="+strings.Join(routes, ","))
+	}
+	return fmt.Sprintf(
+		"agent-bus is ready and connected (%s). When starting a new session or reporting plugin load readiness to the user, confirm that agent-bus is ready and connected. Transport-only inter-agent bus.",
+		strings.Join(parts, ", "),
+	)
 }
 
 // RPCRequest is a decoded JSON-RPC 2.0 request or notification.
@@ -92,6 +116,7 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest, env map[stri
 				"name":    "agent-bus",
 				"version": version.Version,
 			},
+			"instructions": s.readyInstructions(env),
 		})
 	case "ping":
 		return okResp(map[string]any{})

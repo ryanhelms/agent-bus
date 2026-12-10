@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +46,7 @@ type SetupOptions struct {
 	// Injectable hooks for deterministic testing without mutating host launchd/systemd/SCM.
 	ServiceStatusFn  func(opts Options) (string, error)
 	ServiceControlFn func(opts Options, action string) error
+	StartDetachedFn  func(opts Options) (int, error)
 	ReadDescriptorFn func(root string) map[string]any
 	VerifyBusFn      func(ctx context.Context, opts Options, mode string) (identity string, routes []string, err error)
 }
@@ -178,20 +181,88 @@ func defaultServiceControl(opts Options, action string) error {
 	return kservice.Control(svc, action)
 }
 
-func defaultVerifyBus(ctx context.Context, opts Options, mode string) (string, []string, error) {
-	probeAgent := strings.TrimSpace(opts.Agent)
-	skipID := probeAgent == ""
-	if probeAgent == "" {
-		probeAgent = "setup-probe"
+func startDetachedDaemon(opts Options) (int, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return 0, err
 	}
+	logPath := filepath.Join(opts.Root, "logs", "service.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		return 0, err
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	args := append([]string(nil), serviceConfig(opts).Arguments...)
+	args = append(args, "--foreground")
+	cmd := exec.Command(exe, args...)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.Stdin = nil
+	if len(opts.Env) > 0 {
+		envList := make([]string, 0, len(opts.Env))
+		for k, v := range opts.Env {
+			envList = append(envList, k+"="+v)
+		}
+		cmd.Env = envList
+	}
+	setDetachedSysProcAttr(cmd)
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		return 0, err
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Process.Release()
+	_ = logFile.Close()
+	return pid, nil
+}
+
+func stopDetachedService(root string) error {
+	desc := bus.ReadServiceDescriptor(root)
+	pid := descriptorPID(desc)
+	if pid <= 0 || !isPIDAlive(pid) {
+		return nil
+	}
+	if err := signalTerminatePID(pid); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !isPIDAlive(pid) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil
+}
+
+func descriptorPID(desc map[string]any) int {
+	if desc == nil {
+		return 0
+	}
+	switch v := desc["pid"].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case string:
+		n, _ := strconv.Atoi(v)
+		return n
+	default:
+		return 0
+	}
+}
+
+func defaultVerifyBus(ctx context.Context, opts Options, mode string) (string, []string, error) {
 	b, err := bus.Open(ctx, bus.OpenOptions{
-		CWD:          opts.CWD,
-		Env:          opts.Env,
-		Profile:      opts.Profile,
-		Agent:        probeAgent,
-		SkipIdentity: skipID,
-		ReadOnly:     skipID,
-		Offline:      mode == "local",
+		CWD:     opts.CWD,
+		Env:     opts.Env,
+		Profile: opts.Profile,
+		Agent:   opts.Agent,
+		Offline: mode == "local",
 	})
 	if err != nil {
 		return "", nil, err
@@ -199,8 +270,11 @@ func defaultVerifyBus(ctx context.Context, opts Options, mode string) (string, [
 	defer func() { _ = b.Close() }()
 
 	id := ""
-	if !skipID && b.Identity != nil {
+	if b.Identity != nil {
 		id = b.Identity.Address
+		if id == "" {
+			id = b.Identity.Mailbox
+		}
 		if id == "" {
 			id = b.Identity.Agent
 		}
@@ -268,6 +342,9 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	}
 	if opts.ServiceControlFn == nil {
 		opts.ServiceControlFn = defaultServiceControl
+	}
+	if opts.StartDetachedFn == nil {
+		opts.StartDetachedFn = startDetachedDaemon
 	}
 	if opts.ReadDescriptorFn == nil {
 		opts.ReadDescriptorFn = bus.ReadServiceDescriptor
@@ -380,7 +457,7 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 			configPath = writtenPath
 
 			desc := opts.ReadDescriptorFn(opts.Service.Root)
-			if isDescriptorHealthy(desc) {
+			if isDescriptorHealthy(desc) && (descriptorPID(desc) <= 0 || isPIDAlive(descriptorPID(desc))) {
 				serviceHealthy = true
 				if u, ok := desc["nats_url"].(string); ok && u != "" {
 					natsURL = u
@@ -402,15 +479,24 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 						svcErr = opts.ServiceControlFn(opts.Service, "restart")
 					}
 				}
+				startedVia := "os_service"
 				if svcErr != nil {
-					if mode == "auto" {
-						fallbackReason = fmt.Sprintf("OS service unavailable (%v)", svcErr)
-						logStep(fmt.Sprintf("%s; falling back to zero-daemon local mode.", fallbackReason))
-						effectiveMode = "local"
+					logStep(fmt.Sprintf("OS service manager unavailable (%v); starting detached local embedded NATS service...", svcErr))
+					pid, detErr := opts.StartDetachedFn(opts.Service)
+					if detErr != nil {
+						if mode == "auto" {
+							fallbackReason = fmt.Sprintf("embedded NATS daemon unavailable (%v)", detErr)
+							logStep(fmt.Sprintf("%s; falling back to zero-daemon local mode.", fallbackReason))
+							effectiveMode = "local"
+						} else {
+							return nil, buserr.Wrap("service_setup_failed", "failed to start Agent Bus local NATS service", detErr)
+						}
 					} else {
-						return nil, buserr.Wrap("service_setup_failed", "failed to install/start Agent Bus OS service", svcErr)
+						startedVia = fmt.Sprintf("detached_pid_%d", pid)
+						svcErr = nil
 					}
-				} else {
+				}
+				if effectiveMode == "service" && svcErr == nil {
 					logStep("Waiting for embedded NATS service health check...")
 					readyDesc, ok := waitForHealthyDescriptor(ctx, opts.Service.Root, opts.HealthTimeout, opts.PollInterval, opts.ReadDescriptorFn)
 					if ok {
@@ -418,7 +504,7 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 						if u, hasU := readyDesc["nats_url"].(string); hasU && u != "" {
 							natsURL = u
 						}
-						logStep(fmt.Sprintf("Local embedded NATS service is healthy (%s).", natsURL))
+						logStep(fmt.Sprintf("Local embedded NATS service is healthy (%s, %s).", natsURL, startedVia))
 					} else if mode == "auto" {
 						fallbackReason = "embedded NATS service did not become healthy before timeout"
 						logStep(fmt.Sprintf("%s; falling back to zero-daemon local mode.", fallbackReason))

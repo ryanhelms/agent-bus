@@ -118,7 +118,61 @@ func TestSetupAutoServiceInstallStartAndIdempotentRerun(t *testing.T) {
 	}
 }
 
-func TestSetupAutoFallsBackToLocalWhenOSServiceUnavailable(t *testing.T) {
+func TestSetupAutoStartsDetachedLocalNatsWhenOSServiceUnavailable(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+	}
+
+	var desc map[string]any
+	detachedCalled := false
+	var buf bytes.Buffer
+	res, err := Setup(ctx, SetupOptions{
+		Service: Options{
+			CWD:  tmp,
+			Env:  env,
+			Root: root,
+		},
+		Mode:          "auto",
+		HealthTimeout: 2 * time.Second,
+		PollInterval:  10 * time.Millisecond,
+		ServiceStatusFn: func(opts Options) (string, error) {
+			return "not_installed", nil
+		},
+		ServiceControlFn: func(opts Options, action string) error {
+			return errors.New("systemd --user unavailable in container")
+		},
+		StartDetachedFn: func(opts Options) (int, error) {
+			detachedCalled = true
+			desc = map[string]any{
+				"running":  true,
+				"healthy":  true,
+				"draining": false,
+				"mode":     "embedded",
+				"pid":      os.Getpid(),
+				"nats_url": "tls://127.0.0.1:4222",
+			}
+			return os.Getpid(), nil
+		},
+		ReadDescriptorFn: func(r string) map[string]any { return desc },
+		VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
+			return "tester-cli-1234", []string{"nats"}, nil
+		},
+	}, &buf)
+	if err != nil {
+		t.Fatalf("Setup(auto->detached service) failed: %v\nlog:\n%s", err, buf.String())
+	}
+	if !detachedCalled || res.Mode != "service" || !res.ServiceHealthy || res.NATSURL != "tls://127.0.0.1:4222" {
+		t.Fatalf("expected detached embedded NATS service, got res=%+v detachedCalled=%v", res, detachedCalled)
+	}
+}
+
+func TestSetupAutoFallsBackToLocalWhenOSServiceAndDetachedUnavailable(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
@@ -143,6 +197,9 @@ func TestSetupAutoFallsBackToLocalWhenOSServiceUnavailable(t *testing.T) {
 		ServiceControlFn: func(opts Options, action string) error {
 			return errors.New("systemd --user unavailable in container")
 		},
+		StartDetachedFn: func(opts Options) (int, error) {
+			return 0, errors.New("detached spawn denied")
+		},
 		ReadDescriptorFn: func(r string) map[string]any { return map[string]any{"running": false} },
 		// Use REAL defaultVerifyBus (bus.Open + bus.RunDoctor) to prove local fallback profile actually works!
 	}, &buf)
@@ -152,7 +209,7 @@ func TestSetupAutoFallsBackToLocalWhenOSServiceUnavailable(t *testing.T) {
 	if res.Mode != "local" || !res.Ready || res.ServiceHealthy {
 		t.Fatalf("expected mode=local fallback, got %+v", res)
 	}
-	if !strings.Contains(res.FallbackReason, "systemd --user unavailable") {
+	if !strings.Contains(res.FallbackReason, "detached spawn denied") {
 		t.Fatalf("expected fallback reason, got %q", res.FallbackReason)
 	}
 	if len(res.Routes) != 1 || res.Routes[0] != "local" {
