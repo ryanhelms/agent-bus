@@ -4,6 +4,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -25,6 +26,8 @@ const ProjectFile = ".agent-bus.json"
 var (
 	ProfileRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	roomNamePrefixRe = regexp.MustCompile(`^[a-z0-9-]{0,32}$`)
+	operatorHandleRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	operatorEmailRe  = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]{2,}$`)
 )
 
 // IgnoredProjectKeys tracks keys dropped from an untrusted project .agent-bus.json without recording values.
@@ -63,6 +66,7 @@ type Config struct {
 func BuiltinDefaults() map[string]any {
 	return map[string]any{
 		"agent":         nil,
+		"operator":      nil,
 		"root":          nil,
 		"project_scope": "exact",
 		"retention": map[string]any{
@@ -646,7 +650,100 @@ func ValidateConfig(raw map[string]any) error {
 			return errors.New("bad_config", fmt.Sprintf("invalid update.policy %q (expected notify, stage, or auto)", pol))
 		}
 	}
+	if opRaw, exists := raw["operator"]; exists && opRaw != nil {
+		opMap, ok := opRaw.(map[string]any)
+		if !ok {
+			return errors.New("bad_config", "operator must be an object")
+		}
+		if len(opMap) > 0 {
+			handle, _ := opMap["handle"].(string)
+			handle = strings.ToLower(strings.TrimSpace(handle))
+			if !operatorHandleRe.MatchString(handle) {
+				return errors.New("bad_config", fmt.Sprintf("invalid operator.handle %q", fmt.Sprint(opMap["handle"])))
+			}
+			name, _ := opMap["name"].(string)
+			name = strings.TrimSpace(name)
+			if name == "" || len([]rune(name)) > 120 || strings.ContainsAny(name, "\r\n\t\x00") {
+				return errors.New("bad_config", "operator.name must be 1..120 printable characters")
+			}
+			if emailRaw, hasEmail := opMap["email"]; hasEmail && emailRaw != nil {
+				email, okEmail := emailRaw.(string)
+				email = strings.TrimSpace(email)
+				if !okEmail || (email != "" && (len(email) > 254 || !operatorEmailRe.MatchString(email))) {
+					return errors.New("bad_config", fmt.Sprintf("invalid operator.email %q", fmt.Sprint(emailRaw)))
+				}
+			}
+		}
+	}
 	return nil
+}
+
+// OperatorMap returns the raw configured operator identity map (or nil when unset).
+func (c *Config) OperatorMap() map[string]any {
+	if c == nil || c.Raw == nil {
+		return nil
+	}
+	m, _ := c.Raw["operator"].(map[string]any)
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+// TargetUserConfigPath returns the trusted user config file path (or named profile path).
+func TargetUserConfigPath(env map[string]string, profile string) (string, error) {
+	resolvedEnv, home := getEnvMap(LoadOptions{Env: env})
+	userCfg := DefaultConfigPath(resolvedEnv, home)
+	if profile == "" {
+		return userCfg, nil
+	}
+	if err := ValidateProfileName(profile); err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(userCfg), "profiles", profile+".json"), nil
+}
+
+// SaveUserOperator persists or removes the trusted `operator` object in the user's config file (0600).
+// Passing nil deletes the `operator` key cleanly without disturbing any other config fields.
+func SaveUserOperator(env map[string]string, profile string, opMap map[string]any) (string, error) {
+	target, err := TargetUserConfigPath(env, profile)
+	if err != nil {
+		return "", err
+	}
+	doc := map[string]any{}
+	if raw, err := os.ReadFile(target); err == nil {
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			var parsed map[string]any
+			if uErr := json.Unmarshal(raw, &parsed); uErr != nil || parsed == nil {
+				return "", errors.Wrap("bad_config", "parse existing user config "+target, uErr)
+			}
+			doc = parsed
+		}
+	} else if !os.IsNotExist(err) {
+		return "", errors.Wrap("io_error", "read user config "+target, err)
+	}
+	if len(opMap) == 0 {
+		delete(doc, "operator")
+	} else {
+		doc["operator"] = opMap
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return "", errors.Wrap("io_error", "create config directory", err)
+	}
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return "", errors.Wrap("io_error", "encode user config", err)
+	}
+	encoded = append(encoded, '\n')
+	tmpPath := fmt.Sprintf("%s.tmp.%d", target, os.Getpid())
+	if err := os.WriteFile(tmpPath, encoded, 0o600); err != nil {
+		return "", errors.Wrap("io_error", "write temp user config", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", errors.Wrap("io_error", "commit user config", err)
+	}
+	return target, nil
 }
 
 // Agent returns the configured local agent ID or empty string.

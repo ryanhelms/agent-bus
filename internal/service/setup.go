@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/cli"
 	"github.com/ryanhelms/agent-bus/internal/config"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/tlsutil"
 	"github.com/ryanhelms/agent-bus/internal/version"
@@ -70,10 +72,11 @@ type SetupResult struct {
 	OnboardingPath string   `json:"onboarding_path"`
 	Root           string   `json:"root"`
 	NATSURL        string   `json:"nats_url,omitempty"`
-	Routes         []string `json:"routes"`
-	Identity       string   `json:"identity,omitempty"`
-	ServiceHealthy bool     `json:"service_healthy"`
-	Steps          []string `json:"steps"`
+	Routes         []string       `json:"routes"`
+	Identity       string         `json:"identity,omitempty"`
+	Operator       map[string]any `json:"operator,omitempty"`
+	ServiceHealthy bool           `json:"service_healthy"`
+	Steps          []string       `json:"steps"`
 }
 
 // OnboardingPath returns the canonical onboarding marker path inside a bus state root.
@@ -1100,6 +1103,12 @@ func SetupCLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags 
 		progressOut = rt.Stderr
 	}
 
+	// Optional explicit or interactive human operator identity setup (pre-filled from git, email opt-in only).
+	configuredOp, opErr := configureOperatorDuringSetup(rt, runEnv, flags, progressOut)
+	if opErr != nil {
+		return buserr.Classify(opErr).CLIExit, opErr
+	}
+
 	res, err := Setup(ctx, SetupOptions{
 		Service: Options{
 			CWD:          rt.CWD,
@@ -1127,10 +1136,155 @@ func SetupCLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags 
 	if err != nil {
 		return buserr.Classify(err).CLIExit, err
 	}
+	if configuredOp != nil {
+		res.Operator = identity.OperatorToMap(configuredOp)
+	}
 
 	if flags.Bool("json") {
 		raw, _ := json.MarshalIndent(res, "", "  ")
 		_, _ = fmt.Fprintln(rt.Stdout, string(raw))
 	}
 	return cli.ExitOK, nil
+}
+
+func configureOperatorDuringSetup(rt *cli.Runtime, runEnv map[string]string, flags cli.ParsedFlags, progressOut io.Writer) (*identity.OperatorInfo, error) {
+	profile := flags.Str("profile")
+	hasExplicit := flags.Has("operator-name") || flags.Has("operator-handle") || flags.Has("operator-email") || flags.Bool("operator-from-git")
+
+	// Check existing trusted config so re-running setup does not re-prompt unless explicitly requested.
+	var existingOp *identity.OperatorInfo
+	if cfg, err := config.LoadConfig(config.LoadOptions{CWD: rt.CWD, Env: runEnv, Profile: profile}); err == nil && cfg != nil {
+		if op, oErr := identity.OperatorFromMap(cfg.OperatorMap()); oErr == nil && op != nil {
+			existingOp = op
+		}
+	}
+
+	if !hasExplicit {
+		if flags.Bool("non-interactive") || flags.Bool("json") || existingOp != nil || !isInteractiveStdin(rt.Stdin) {
+			return existingOp, nil
+		}
+		// Interactive first-time setup: pre-fill any inferred git defaults and require validated values.
+		gitDefs := identity.InferOperatorFromGit(rt.CWD, runEnv)
+		reader := bufio.NewReader(rt.Stdin)
+		readLine := func(prompt, defVal string) (string, error) {
+			if defVal != "" {
+				_, _ = fmt.Fprintf(progressOut, "%s [%s]: ", prompt, defVal)
+			} else {
+				_, _ = fmt.Fprintf(progressOut, "%s: ", prompt)
+			}
+			line, err := reader.ReadString('\n')
+			if err != nil && err != io.EOF {
+				return "", err
+			}
+			val := strings.TrimSpace(line)
+			if val == "" {
+				return defVal, nil
+			}
+			return val, nil
+		}
+
+		name, err := readLine("Operator display name", gitDefs.Name)
+		if err != nil {
+			return nil, err
+		}
+		suggestedHandle := identity.DeriveOperatorHandle(name, gitDefs.Email)
+		if suggestedHandle == "" {
+			suggestedHandle = gitDefs.Handle
+		}
+		handle, err := readLine("Operator handle", suggestedHandle)
+		if err != nil {
+			return nil, err
+		}
+		email := ""
+		if gitDefs.HasGitEmail {
+			ans, err := readLine(fmt.Sprintf("Share your git email (%s) with peers on the bus? [y/N]", gitDefs.Email), "n")
+			if err != nil {
+				return nil, err
+			}
+			low := strings.ToLower(strings.TrimSpace(ans))
+			if low == "y" || low == "yes" {
+				email = gitDefs.Email
+			}
+		}
+		src := "explicit"
+		if gitDefs.HasGitName && name == gitDefs.Name && handle == suggestedHandle {
+			src = "git"
+		}
+		op, err := identity.ValidateOperator(&identity.OperatorInfo{
+			Handle: handle,
+			Name:   name,
+			Email:  email,
+			Source: src,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := config.SaveUserOperator(runEnv, profile, identity.OperatorToMap(op)); err != nil {
+			return nil, err
+		}
+		return op, nil
+	}
+
+	gitDefs := identity.InferOperatorFromGit(rt.CWD, runEnv)
+	name := strings.TrimSpace(flags.Str("operator-name"))
+	handle := strings.TrimSpace(flags.Str("operator-handle"))
+	email := strings.TrimSpace(flags.Str("operator-email"))
+	source := "explicit"
+	if flags.Bool("operator-from-git") {
+		if name == "" {
+			name = gitDefs.Name
+		}
+		if handle == "" {
+			handle = identity.DeriveOperatorHandle(name, gitDefs.Email)
+		}
+		if flags.Bool("share-email") && email == "" {
+			email = gitDefs.Email
+		}
+		source = "git"
+	} else {
+		if handle == "" && name != "" {
+			handle = identity.DeriveOperatorHandle(name, email)
+		}
+		if flags.Bool("share-email") && email == "" && gitDefs.HasGitEmail {
+			email = gitDefs.Email
+		}
+	}
+	op, err := identity.ValidateOperator(&identity.OperatorInfo{
+		Handle: handle,
+		Name:   name,
+		Email:  email,
+		Source: source,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := config.SaveUserOperator(runEnv, profile, identity.OperatorToMap(op)); err != nil {
+		return nil, err
+	}
+	return op, nil
+}
+
+func isInteractiveStdin(r io.Reader) bool {
+	if r == nil {
+		return false
+	}
+	f, ok := r.(*os.File)
+	if !ok {
+		// Non-file io.Reader (e.g. strings.Reader in unit tests) is treated as explicit interactive input.
+		return true
+	}
+	if f.Name() == os.DevNull {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	if (info.Mode() & os.ModeCharDevice) == 0 {
+		return false
+	}
+	if dn, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, dn) {
+		return false
+	}
+	return true
 }

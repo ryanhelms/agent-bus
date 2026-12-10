@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.2.7",
+  "version": "2.3.0",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, rooms, protocol barriers, and native MCP across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -81,6 +81,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.0",
+      "date": "2026-12-10",
+      "summary": "Differentiate human operators from AI agents with Ed25519-signed actor_kind, supervising operator attribution (git-prefilled with explicit email opt-in), read-only viewing presence & room viewers, and verified kind=person operator interjections."
+    },
     {
       "version": "2.2.7",
       "date": "2026-12-10",

@@ -1430,3 +1430,85 @@ func TestProtocolSwitchWireCodecAndRoutes(t *testing.T) {
 		t.Fatalf("expected setup_status wire_versions=%v, got %v", version.WireVersions, wv)
 	}
 }
+
+func TestMCPOperatorToolsPresenceAndRoomViewers(t *testing.T) {
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "state")
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(home, 0o755)
+	cfgPath := filepath.Join(home, ".config", "agent-bus", "config.json")
+	_ = os.MkdirAll(filepath.Dir(cfgPath), 0o700)
+	_ = os.WriteFile(cfgPath, []byte(`{"root":"`+filepath.ToSlash(root)+`","routes":["local"],"adapters":{"local":{"dir":"`+filepath.ToSlash(filepath.Join(root, "local"))+`"}}}`), 0o600)
+
+	gitCfgPath := filepath.Join(tmp, "gitconfig")
+	if err := os.WriteFile(gitCfgPath, []byte("[user]\n\tname = Morgan Human\n\temail = morgan@example.com\n"), 0o600); err != nil {
+		t.Fatalf("write gitconfig: %v", err)
+	}
+
+	env := map[string]string{
+		"HOME":                home,
+		"XDG_CONFIG_HOME":     filepath.Join(home, ".config"),
+		"AGENT_BUS_CONFIG":    cfgPath,
+		"GIT_CONFIG_GLOBAL":   gitCfgPath,
+		"GIT_CONFIG_NOSYSTEM": "1",
+	}
+
+	srv := NewServer(ServerOptions{CWD: tmp, Env: env})
+
+	// 1. identity_set_operator with from_git=true (email NOT shared by default).
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "identity_set_operator", map[string]any{"from_git": true})
+	if rpcErr != nil || isErr {
+		t.Fatalf("identity_set_operator failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var setOut map[string]any
+	_ = json.Unmarshal([]byte(txt), &setOut)
+	opOut, _ := setOut["operator"].(map[string]any)
+	if opOut["handle"] != "morgan-human" || opOut["name"] != "Morgan Human" {
+		t.Fatalf("unexpected operator from git: %+v", opOut)
+	}
+	if _, hasEmail := opOut["email"]; hasEmail {
+		t.Fatalf("expected email omitted unless share_email=true, got %+v", opOut)
+	}
+
+	// 2. Ensure agent session + create room, then register operator session viewing the room.
+	agentEnv := map[string]string{}
+	for k, v := range env {
+		agentEnv[k] = v
+	}
+	agentEnv["AGENT_BUS_AGENT"] = "mcp-agent-a"
+	txt, isErr, rpcErr = callToolJSON(t, srv, agentEnv, "identity_ensure", map[string]any{})
+	if rpcErr != nil || isErr || !strings.Contains(txt, `"handle":"morgan-human"`) {
+		t.Fatalf("expected agent identity_ensure to carry operator attribution: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, agentEnv, "room_create", map[string]any{"room": "mcp-ops", "purpose": "Operator presence test"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("room_create failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "identity_set_presence", map[string]any{
+		"actor_kind":   "operator",
+		"presence":     "viewing",
+		"viewing_room": "mcp-ops",
+	})
+	if rpcErr != nil || isErr || !strings.Contains(txt, `"actor_kind":"operator"`) || !strings.Contains(txt, `"viewing_room":"mcp-ops"`) {
+		t.Fatalf("identity_set_presence failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// 3. room_viewers returns Morgan without adding to room members; identity_list filters by actor_kind/operator/viewing_room.
+	txt, isErr, rpcErr = callToolJSON(t, srv, agentEnv, "room_viewers", map[string]any{"room": "mcp-ops"})
+	if rpcErr != nil || isErr || !strings.Contains(txt, `"handle":"morgan-human"`) {
+		t.Fatalf("room_viewers failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "identity_list", map[string]any{
+		"actor_kind":   "operator",
+		"operator":     "morgan-human",
+		"viewing_room": "mcp-ops",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("identity_list filtered failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var listOut []map[string]any
+	if err := json.Unmarshal([]byte(txt), &listOut); err != nil || len(listOut) != 1 || listOut[0]["actor_kind"] != "operator" {
+		t.Fatalf("expected 1 operator entry from identity_list, got %s", txt)
+	}
+}

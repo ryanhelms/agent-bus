@@ -204,7 +204,7 @@ func TestEmbeddedKeyParsesCleanlyAndAutoDisabledInCI(t *testing.T) {
 }
 
 func TestUpdaterFailClosedSignatureChecksumDrainSwapAndRollback(t *testing.T) {
-	nextVer := "2.3.0"
+	nextVer := "9.9.0"
 	goodArchive := buildFakeBinaryTarGz(t, nextVer, runtime.GOOS, true)
 	fix := startMockGitHubReleases(t, nextVer, goodArchive)
 	work, targetBin, env := setupUpdaterTestEnv(t, nextVer)
@@ -313,7 +313,7 @@ func TestUpdaterFailClosedSignatureChecksumDrainSwapAndRollback(t *testing.T) {
 }
 
 func TestMCPUpdateCheckAndApply(t *testing.T) {
-	nextVer := "2.3.0"
+	nextVer := "9.9.0"
 	goodArchive := buildFakeBinaryTarGz(t, nextVer, runtime.GOOS, true)
 	fix := startMockGitHubReleases(t, nextVer, goodArchive)
 	work, targetBin, env := setupUpdaterTestEnv(t, nextVer)

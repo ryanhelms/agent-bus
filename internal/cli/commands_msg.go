@@ -14,6 +14,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/bus"
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/router"
 )
 
@@ -379,6 +380,18 @@ func cmdWait(ctx context.Context, rt *Runtime, flags ParsedFlags) (int, error) {
 	if rm := flags.Str("room"); rm != "" {
 		roomPtr = &rm
 	}
+	if bc.Identity != nil && bc.Identity.ActorKind == identity.ActorKindOperator {
+		watchRoom := flags.Str("viewing-room")
+		if watchRoom == "" && roomPtr != nil {
+			watchRoom = *roomPtr
+		}
+		_ = bc.Identity.SetPresence(ctx, identity.PresenceViewing, watchRoom)
+		defer func() {
+			clearCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = bc.Identity.SetPresence(clearCtx, identity.PresenceActive, "")
+		}()
+	}
 
 	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
 	var gotItems []router.InboxItem
@@ -463,6 +476,18 @@ func cmdWatch(ctx context.Context, rt *Runtime, flags ParsedFlags) (int, error) 
 	var roomPtr *string
 	if rm := flags.Str("room"); rm != "" {
 		roomPtr = &rm
+	}
+	if bc.Identity != nil && bc.Identity.ActorKind == identity.ActorKindOperator {
+		watchRoom := flags.Str("viewing-room")
+		if watchRoom == "" && roomPtr != nil {
+			watchRoom = *roomPtr
+		}
+		_ = bc.Identity.SetPresence(ctx, identity.PresenceViewing, watchRoom)
+		defer func() {
+			clearCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = bc.Identity.SetPresence(clearCtx, identity.PresenceActive, "")
+		}()
 	}
 	var deadline time.Time
 	if flags.Has("timeout") {

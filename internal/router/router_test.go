@@ -13,6 +13,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/canonical"
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/state"
 )
@@ -561,5 +562,150 @@ func TestRoomAndEnvelopeRefsSecretBlocking(t *testing.T) {
 		Refs:    []string{credURL},
 	}); !buserr.HasCode(err, "secret_detected") {
 		t.Fatalf("Send with secret in refs: want secret_detected, got %v", err)
+	}
+}
+
+func TestOperatorMessagesDerivedAsPersonAndViewersExcludedFromDelivery(t *testing.T) {
+	ctx := context.Background()
+	hub := adapters.NewFakeHub()
+	now := time.Date(2026, 12, 10, 22, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	nowMS := func() int64 { return now.UnixMilli() }
+
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	dir := identity.NewFileDirectory(filepath.Join(base, "dir"))
+	opInfo := &identity.OperatorInfo{Handle: "ada", Name: "Ada Lovelace", Source: "explicit"}
+
+	// Create 2 agent sessions (A & B) and 2 operator sessions (Viewer observing room + Active operator sending message).
+	sessA, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "a"), CWD: work, Host: "claude", Session: "a1",
+		Operator: opInfo, Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessB, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "b"), CWD: work, Host: "codex", Session: "b1",
+		Operator: opInfo, Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerSess, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "v"), CWD: work, Host: "ui", Session: "viewer-1",
+		ActorKind: identity.ActorKindOperator, Operator: opInfo,
+		Presence: identity.PresenceViewing, ViewingRoom: "ops-room",
+		Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opSenderSess, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "op"), CWD: work, Host: "operator", Session: "op-1",
+		ActorKind: identity.ActorKindOperator, Operator: opInfo,
+		Presence: identity.PresenceActive, Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Refresh A & B directory views so they have verified rows for opSender and viewer.
+	if err := sessA.Refresh(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessB.Refresh(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	makeR := func(sess *identity.Session) *Router {
+		sub := t.TempDir()
+		ad := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: sess.Address, Hub: hub})
+		return New(Options{
+			RawConfig: map[string]any{
+				"rooms": map[string]any{"create_by": "*", "max_open": 10, "private_by_default": true},
+			},
+			Adapters: map[string]adapters.Adapter{"fake": ad},
+			Routes:   []string{"fake"},
+			Self:     sess.Address,
+			Identity: sess,
+			State:    state.NewFileState(filepath.Join(sub, "state"), clock),
+			Sink:     state.NewRecordSink(filepath.Join(sub, "records"), "", clock),
+			Now:      clock,
+		})
+	}
+
+	rA := makeR(sessA)
+	rB := makeR(sessB)
+	rOp := makeR(opSenderSess)
+
+	if _, err := rA.Rooms.Create(ctx, adapters.CreateRoomInput{Name: "ops-room", Purpose: "Operator visibility test"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rA.Rooms.Invite(ctx, "ops-room", []string{sessB.Address, opSenderSess.Address}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rB.Rooms.Join(ctx, "ops-room"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rOp.Rooms.Join(ctx, "ops-room"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ShowRoom and Viewers list the read-only viewer WITHOUT adding viewer to Members or message fanout!
+	shown, err := rA.Rooms.ShowRoom(ctx, "ops-room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewers, _ := shown["viewers"].([]RoomViewer)
+	if len(viewers) != 1 || viewers[0].Address != viewerSess.Address || viewers[0].Handle != "ada" {
+		t.Fatalf("expected 1 read-only viewer %q in ShowRoom, got %+v", viewerSess.Address, shown["viewers"])
+	}
+	sendRes, err := rA.Send(ctx, SendRequest{
+		To:      "ops-room",
+		Marker:  "PROGRESS",
+		Subject: "status-check",
+		Body:    "Agent A status update",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rcpt := range sendRes.Receipts {
+		if slices.Contains(rcpt.Delivered, viewerSess.Address) {
+			t.Fatalf("read-only viewer %q must NEVER be a message delivery recipient, got receipt=%+v", viewerSess.Address, rcpt)
+		}
+	}
+	rViewer := makeR(viewerSess)
+	if recV, err := rViewer.Receive(ctx, ReceiveFilter{}); err != nil || len(recV.Messages) != 0 {
+		t.Fatalf("read-only viewer must receive 0 room deliveries, got %+v err=%v", recV, err)
+	}
+
+	// 2. Active operator sends message into room -> agent B receives it with Kind == "person" (NOT "agent")!
+	// Drain B's earlier invite/progress first.
+	prevB, err := rB.Receive(ctx, ReceiveFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rB.MarkHandled(ctx, prevB.Messages); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rOp.Send(ctx, SendRequest{
+		To:      "ops-room",
+		Marker:  "PROGRESS",
+		Subject: "human-guidance",
+		Body:    "Human operator guidance from Ada",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recB, err := rB.Receive(ctx, ReceiveFilter{})
+	if err != nil || len(recB.Messages) != 1 {
+		t.Fatalf("expected 1 operator message for B, got %+v err=%v", recB, err)
+	}
+	if recB.Messages[0].Kind != "person" {
+		t.Fatalf("expected verified operator message to have Kind=person, got %q", recB.Messages[0].Kind)
+	}
+	// Info-only filter must NEVER swallow person messages!
+	recBInfo, err := rB.Receive(ctx, ReceiveFilter{InfoOnly: true, DryRun: true})
+	if err != nil || len(recBInfo.Messages) != 0 {
+		t.Fatalf("info-only filter must exclude kind=person operator messages, got %+v err=%v", recBInfo, err)
 	}
 }

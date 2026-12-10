@@ -2,7 +2,7 @@
 name: agent-bus
 description: Send and receive messages between agents across Claude Code, Codex, Antigravity, Cursor, OpenCode, scripts, and humans using the single-binary Go agent-bus runtime and NATS JetStream, manage rooms, protocol barriers, records, extensions, and service lifecycle. Strictly transport-only; never for talking directly to the user or managing tickets.
 ---
-# Agent Bus v2.2 Transport Plugin
+# Agent Bus v2.3 Transport Plugin
 
 Use `agent-bus` as the inter-agent communication transport via its **in-process MCP stdio server** (`agent-bus mcp`) or the installed **`agent-bus` CLI**. This thin plugin ships zero compiled binaries: on first run, it detects missing components, downloads and verifies the signed Go `agent-bus` binary (Ed25519 `checksums.txt.sig` + SHA-256 fail-closed) into a trusted user directory (`~/.local/bin`, `%LOCALAPPDATA%\agent-bus\bin`), runs `agent-bus setup --mode auto` (embedded NATS JetStream + pure-Go TLS + OS service with automatic `local` fallback), verifies connectivity, and hands off seamlessly to live MCP tools.
 
@@ -114,6 +114,19 @@ agent-bus protocol switch --wire protobuf-v2
   - CLI: `agent-bus protocol switch --wire protobuf-v2` (or `--clear-wire`)
 - **Wiretap dual sink format:** `WiretapExtension` supports projecting secret-scrubbed backbone events in either NDJSON (`json`) or binary Protobuf v2 (`protobuf`) sink format.
 
+## Human Operator vs Agent Identity & Viewing Presence
+
+`agent-bus` v2.3 cryptographically distinguishes **human operators** (`actor_kind: "operator"`) from **AI agents** (`actor_kind: "agent"`) via Ed25519-signed directory registrations:
+
+- **Configure your operator identity (pre-filled from git, email opt-in only):**
+  - Run `agent-bus identity set-operator` (or interactive `agent-bus setup`): pre-fills display name and derived handle from local `git config user.name` and asks explicitly (`[y/N]`) before sharing `git config user.email`.
+  - Non-interactive / scriptable: `agent-bus identity set-operator --from-git` (add `--share-email` only if you want your git email published) or `--name "Display Name" --handle handle`, or MCP `identity_set_operator`. Stored strictly in trusted user-local `~/.config/agent-bus/config.json` (`0600`) — never accepted from untrusted project `.agent-bus.json`.
+- **Automatic agent attribution:** Every AI agent session launched by a user with a configured operator automatically publishes signed supervising `operator: { handle, name, [email] }` attribution on its directory row.
+- **Standalone human operator sessions & read-only viewing presence:**
+  - Pass `--as-operator` (or `AGENT_BUS_ACTOR_KIND=operator`) to act as a human operator directly without colliding with any configured agent identity.
+  - Set live read-only viewing presence with `agent-bus identity presence --as-operator --viewing-room <room>` (cleared with `--clear-viewing`), `agent-bus watch --as-operator --room <room>`, or MCP `identity_set_presence`. Inspect live room observers with `agent-bus room viewers <room>`, `agent-bus room show <room>` (`viewers[]`), `agent-bus identity list --kind operator`, or MCP `room_viewers`. Viewers are **never** added to `room.members` and receive **0** message-delivery fan-out.
+- **Verified operator interjections (`kind: "person"`):** When a human operator joins and sends/replies in a room (`agent-bus send --as-operator --to <room> ...`), recipients receive `kind: "person"` derived strictly from the Ed25519-verified directory row (`actor_kind == "operator"`), never from untrusted envelope payloads, so operator messages are never suppressed by `--info-only` or confused with agent traffic.
+
 ## Live MCP Surface Reference
 
 ### Subscribable MCP Resources (Push Updates)
@@ -131,9 +144,9 @@ agent-bus protocol switch --wire protobuf-v2
 | `agent-bus://extensions/{name}` | Mode, capabilities, pause state, sequence checkpoint, and DLQ count for one extension. |
 
 ### Live MCP Tools
-- **Identity & Discovery:** `identity_ensure` (optional advisory `metadata` / `clear_meta`), `identity_list` (`repo`, `host`, `active`, `metadata`), `identity_lookup`, `identity_rename`, `identity_join`, `identity_takeover`
+- **Identity & Discovery:** `identity_ensure` (optional advisory `metadata` / `clear_meta`, `actor_kind`, `presence`, `viewing_room`), `identity_set_operator` (configure trusted user operator identity, optional `from_git` / `share_email`), `identity_set_presence` (`active`/`viewing`, `viewing_room`), `identity_list` (`actor_kind`, `operator`, `viewing_room`, `repo`, `host`, `active`, `metadata`), `identity_lookup`, `identity_rename`, `identity_join`, `identity_takeover`
 - **Messaging & Delivery:** `send` (`to`, `marker`, `subject`, `body`, `fields`, `submission_id`, `thread`, `room`, `needs`, `reply_to`, `refs`, `ttl`, `record`), `reply`, `inbox` (`thread`, `room`, `markers`, `needs`, `info_only`, `metadata_only`, `all`, `limit`, `peek` — plain `ANSWER`/`ACK` replies to your own sends auto-close once read unless `peek: true`), `ack` (`id`, `all`, `info_only`, `markers`, `needs`, `thread`, `room`, `no_reply`), `wait`, `requests`, `threads`, `timeouts`, `retry`, `retry_acks`, `compact`, `adapter_pause`, `adapter_resume`
-- **Rooms:** `room_list`, `room_create`, `room_show`, `room_update`, `room_invite` (forwards room `refs[]` on `INVITE`), `room_join` (delivery begins upon join; pre-join public room messages return `delivered: []` when empty and are not retroactively delivered), `room_members`, `room_leave`, `room_archive` (delivers `ROOM-ARCHIVED` control wakeup to members), `room_sync`
+- **Rooms:** `room_list`, `room_create`, `room_show` (includes active `viewers[]`), `room_update`, `room_invite` (forwards room `refs[]` on `INVITE`), `room_join` (delivery begins upon join; pre-join public room messages return `delivered: []` when empty and are not retroactively delivered), `room_members`, `room_viewers` (read-only human operator observers), `room_leave`, `room_archive` (delivers `ROOM-ARCHIVED` control wakeup to members), `room_sync`
 - **Records (Claim Check):** `records` (`action`: `list`, `claim`, `next`, `done`, `fail`, `skip`, `get` with lease tokens)
 - **Protocol Governance:** `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch` (`routes`/`clear`, `wire_codec`/`clear_wire`), `protocol_rollback`, `protocol_resume`
 - **Setup, Service, Config & Updates:** `status`, `doctor`, `config_explain` (reports `wire_codec` & `wire_versions`), `setup_status` (reports `wire_codec` & `wire_versions`), `setup_configure` (accepts optional `wire_codec`; Bootstrap Mode: `setup_install`), `service_status`, `service_control`, `service_logs`, `update_status`, `update_check`, `update_apply`

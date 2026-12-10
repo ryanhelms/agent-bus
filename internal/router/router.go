@@ -767,6 +767,20 @@ func (r *Router) Receive(ctx context.Context, filter ReceiveFilter) (*ReceiveRes
 			if kind == "" {
 				kind = "agent"
 			}
+			// Cryptographically derive kind="person" from verified operator directory sessions
+			// (never from untrusted envelope payload fields).
+			if kind != "person" && r.Identity != nil && rawMsg.Envelope != nil {
+				var sender *identity.SessionData
+				if rawMsg.Envelope.SessionAuth != nil && rawMsg.Envelope.SessionAuth.ID != "" {
+					sender, _ = r.Identity.Lookup(rawMsg.Envelope.SessionAuth.ID)
+				}
+				if sender == nil && rawMsg.Envelope.From != "" {
+					sender, _ = r.Identity.Lookup(rawMsg.Envelope.From)
+				}
+				if sender != nil && sender.ActorKind == identity.ActorKindOperator {
+					kind = "person"
+				}
+			}
 			item := InboxItem{
 				Adapter:  adName,
 				Cursor:   rawMsg.Cursor,

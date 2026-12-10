@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -242,5 +243,124 @@ func TestCLIEndToEndCommandsAndExitCodes(t *testing.T) {
 	code, out, errOut = runCLITest(t, repo, envBeta, "", "inbox", "--marker", "ROOM-ARCHIVED", "--room", "proj-qa", "--peek", "--json")
 	if code != ExitOK || !strings.Contains(out, `"ROOM-ARCHIVED"`) {
 		t.Fatalf("expected beta to receive ROOM-ARCHIVED notice, exit=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestCLIOperatorLifecycleAttributionPresenceAndViewers(t *testing.T) {
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "state")
+	repo := filepath.Join(tmp, "repo")
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(repo, 0o755)
+	_ = os.MkdirAll(home, 0o755)
+
+	// Isolated git config so InferOperatorFromGit is deterministic and never touches host git config.
+	gitCfgPath := filepath.Join(tmp, "gitconfig")
+	if err := os.WriteFile(gitCfgPath, []byte("[user]\n\tname = Jordan Operator\n\temail = jordan@example.com\n"), 0o600); err != nil {
+		t.Fatalf("write gitconfig: %v", err)
+	}
+
+	userCfg := filepath.Join(home, ".config", "agent-bus", "config.json")
+	_ = os.MkdirAll(filepath.Dir(userCfg), 0o700)
+	_ = os.WriteFile(userCfg, []byte(fmt.Sprintf(`{"root":%q,"routes":["local"],"adapters":{"local":{"dir":%q}}}`, root, filepath.Join(root, "local"))), 0o600)
+
+	baseEnv := map[string]string{
+		"HOME":               home,
+		"XDG_CONFIG_HOME":    filepath.Join(home, ".config"),
+		"GIT_CONFIG_GLOBAL":  gitCfgPath,
+		"GIT_CONFIG_NOSYSTEM": "1",
+	}
+
+	// 1. --as-operator without configured operator fails with operator_required.
+	code, _, errOut := runCLITest(t, repo, baseEnv, "", "identity", "show", "--as-operator", "--json")
+	if code == ExitOK || !strings.Contains(errOut, "operator_required") {
+		t.Fatalf("expected operator_required before set-operator, code=%d err=%s", code, errOut)
+	}
+
+	// 2. Interactive `identity set-operator` pre-fills git name/handle and defaults email opt-in to N.
+	code, out, errOut := runCLITest(t, repo, baseEnv, "\n\n\n", "identity", "set-operator", "--json")
+	if code != ExitOK {
+		t.Fatalf("interactive set-operator failed code=%d out=%s err=%s", code, out, errOut)
+	}
+	var setRes map[string]any
+	if err := json.Unmarshal([]byte(out), &setRes); err != nil {
+		t.Fatalf("parse set-operator output: %v (%s)", err, out)
+	}
+	opMap, _ := setRes["operator"].(map[string]any)
+	if opMap["name"] != "Jordan Operator" || opMap["handle"] != "jordan-operator" {
+		t.Fatalf("expected git prefilled name/handle, got %+v", opMap)
+	}
+	if _, hasEmail := opMap["email"]; hasEmail {
+		t.Fatalf("expected git email NOT shared when user accepts default [y/N], got %+v", opMap)
+	}
+
+	// 3. Explicit --from-git --share-email opts into sharing git email cleanly.
+	code, out, errOut = runCLITest(t, repo, baseEnv, "", "identity", "set-operator", "--from-git", "--share-email", "--json")
+	if code != ExitOK || !strings.Contains(out, "jordan@example.com") {
+		t.Fatalf("expected --from-git --share-email to include email, code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 4. Agent session automatically inherits supervising operator attribution; standalone operator is kind=operator.
+	envAgent := map[string]string{}
+	for k, v := range baseEnv {
+		envAgent[k] = v
+	}
+	envAgent["AGENT_BUS_AGENT"] = "codex-worker"
+	code, out, errOut = runCLITest(t, repo, envAgent, "", "identity", "show", "--json")
+	if code != ExitOK || !strings.Contains(out, `"actor_kind": "agent"`) || !strings.Contains(out, `"handle": "jordan-operator"`) {
+		t.Fatalf("expected agent session to carry signed operator attribution, code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	code, out, errOut = runCLITest(t, repo, envAgent, "", "identity", "show", "--as-operator", "--json")
+	if code != ExitOK || !strings.Contains(out, `"actor_kind": "operator"`) || !strings.Contains(out, `"alias": "jordan-operator"`) {
+		t.Fatalf("expected --as-operator session distinct from configured agent, code=%d out=%s err=%s", code, out, errOut)
+	}
+	var opSess map[string]any
+	_ = json.Unmarshal([]byte(out), &opSess)
+	if opSess["principal"] != nil && opSess["principal"] != "" {
+		t.Fatalf("expected --as-operator without --agent not to inherit agent principal, got %+v", opSess["principal"])
+	}
+
+	// 5. Create room as agent, set operator presence viewing that room, verify room viewers + identity list filtering + show preservation.
+	code, _, errOut = runCLITest(t, repo, envAgent, "", "room", "create", "ops-room", "--purpose", "Live ops", "--json")
+	if code != ExitOK {
+		t.Fatalf("room create ops-room: %s", errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, baseEnv, "", "identity", "presence", "--as-operator", "--viewing-room", "ops-room", "--json")
+	if code != ExitOK || !strings.Contains(out, `"presence": "viewing"`) || !strings.Contains(out, `"viewing_room": "ops-room"`) {
+		t.Fatalf("identity presence viewing failed code=%d out=%s err=%s", code, out, errOut)
+	}
+	// Subsequent identity show --as-operator must preserve viewing presence.
+	code, out, errOut = runCLITest(t, repo, baseEnv, "", "identity", "show", "--as-operator", "--json")
+	if code != ExitOK || !strings.Contains(out, `"presence": "viewing"`) || !strings.Contains(out, `"viewing_room": "ops-room"`) {
+		t.Fatalf("expected viewing presence preserved on show, code=%d out=%s err=%s", code, out, errOut)
+	}
+	// room viewers and room show list Jordan as viewer without adding to members.
+	code, out, errOut = runCLITest(t, repo, envAgent, "", "room", "viewers", "ops-room", "--json")
+	if code != ExitOK || !strings.Contains(out, `"jordan-operator"`) {
+		t.Fatalf("expected jordan-operator in room viewers, code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, envAgent, "", "room", "show", "ops-room", "--json")
+	if code != ExitOK || !strings.Contains(out, `"viewers"`) || !strings.Contains(out, `"jordan-operator"`) {
+		t.Fatalf("expected viewers in room show, code=%d out=%s err=%s", code, out, errOut)
+	}
+	// identity list --kind operator --operator jordan-operator --viewing-room ops-room filters strictly to the operator.
+	code, out, errOut = runCLITest(t, repo, baseEnv, "", "identity", "list", "--kind", "operator", "--operator", "jordan-operator", "--viewing-room", "ops-room", "--json")
+	if code != ExitOK {
+		t.Fatalf("identity list filtered failed code=%d err=%s", code, errOut)
+	}
+	var listed []map[string]any
+	if err := json.Unmarshal([]byte(out), &listed); err != nil || len(listed) != 1 || listed[0]["actor_kind"] != "operator" {
+		t.Fatalf("expected exactly 1 matching operator row, got %s", out)
+	}
+
+	// 6. Clear viewing presence removes operator from room viewers.
+	code, out, errOut = runCLITest(t, repo, baseEnv, "", "identity", "presence", "--as-operator", "--clear-viewing", "--json")
+	if code != ExitOK || !strings.Contains(out, `"presence": "active"`) {
+		t.Fatalf("clear-viewing failed code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runCLITest(t, repo, envAgent, "", "room", "viewers", "ops-room", "--json")
+	if code != ExitOK || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("expected empty room viewers after clear-viewing, code=%d out=%s err=%s", code, out, errOut)
 	}
 }

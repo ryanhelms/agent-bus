@@ -25,9 +25,9 @@ Core Messaging:
   send | retry | reply | inbox | wait | watch | threads | ack | requests | retry-acks | timeouts
 
 Rooms, Records & Identity:
-  room <list|show|create|update|invite|join|leave|members|archive|sync>
+  room <list|show|create|update|invite|join|leave|members|viewers|archive|sync>
   records <list|claim|next|done|fail|skip|get>
-  identity <list|show|rename|join|takeover|export-binding|clear-meta>
+  identity <list|show|lookup|rename|join|takeover|export-binding|clear-meta|set-operator|presence>
 
 Protocol, Enrollment & Backbone:
   protocol <show|reload|versions|export|init|status|compile|validate|publish|switch|rollback|resume>

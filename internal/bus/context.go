@@ -43,6 +43,12 @@ type OpenOptions struct {
 	Metadata        map[string]string
 	HasMetadata     bool
 	ClearMeta       bool
+	ActorKind       string
+	Operator        *identity.OperatorInfo
+	Presence        string
+	ViewingRoom     string
+	HasPresence     bool
+	HasViewingRoom  bool
 	Config          *config.Config
 	SkipIdentity    bool
 	NeedProtocol    bool
@@ -178,10 +184,55 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 		if titleVal == "" && launched != nil {
 			titleVal = launched.Title
 		}
+		actorKind := opts.ActorKind
+		if actorKind == "" {
+			actorKind = env["AGENT_BUS_ACTOR_KIND"]
+		}
+		// Standalone human operator sessions must not inherit a configured AI agent principal
+		// unless --agent was explicitly requested.
+		sessionPrincipal := principal
+		if strings.EqualFold(strings.TrimSpace(actorKind), identity.ActorKindOperator) && opts.Agent == "" {
+			sessionPrincipal = ""
+			principal = ""
+		}
+		opInfo := opts.Operator
+		if opInfo == nil {
+			var opErr error
+			opInfo, opErr = identity.OperatorFromEnv(env)
+			if opErr != nil {
+				if dir != nil {
+					_ = dir.Close()
+				}
+				return nil, opErr
+			}
+		}
+		if opInfo == nil {
+			var opErr error
+			opInfo, opErr = identity.OperatorFromMap(cfg.OperatorMap())
+			if opErr != nil {
+				if dir != nil {
+					_ = dir.Close()
+				}
+				return nil, opErr
+			}
+		}
+		presence := opts.Presence
+		hasPresence := opts.HasPresence || presence != ""
+		if presence == "" && env["AGENT_BUS_PRESENCE"] != "" {
+			presence = env["AGENT_BUS_PRESENCE"]
+			hasPresence = true
+		}
+		viewingRoom := opts.ViewingRoom
+		hasViewingRoom := opts.HasViewingRoom || viewingRoom != ""
+		if viewingRoom == "" && env["AGENT_BUS_VIEWING_ROOM"] != "" {
+			viewingRoom = env["AGENT_BUS_VIEWING_ROOM"]
+			hasViewingRoom = true
+		}
+
 		sess, err = identity.EnsureIdentity(ctx, identity.EnsureOptions{
 			Root:            root,
 			CWD:             cwd,
-			Principal:       principal,
+			Principal:       sessionPrincipal,
 			Host:            hostVal,
 			Session:         sessVal,
 			Title:           titleVal,
@@ -192,6 +243,12 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 			Metadata:        opts.Metadata,
 			HasMetadata:     opts.HasMetadata || opts.Metadata != nil,
 			ClearMeta:       opts.ClearMeta,
+			ActorKind:       actorKind,
+			Operator:        opInfo,
+			Presence:        presence,
+			ViewingRoom:     viewingRoom,
+			HasPresence:     hasPresence,
+			HasViewingRoom:  hasViewingRoom,
 			Registry:        regMap,
 			Directory:       dir,
 			Now:             func() int64 { return nowFn().UnixMilli() },
