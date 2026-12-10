@@ -6,6 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,36 +22,39 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
 )
 
 const NatsDefaultMaxSize = 256 * 1024
 
 // NatsOptions parameterizes NewNatsAdapter.
 type NatsOptions struct {
-	Name      string
-	Agent     string
-	Principal string
-	Config    natsutil.ClientConfig
-	Identity  *identity.Session
-	Env       map[string]string
-	MaxSize   int
-	PollMS    int
-	Pool      *natsutil.ConnectionPool
+	Name                     string
+	Agent                    string
+	Principal                string
+	Config                   natsutil.ClientConfig
+	Identity                 *identity.Session
+	Env                      map[string]string
+	MaxSize                  int
+	PollMS                   int
+	Pool                     *natsutil.ConnectionPool
+	EnrollmentCredentialsDir string
 }
 
 // NatsAdapter implements NATS RPC client + Curve xkv1 sealed session exchanges + wake subscriptions.
 type NatsAdapter struct {
-	name      string
-	agent     string
-	principal string
-	cfg       natsutil.ClientConfig
-	paths     natsutil.NamespaceSubjects
-	ident     *identity.Session
-	env       map[string]string
-	maxSize   int
-	timeout   time.Duration
-	pollDur   time.Duration
-	pool      *natsutil.ConnectionPool
+	name           string
+	agent          string
+	principal      string
+	cfg            natsutil.ClientConfig
+	paths          natsutil.NamespaceSubjects
+	ident          *identity.Session
+	env            map[string]string
+	maxSize        int
+	timeout        time.Duration
+	pollDur        time.Duration
+	pool           *natsutil.ConnectionPool
+	enrollCredsDir string
 
 	mu       sync.Mutex
 	protoRef func(context.Context) (*envelope.ProtocolRef, error)
@@ -94,17 +101,18 @@ func NewNatsAdapter(opts NatsOptions) (*NatsAdapter, error) {
 		poll = time.Duration(opts.PollMS) * time.Millisecond
 	}
 	return &NatsAdapter{
-		name:      name,
-		agent:     opts.Agent,
-		principal: principal,
-		cfg:       opts.Config,
-		paths:     paths,
-		ident:     opts.Identity,
-		env:       opts.Env,
-		maxSize:   maxSz,
-		timeout:   to,
-		pollDur:   poll,
-		pool:      opts.Pool,
+		name:           name,
+		agent:          opts.Agent,
+		principal:      principal,
+		cfg:            opts.Config,
+		paths:          paths,
+		ident:          opts.Identity,
+		env:            opts.Env,
+		maxSize:        maxSz,
+		timeout:        to,
+		pollDur:        poll,
+		pool:           opts.Pool,
+		enrollCredsDir: opts.EnrollmentCredentialsDir,
 	}, nil
 }
 
@@ -129,16 +137,76 @@ func (n *NatsAdapter) Capabilities() Capabilities {
 }
 
 func (n *NatsAdapter) CredentialSpec() []CredentialSpec {
-	return []CredentialSpec{
-		{Name: "NATS_USER", Kind: "other", Env: "NATS_USER", Required: false, Scope: "per-agent", Description: "NATS login username"},
-		{Name: "NATS_PASSWORD", Kind: "password", Env: "NATS_PASSWORD", Required: false, Scope: "per-agent", Description: "NATS login credential"},
+	uEnv := n.cfg.UserEnv
+	if uEnv == "" {
+		uEnv = "AGENT_BUS_NATS_USER"
 	}
+	pEnv := n.cfg.PasswordEnv
+	if pEnv == "" {
+		pEnv = "AGENT_BUS_NATS_PASSWORD"
+	}
+	return []CredentialSpec{
+		{Name: "AGENT_BUS_NATS_USER", Kind: "key", Env: uEnv, Required: false, Scope: "per-agent", Description: "the NATS login restricted to this agent's subjects"},
+		{Name: "AGENT_BUS_NATS_PASSWORD", Kind: "secret", Env: pEnv, Required: false, Scope: "per-agent", Description: "the secret for this agent's scoped NATS login"},
+	}
+}
+
+func (n *NatsAdapter) Mint(agent, _ string, _ func(string) string) (*IssueResult, error) {
+	dir := strings.TrimSpace(n.enrollCredsDir)
+	if dir == "" {
+		servers := n.cfg.Servers
+		if len(servers) == 0 {
+			servers = []string{"nats://127.0.0.1:4222"}
+		}
+		allLoopback := true
+		for _, rawURL := range servers {
+			u, err := url.Parse(rawURL)
+			if err != nil {
+				allLoopback = false
+				break
+			}
+			h := u.Hostname()
+			if h != "localhost" && h != "127.0.0.1" && h != "::1" {
+				allLoopback = false
+				break
+			}
+		}
+		hasAuthCfg := n.cfg.TokenEnv != "" || n.cfg.UserEnv != "" || n.cfg.PasswordEnv != "" ||
+			n.cfg.CredsFile != "" || n.cfg.TLS != nil ||
+			n.env["AGENT_BUS_NATS_USER"] != "" || n.env["AGENT_BUS_NATS_PASSWORD"] != ""
+		if allLoopback && !hasAuthCfg {
+			return &IssueResult{Credentials: map[string]string{}}, nil
+		}
+		return nil, errors.New("credential_missing", "configure a directory of operator-provisioned per-agent NATS credentials before enrolling this agent")
+	}
+
+	credFile := filepath.Join(dir, natsutil.AgentToken(agent)+".json")
+	rawBytes, err := os.ReadFile(credFile)
+	if err != nil {
+		return nil, errors.Wrap("credential_missing", fmt.Sprintf("missing provisioned NATS credentials for %s at %s", agent, credFile), err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rawBytes, &parsed); err != nil {
+		return nil, errors.Wrap("bad_config", "decode provisioned NATS credential file "+credFile, err)
+	}
+	creds := map[string]string{}
+	if uVal, ok := parsed["user"].(string); ok && uVal != "" {
+		creds["AGENT_BUS_NATS_USER"] = uVal
+	}
+	if pVal, ok := parsed["password"].(string); ok && pVal != "" {
+		secrets.RegisterSecret(pVal)
+		creds["AGENT_BUS_NATS_PASSWORD"] = pVal
+	}
+	if len(creds) == 0 {
+		return nil, errors.New("credential_missing", "provisioned NATS credential file is missing credentials at "+credFile)
+	}
+	return &IssueResult{Credentials: creds}, nil
 }
 
 func (n *NatsAdapter) Issue(agent, role string, lookup func(string) string) (*IssueResult, error) {
 	creds := map[string]string{}
 	if lookup != nil {
-		for _, k := range []string{"NATS_USER", "NATS_PASSWORD", "NATS_CREDS"} {
+		for _, k := range []string{"AGENT_BUS_NATS_USER", "AGENT_BUS_NATS_PASSWORD", "NATS_USER", "NATS_PASSWORD", "NATS_CREDS"} {
 			if v := lookup(k); v != "" {
 				creds[k] = v
 			}
@@ -163,7 +231,7 @@ func (n *NatsAdapter) OnEnroll(_ string, cfg map[string]any) (map[string]any, er
 
 func (n *NatsAdapter) Revoke(agent string) (*RevokeGuidance, error) {
 	return &RevokeGuidance{
-		Rotate: []string{"NATS_PASSWORD"},
+		Rotate: []string{"AGENT_BUS_NATS_PASSWORD"},
 		Notes:  []string{"NATS: remove login/grants for " + agent + " from broker configuration and reload nats-server."},
 	}, nil
 }

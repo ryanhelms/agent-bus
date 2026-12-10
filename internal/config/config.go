@@ -434,6 +434,7 @@ func resolveTrustedPaths(obj map[string]any, baseDir string) {
 			if am, ok := aVal.(map[string]any); ok {
 				resolveKey(am, "root")
 				resolveKey(am, "creds_file")
+				resolveKey(am, "enrollment_credentials_dir")
 				if tlsMap, ok := am["tls"].(map[string]any); ok {
 					resolveKey(tlsMap, "ca_file")
 					resolveKey(tlsMap, "cert_file")

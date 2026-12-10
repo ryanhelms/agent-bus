@@ -204,7 +204,7 @@ func registerCredentialSecret(val string, spec adapters.CredentialSpec, agent st
 	if val == "" {
 		return
 	}
-	if agent != "" && val == agent && (spec.Kind == "key" || spec.Name == "NATS_USER") {
+	if agent != "" && val == agent && (spec.Kind == "key" || spec.Name == "AGENT_BUS_NATS_USER" || spec.Name == "NATS_USER") {
 		return
 	}
 	secrets.RegisterSecret(val)

@@ -512,16 +512,18 @@ func createAdapter(name string, cfg map[string]any, deps adapterDeps) (adapters.
 		cc := natsutil.ClientConfigFromMap(cfg)
 		maxSz, _ := intFromAny(cfg["max_size"])
 		pollMS, _ := intFromAny(cfg["poll_ms"])
+		enrollDir, _ := cfg["enrollment_credentials_dir"].(string)
 		return adapters.NewNatsAdapter(adapters.NatsOptions{
-			Name:      name,
-			Agent:     deps.Agent,
-			Principal: deps.Principal,
-			Config:    cc,
-			Identity:  deps.Identity,
-			Env:       deps.Env,
-			MaxSize:   maxSz,
-			PollMS:    pollMS,
-			Pool:      deps.Pool,
+			Name:                     name,
+			Agent:                    deps.Agent,
+			Principal:                deps.Principal,
+			Config:                   cc,
+			Identity:                 deps.Identity,
+			Env:                      deps.Env,
+			MaxSize:                  maxSz,
+			PollMS:                   pollMS,
+			Pool:                     deps.Pool,
+			EnrollmentCredentialsDir: enrollDir,
 		})
 	case "fake":
 		return adapters.NewFakeAdapter(adapters.FakeOptions{
