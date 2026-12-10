@@ -14,6 +14,8 @@ import (
 	"time"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/ryanhelms/agent-bus/internal/authority"
+	"github.com/ryanhelms/agent-bus/internal/identity"
 
 	"github.com/ryanhelms/agent-bus/internal/bus"
 	"github.com/ryanhelms/agent-bus/internal/enroll"
@@ -1510,5 +1512,158 @@ func TestMCPOperatorToolsPresenceAndRoomViewers(t *testing.T) {
 	var listOut []map[string]any
 	if err := json.Unmarshal([]byte(txt), &listOut); err != nil || len(listOut) != 1 || listOut[0]["actor_kind"] != "operator" {
 		t.Fatalf("expected 1 operator entry from identity_list, got %s", txt)
+	}
+}
+
+func TestMCPAdapterPauseResumeOverNatsWithoutConfiguredAgent(t *testing.T) {
+	ns, err := natsserver.NewServer(&natsserver.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("nats NewServer: %v", err)
+	}
+	go ns.Start()
+	defer ns.Shutdown()
+	if !ns.ReadyForConnections(10 * time.Second) {
+		t.Fatal("nats not ready")
+	}
+
+	authCtx, authCancel := context.WithCancel(context.Background())
+	defer authCancel()
+	authCC := natsutil.ClientConfig{Servers: []string{ns.ClientURL()}, Namespace: "mcppause", Provision: true}
+	authJS, err := natsutil.OpenJetStream(authCtx, authCC, nil)
+	if err != nil {
+		t.Fatalf("open authority JS: %v", err)
+	}
+	defer authJS.Close()
+	authDir, err := identity.OpenNatsDirectory(authCtx, authCC, nil)
+	if err != nil {
+		t.Fatalf("open authority dir: %v", err)
+	}
+	defer func() { _ = authDir.Close() }()
+	readyCh := make(chan struct{})
+	authSrv, err := authority.New(authJS, authority.Options{
+		Client:    authCC,
+		Directory: authDir,
+		Provision: true,
+		OnReady:   func() { close(readyCh) },
+	})
+	if err != nil {
+		t.Fatalf("authority.New: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = authSrv.Serve(authCtx)
+	}()
+	select {
+	case <-readyCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("authority did not become ready")
+	}
+	defer func() {
+		authCancel()
+		<-serveDone
+	}()
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(tmp, "root")
+	cfgPath := filepath.Join(home, ".config", "agent-bus", "config.json")
+	_ = os.MkdirAll(filepath.Dir(cfgPath), 0o700)
+	doc := map[string]any{
+		"root":   root,
+		"routes": []string{"nats"},
+		"adapters": map[string]any{
+			"nats": map[string]any{
+				"type":      "nats",
+				"servers":   []string{ns.ClientURL()},
+				"namespace": "mcppause",
+				"provision": true,
+			},
+		},
+		"directory": map[string]any{
+			"type":      "nats",
+			"servers":   []string{ns.ClientURL()},
+			"namespace": "mcppause",
+			"provision": true,
+		},
+		"mailbox": map[string]any{
+			"type":      "nats",
+			"servers":   []string{ns.ClientURL()},
+			"namespace": "mcppause",
+			"provision": true,
+		},
+	}
+	rawCfg, _ := json.MarshalIndent(doc, "", "  ")
+	_ = os.WriteFile(cfgPath, rawCfg, 0o600)
+
+	// Explicitly omit AGENT_BUS_AGENT so mailbox bucket derives from session identity.
+	env := map[string]string{
+		"HOME":             home,
+		"XDG_CONFIG_HOME":  filepath.Join(home, ".config"),
+		"AGENT_BUS_CONFIG": cfgPath,
+		"AGENT_BUS_HOST":   "codex",
+	}
+	srv := NewServer(ServerOptions{CWD: tmp, Env: env})
+
+	txt, isErr, rpcErr := callToolJSON(t, srv, env, "identity_ensure", map[string]any{})
+	if rpcErr != nil || isErr {
+		t.Fatalf("identity_ensure failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	var idMap map[string]any
+	_ = json.Unmarshal([]byte(txt), &idMap)
+	selfAddr, _ := idMap["address"].(string)
+
+	// 1. adapter_pause nats must block subsequent send and appear in status.
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "adapter_pause", map[string]any{"adapter": "nats", "reason": "mcp-kill-switch"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("adapter_pause nats failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      selfAddr,
+		"marker":  "PROGRESS",
+		"subject": "blocked-mcp",
+		"body":    "must not deliver",
+	})
+	if !isErr || !strings.Contains(txt, "route nats is paused") {
+		t.Fatalf("expected MCP send while nats paused to return 'route nats is paused', isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// 2. adapter_resume nats unblocks send.
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "adapter_resume", map[string]any{"adapter": "nats"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("adapter_resume nats failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      selfAddr,
+		"marker":  "PROGRESS",
+		"subject": "unblocked-mcp",
+		"body":    "succeeds after resume",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("expected MCP send after resume to succeed, isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+
+	// 3. adapter_pause ALL / adapter_resume ALL works cleanly.
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "adapter_pause", map[string]any{"adapter": "ALL"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("adapter_pause ALL failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      selfAddr,
+		"marker":  "PROGRESS",
+		"subject": "blocked-all-mcp",
+		"body":    "must not deliver",
+	})
+	if !isErr || !strings.Contains(txt, "route nats is paused") {
+		t.Fatalf("expected MCP send while ALL paused to fail with 'route nats is paused', isErr=%v txt=%s", isErr, txt)
+	}
+	txt, isErr, rpcErr = callToolJSON(t, srv, env, "adapter_resume", map[string]any{"adapter": "ALL"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("adapter_resume ALL failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, txt)
 	}
 }

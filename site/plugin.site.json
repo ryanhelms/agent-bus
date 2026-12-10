@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, rooms, protocol barriers, and native MCP across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -81,6 +81,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.1",
+      "date": "2026-12-10",
+      "summary": "Fix NATS adapter pause/resume kill-switch and CLI status identity scoping when AGENT_BUS_AGENT is unset, and support pause/resume ALL across both CLI and MCP."
+    },
     {
       "version": "2.3.0",
       "date": "2026-12-10",
