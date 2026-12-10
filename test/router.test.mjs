@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { FakeAdapter, FakeHub } from '../lib/adapters/fake.mjs';
 import { LocalAdapter } from '../lib/adapters/local.mjs';
 import { createEnvelope } from '../lib/envelope.mjs';
+import { ChronologicalInboxStrategy, INBOX_TIERS, PriorityInboxStrategy } from '../lib/router.mjs';
 import { routerFor } from './helpers/conformance.mjs';
 
 let dir;
@@ -226,5 +227,64 @@ describe('router: identity on the local adapter', () => {
     const { messages, rejected } = await b.receive();
     assert.deepEqual(rejected.map((r) => r.reason), ['identity_mismatch', 'unauthenticated']);
     assert.deepEqual(messages.map((m) => m.envelope.body), ['m3']);
+  });
+});
+
+describe('inbox priority strategy and selective consumer', () => {
+  it('orders control -> actionable -> info before limit slicing so PROGRESS backlogs cannot starve invites or requests', async () => {
+    let t = Date.parse('2026-12-09T10:00:00Z');
+    const now = () => new Date((t += 1000));
+    const a = R('agent-a', {}, { now });
+    const b = R('agent-b', {}, { now });
+
+    await a.createRoom({ name: 'ops', purpose: 'Ops room', refs: ['repo:example/AGENTS.md'] });
+    for (let i = 0; i < 165; i++) {
+      await a.send({ to: 'agent-b', marker: 'PROGRESS', needs: 'none', subject: `p-${i}`, body: `progress ${i}` });
+    }
+    const q = await a.send({ to: 'agent-b', marker: 'QUESTION', needs: 'answer', subject: 'Need decision', body: 'yes or no?' });
+    const h = await a.send({ to: 'agent-b', marker: 'HANDOFF', needs: 'ack', subject: 'Review diff', body: 'please ack' });
+    await a.invite('ops', ['agent-b']);
+
+    // Default PriorityInboxStrategy slices AFTER tiering
+    const top = await b.receive({ limit: 5 });
+    assert.equal(top.messages.length, 5);
+    assert.equal(top.messages[0].envelope.marker, 'INVITE');
+    assert.deepEqual(top.messages[0].envelope.refs, ['room:ops', 'repo:example/AGENTS.md']);
+    assert.equal(top.messages[1].envelope.id, q.envelope.id);
+    assert.equal(top.messages[2].envelope.id, h.envelope.id);
+    assert.equal(top.messages[3].envelope.subject, 'p-0');
+    assert.equal(top.messages[4].envelope.subject, 'p-1');
+
+    // ChronologicalInboxStrategy preserves raw arrival order
+    const chrono = await b.receive({ limit: 3, strategy: new ChronologicalInboxStrategy() });
+    assert.deepEqual(chrono.messages.map((m) => m.envelope.subject), ['p-0', 'p-1', 'p-2']);
+
+    // Tier classification covers control, actionable, info, and matches({ infoOnly: true }) excludes kind=person
+    const strategy = new PriorityInboxStrategy();
+    assert.equal(strategy.classify(top.messages[0]).tier, INBOX_TIERS.CONTROL);
+    assert.equal(strategy.classify({ envelope: { marker: 'PROTOCOL CHANGE', needs: 'none' } }).tier, INBOX_TIERS.CONTROL);
+    assert.equal(strategy.classify(top.messages[1]).tier, INBOX_TIERS.ACTIONABLE);
+    assert.equal(strategy.classify(top.messages[3]).tier, INBOX_TIERS.INFO);
+    assert.equal(strategy.matches({ kind: 'person', envelope: { marker: 'PROGRESS', needs: 'none' } }, { infoOnly: true }), false);
+    assert.equal(strategy.matches({ kind: 'agent', envelope: { marker: 'PROGRESS', needs: 'none' } }, { infoOnly: true }), true);
+
+    // Selective consumer filters
+    const onlyInvites = await b.receive({ markers: ['INVITE'] });
+    assert.deepEqual(onlyInvites.messages.map((m) => m.envelope.marker), ['INVITE']);
+
+    const onlyAnswer = await b.receive({ needs: ['answer'] });
+    assert.deepEqual(onlyAnswer.messages.map((m) => m.envelope.id), [q.envelope.id]);
+
+    const onlyInfo = await b.receive({ infoOnly: true, limit: 10 });
+    assert.equal(onlyInfo.messages.length, 10);
+    assert.ok(onlyInfo.messages.every((m) => m.envelope.marker === 'PROGRESS'));
+
+    // Marking the late INVITE handled must NOT advance floor past earlier unhandled p-0
+    await b.markHandled(onlyInvites.messages);
+    const remaining = await b.receive({ unhandled: true });
+    assert.equal(remaining.messages.length, 167); // 165 PROGRESS + QUESTION + HANDOFF
+    assert.equal(remaining.messages[0].envelope.id, q.envelope.id);
+    assert.equal(remaining.messages[1].envelope.id, h.envelope.id);
+    assert.equal(remaining.messages[2].envelope.subject, 'p-0');
   });
 });

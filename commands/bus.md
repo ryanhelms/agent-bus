@@ -15,10 +15,10 @@ Pick the first word of the arguments:
   4. For a record without a target issue, run `records skip <id> --lease <lease> --reason "no ticket in thread or subject"`.
   5. If posting fails, run `records fail <id> --lease <lease> --reason "<short reason>"` and continue with the next record.
   6. End with one line: how many were posted, skipped and failed.
-- **`inbox`**: run `inbox`, summarise what is new in a short list (sender, marker, subject), act on what your brief allows, then run `ack`.
+- **`inbox`**: run `inbox` (Control/Actionable messages are prioritized ahead of info; use `--marker` / `--needs` to filter if needed), summarise what is new in a short list (sender, marker, subject), act on what your brief allows, then run `ack` (or `ack --info-only --no-reply` to drain informational noise).
 - **`send`**: pass the rest to `send`. Report the result line.
 - **`watch`**: start the watcher with the Monitor tool: command `AGENT_BUS_AGENT=<name> node "${CLAUDE_PLUGIN_ROOT}/scripts/agent-bus" watch`, the maximum timeout. Re-arm it when it expires.
-- **`status`**: run `status` and show it.
+- **`status`**: run `status` (pass `--profile <name>` or set `AGENT_BUS_PROFILE` to inspect a named trusted bus profile) and show it.
 - **`enroll`**: pass the rest to `enroll` (`request`, `pending`, `accept`, `exec`). Never run `enroll approve`, `enroll revoke` or `enroll auto-release` unless the user, as a listed approver, asked for that exact command with the fingerprint they read from the new agent's screen. Never print a credential.
 
 With no arguments, run `status` and `inbox` and report briefly.

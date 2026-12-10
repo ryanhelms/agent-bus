@@ -1249,3 +1249,23 @@ it('forces room and clears via on human marker envelopes and computes recipients
     assert.equal(seenC.length, 0);
   } finally { await w.cleanup(); }
 });
+
+it('persists and updates room refs via Slack metadata without leaking into inbox history', async () => {
+  const w = await workspace();
+  try {
+    const a = w.make(AGENTS.a);
+    const b = w.make(AGENTS.b);
+    const refs = ['repo:org/repo/AGENTS.md', 'skill:github-issues'];
+    const created = await a.createRoom({ name: 'work-slack-refs', purpose: 'p', subject: 'PROJ-1', private: false, refs });
+    assert.equal(created.created, true);
+    assert.deepEqual(created.room.refs, refs);
+    assert.deepEqual((await b.listRooms()).find((r) => r.name === 'work-slack-refs').refs, refs);
+    await b.join('work-slack-refs');
+    await assert.rejects(b.updateRoom({ name: 'work-slack-refs', refs: ['skill:other'] }), (e) => e.code === 'forbidden');
+    const updated = await a.updateRoom({ name: 'work-slack-refs', refs: ['https://example.test/issues/7'], purpose: 'updated' });
+    assert.deepEqual(updated.refs, ['https://example.test/issues/7']);
+    assert.equal(updated.purpose, 'updated');
+    assert.deepEqual((await b.listRooms()).find((r) => r.name === 'work-slack-refs').refs, ['https://example.test/issues/7']);
+    assert.deepEqual(await b.history({ address: AGENTS.b, room: 'work-slack-refs' }), []);
+  } finally { await w.cleanup(); }
+});

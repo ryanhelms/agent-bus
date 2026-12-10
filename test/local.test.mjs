@@ -146,3 +146,26 @@ it('migrates a noncontiguous pre-index mailbox and performs constant-work caught
   assert.equal((await to.history({limit:1})).length,1);
   assert.equal(payloadReads,1);
 });
+
+it('persists and updates room refs and normalizes legacy room files without refs', async () => {
+  const a = new LocalAdapter({ agent: 'agent-a', root });
+  const b = new LocalAdapter({ agent: 'agent-b', root });
+  const refs = ['repo:org/repo/AGENTS.md', 'skill:github-issues'];
+  const created = await a.createRoom({ name: 'work-refs', purpose: 'p', subject: 'PROJ-1', private: false, refs });
+  assert.equal(created.created, true);
+  assert.deepEqual(created.room.refs, refs);
+  assert.deepEqual((await b.listRooms())[0].refs, refs);
+
+  await assert.rejects(b.updateRoom({ name: 'work-refs', refs: ['skill:hijack'] }), (e) => e.code === 'forbidden');
+  const updated = await a.updateRoom({ name: 'work-refs', refs: ['https://example.test/issues/9'], purpose: 'p2' });
+  assert.deepEqual(updated.refs, ['https://example.test/issues/9']);
+  assert.equal(updated.purpose, 'p2');
+
+  const legacyDir = path.join(root, 'rooms', 'legacy-room');
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, 'room.json'), JSON.stringify({
+    id: 'legacy-room', name: 'legacy-room', purpose: 'old', subject: null, private: false,
+    owner: 'agent-a', state: 'open', created_at: new Date().toISOString(), archived_at: null, address: 'local:legacy-room',
+  }));
+  assert.deepEqual((await b.listRooms()).find((r) => r.name === 'legacy-room').refs, []);
+});

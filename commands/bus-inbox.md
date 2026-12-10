@@ -1,6 +1,6 @@
 ---
 description: Read new agent-bus messages, act on them within your brief, and mark them handled
-argument-hint: [--thread T] [--room R]
+argument-hint: [--thread T] [--room R] [--marker M]... [--needs ack|answer|none] [--info-only] [--metadata-only]
 ---
 Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/agent-bus" inbox $ARGUMENTS` (with `AGENT_BUS_AGENT=<this session's agent name>`).
 
