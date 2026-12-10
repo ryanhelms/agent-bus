@@ -1,0 +1,1277 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/ryanhelms/agent-bus/internal/adapters"
+	"github.com/ryanhelms/agent-bus/internal/bus"
+	"github.com/ryanhelms/agent-bus/internal/config"
+	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/protocol"
+	"github.com/ryanhelms/agent-bus/internal/router"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
+)
+
+// ToolHandler executes a tool synchronously in-process.
+type ToolHandler func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error)
+
+// ToolDef describes an MCP tool registered with ToolRegistry.
+type ToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+	Annotations map[string]any `json:"annotations,omitempty"`
+	Handler     ToolHandler    `json:"-"`
+}
+
+// ToolRegistry maintains registered MCP tools in insertion order.
+type ToolRegistry struct {
+	order []string
+	tools map[string]ToolDef
+}
+
+func NewToolRegistry() *ToolRegistry {
+	return &ToolRegistry{tools: make(map[string]ToolDef)}
+}
+
+func (r *ToolRegistry) Register(def ToolDef) {
+	if _, exists := r.tools[def.Name]; !exists {
+		r.order = append(r.order, def.Name)
+	}
+	r.tools[def.Name] = def
+}
+
+func (r *ToolRegistry) Get(name string) (ToolDef, bool) {
+	t, ok := r.tools[name]
+	return t, ok
+}
+
+func (r *ToolRegistry) List() []ToolDef {
+	out := make([]ToolDef, 0, len(r.order))
+	for _, n := range r.order {
+		out = append(out, r.tools[n])
+	}
+	return out
+}
+
+func strProp(desc string, extra ...map[string]any) map[string]any {
+	m := map[string]any{"type": "string"}
+	if desc != "" {
+		m["description"] = desc
+	}
+	for _, ex := range extra {
+		for k, v := range ex {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+func boolProp(desc string) map[string]any {
+	m := map[string]any{"type": "boolean"}
+	if desc != "" {
+		m["description"] = desc
+	}
+	return m
+}
+
+func intProp(desc string) map[string]any {
+	m := map[string]any{"type": "integer", "minimum": 1}
+	if desc != "" {
+		m["description"] = desc
+	}
+	return m
+}
+
+func needsProp(desc string) map[string]any {
+	m := map[string]any{"type": "string", "enum": []string{"none", "ack", "answer"}}
+	if desc != "" {
+		m["description"] = desc
+	}
+	return m
+}
+
+func objSchema(props map[string]any, required ...string) map[string]any {
+	if props == nil {
+		props = map[string]any{}
+	}
+	req := required
+	if req == nil {
+		req = []string{}
+	}
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties":           props,
+		"required":             req,
+	}
+}
+
+func metaProp() map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"maxProperties":        8,
+		"additionalProperties": map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
+	}
+}
+
+// RegisterDefaultTools registers all 41 canonical v1.4.0 MCP tools plus read-only service_status and update_status.
+func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
+	openBus := func(ctx context.Context, env map[string]string, extra ...func(*bus.OpenOptions)) (*bus.Context, error) {
+		o := bus.OpenOptions{
+			CWD:          opts.CWD,
+			Env:          env,
+			NeedProtocol: true,
+		}
+		for _, fn := range extra {
+			fn(&o)
+		}
+		return bus.Open(ctx, o)
+	}
+
+	// ---- Identity Tools ----
+	reg.Register(ToolDef{
+		Name:        "identity_ensure",
+		Description: "Register or resume this host session and return its stable mailbox address. Optional metadata is strictly advisory display data and grants zero permissions.",
+		InputSchema: objSchema(map[string]any{
+			"metadata":   metaProp(),
+			"clear_meta": boolProp(""),
+		}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			meta, hasMeta, err := extractMeta(args["metadata"])
+			if err != nil {
+				return nil, false, err
+			}
+			clearMeta, _ := args["clear_meta"].(bool)
+			if hasMeta && len(meta) == 0 {
+				clearMeta = true
+			}
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.Metadata = meta
+				o.HasMetadata = hasMeta
+				o.ClearMeta = clearMeta
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if bc.Identity == nil {
+				return nil, false, buserr.New("no_agent", "no agent configured")
+			}
+			out := identity.PublicIdentity(bc.Identity)
+			if bc.Protocol != nil && bc.Identity.Writable {
+				head, rErr := bc.Protocol.Reload(ctx)
+				if rErr != nil {
+					return nil, false, rErr
+				}
+				out["protocol_revision"] = head.Revision
+				out["protocol_instructions"] = head.Bundle.Instructions
+			}
+			return out, false, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "identity_list",
+		Description: "List visible peer session mailboxes, optionally filtered by repository slug, host, active lease or advisory metadata.",
+		InputSchema: objSchema(map[string]any{
+			"repo":     strProp("", map[string]any{"minLength": 1, "maxLength": 256}),
+			"host":     strProp("", map[string]any{"minLength": 1, "maxLength": 256}),
+			"active":   boolProp(""),
+			"metadata": metaProp(),
+		}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			meta, _, err := extractMeta(args["metadata"])
+			if err != nil {
+				return nil, false, err
+			}
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) { o.SkipIdentity = true })
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			repo, _ := args["repo"].(string)
+			host, _ := args["host"].(string)
+			active, _ := args["active"].(bool)
+			list, err := identity.ListSessions(ctx, bc.Directory, identity.ListOptions{
+				Root:     bc.Config.Root(),
+				Repo:     repo,
+				Host:     host,
+				Active:   active,
+				Metadata: meta,
+				Now:      func() int64 { return bc.Now().UnixMilli() },
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			return list, false, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "identity_lookup",
+		Description: "Resolve one authorized address or alias. Ambiguous aliases require a full address.",
+		InputSchema: objSchema(map[string]any{"name": strProp("", map[string]any{"minLength": 1, "maxLength": 256})}, "name"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if bc.Identity == nil {
+				return nil, false, buserr.New("no_agent", "no agent configured")
+			}
+			if bc.Directory != nil && bc.Directory.Type() != "nats" && len(bc.Adapters) == 0 {
+				return nil, false, buserr.New("directory_offline", "Lookup needs the authoritative directory.")
+			}
+			res, err := bc.Identity.Lookup(strVal(args["name"]))
+			if err != nil {
+				return nil, false, err
+			}
+			if res == nil {
+				return nil, false, buserr.New("unknown_recipient", "No eligible session matches this name.")
+			}
+			return res, false, nil
+		},
+	})
+
+	for _, op := range []struct {
+		verb, desc, field string
+	}{
+		{"rename", "Change this session’s display alias while retaining its established address and mailbox.", "name"},
+		{"join", "Explicitly join an authorized shared mailbox.", "name"},
+		{"takeover", "Transfer the writable lease to this connection for the session whose binding it holds.", ""},
+	} {
+		verb := op.verb
+		field := op.field
+		props := map[string]any{}
+		var req []string
+		if field != "" {
+			props[field] = strProp("", map[string]any{"minLength": 1, "maxLength": 256})
+			req = []string{field}
+		}
+		reg.Register(ToolDef{
+			Name:        "identity_" + verb,
+			Description: op.desc,
+			InputSchema: objSchema(props, req...),
+			Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+				bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+					switch verb {
+					case "rename":
+						o.Rename = strVal(args["name"])
+					case "join":
+						o.Join = strVal(args["name"])
+					case "takeover":
+						o.Takeover = true
+					}
+				})
+				if err != nil {
+					return nil, false, err
+				}
+				defer func() { _ = bc.Close() }()
+				return identity.PublicIdentity(bc.Identity), false, nil
+			},
+		})
+	}
+
+	// ---- Protocol Tools ----
+	revProp := strProp("", map[string]any{"pattern": "^[a-f0-9]{64}$"})
+	reg.Register(ToolDef{
+		Name:        "protocol_show",
+		Description: "Read the active verified revision, enforceable rules and written instructions into this session.",
+		InputSchema: objSchema(nil),
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Protocol.Reload(ctx)
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_reload",
+		Description: "Reload the current protocol into this session and record delivery of its written instructions.",
+		InputSchema: objSchema(nil),
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Protocol.Reload(ctx)
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_versions",
+		Description: "List the signed protocol history, newest activation first.",
+		InputSchema: objSchema(nil),
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Protocol.Registry().Versions(ctx)
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_export",
+		Description: "Render the active revision as markdown for a backup copy using a registered protocol source (default: confluence). Returns the markdown; nothing is written.",
+		InputSchema: objSchema(map[string]any{
+			"source": strProp("Protocol source type (default: confluence).", map[string]any{"pattern": "^[a-z][a-z0-9_-]{0,31}$"}),
+		}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			head, err := bc.Protocol.Registry().Current(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+			srcType := strVal(args["source"])
+			if srcType == "markdown" {
+				return protocol.RenderProtocolMarkdown(head), false, nil
+			}
+			return protocol.RenderProtocolPage(head), false, nil
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_init",
+		Description: "Initialize the local publisher signing keys and return their paths and public fingerprint.",
+		InputSchema: objSchema(nil),
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if bc.Identity == nil || !bc.Identity.Writable {
+				return nil, false, buserr.New("protocol_forbidden", "A writable session must initialize protocol keys.")
+			}
+			protoCfg, _ := bc.Config.Raw["protocol"].(map[string]any)
+			res, err := protocol.InitKeys(bc.Config.Root(), protoCfg)
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_status",
+		Description: "Show the active and staged revisions. Include signed session receipts when agents is true.",
+		InputSchema: objSchema(map[string]any{"agents": boolProp("Include per-session delivery receipts and coverage.")}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			versions, err := bc.Protocol.Registry().Versions(ctx)
+			if err != nil || len(versions) == 0 {
+				return nil, false, err
+			}
+			staged, err := bc.Protocol.Registry().Staged(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+			out := map[string]any{"active": versions[0], "staged": staged}
+			if ag, _ := args["agents"].(bool); ag {
+				rcps, err := bc.Protocol.Registry().Receipts(ctx)
+				if err != nil {
+					return nil, false, err
+				}
+				out["agents"] = rcps
+				sessions, _ := bc.Identity.VisibleSessions(ctx)
+				latest := map[string]protocol.ReceiptRecord{}
+				for _, r := range rcps {
+					if _, seen := latest[r.Data.Session]; !seen {
+						latest[r.Data.Session] = r
+					}
+				}
+				cov := make([]map[string]any, 0, len(sessions))
+				for _, s := range sessions {
+					st := "pending"
+					var lastRev any = nil
+					if l, ok := latest[s.Address]; ok {
+						lr := l.Data.Revision
+						lastRev = lr
+						if lr == versions[0].Revision {
+							st = l.Data.Status
+						}
+					}
+					cov = append(cov, map[string]any{
+						"session":       s.Address,
+						"agent":         s.Principal,
+						"lease_active":  s.LeaseActive,
+						"status":        st,
+						"last_revision": lastRev,
+					})
+				}
+				out["coverage"] = cov
+			}
+			return out, false, nil
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_compile",
+		Description: "Build and validate a bundle from markdown content this session has already read (supports registered protocol sources such as confluence or markdown). Returns the bundle for protocol_publish. Nothing is published.",
+		InputSchema: objSchema(map[string]any{
+			"source":       strProp("Protocol source type (default: confluence).", map[string]any{"pattern": "^[a-z][a-z0-9_-]{0,31}$"}),
+			"url":          strProp("Source document URL or reference.", map[string]any{"maxLength": 2048}),
+			"page_version": intProp("Source document version number."),
+			"title":        strProp("Protocol document title.", map[string]any{"maxLength": 200}),
+			"markdown":     strProp("Protocol document markdown body.", map[string]any{"maxLength": 262144}),
+			"page_id":      strProp("Optional numeric page identifier.", map[string]any{"pattern": "^[0-9]{1,24}$"}),
+			"bundle_id":    strProp("Optional explicit protocol bundle id.", map[string]any{"pattern": "^[a-z][a-z0-9.-]{0,63}$"}),
+		}, "title", "markdown"),
+		Handler: func(_ context.Context, _ map[string]string, args map[string]any) (any, bool, error) {
+			src := strVal(args["source"])
+			title := strVal(args["title"])
+			md := strVal(args["markdown"])
+			bundleID := strVal(args["bundle_id"])
+			if src == "markdown" {
+				pv := 1
+				if n, ok := strictSafeInt(args["page_version"]); ok {
+					pv = n
+				}
+				res, err := protocol.ParseProtocolMarkdown(md, protocol.MarkdownCompileOptions{
+					Title:    title,
+					BundleID: bundleID,
+					Source: map[string]any{
+						"type":    "markdown",
+						"ref":     "inline",
+						"version": pv,
+						"title":   title,
+					},
+				})
+				if err != nil {
+					return nil, false, err
+				}
+				return map[string]any{
+					"valid":              true,
+					"digest":             res.Digest,
+					"backup":             res.Backup,
+					"has_rules_block":    res.HasRulesBlock,
+					"rule_count":         res.RuleCount,
+					"instructions_bytes": res.InstructionsBytes,
+					"format":             res.Format,
+					"source":             res.Bundle.Source,
+					"bundle":             res.Bundle,
+				}, false, nil
+			}
+			pv := 1
+			if n, ok := strictSafeInt(args["page_version"]); ok {
+				pv = n
+			}
+			res, err := protocol.CompileConfluencePage(protocol.ConfluenceCompileOptions{
+				URL:         strVal(args["url"]),
+				PageID:      strVal(args["page_id"]),
+				PageVersion: pv,
+				Title:       title,
+				BundleID:    bundleID,
+				Markdown:    md,
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			return map[string]any{
+				"valid":              true,
+				"digest":             res.Digest,
+				"backup":             res.Backup,
+				"has_rules_block":    res.HasRulesBlock,
+				"rule_count":         res.RuleCount,
+				"instructions_bytes": res.InstructionsBytes,
+				"source":             res.Bundle.Source,
+				"bundle":             res.Bundle,
+			}, false, nil
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_validate",
+		Description: "Validate a proposed bundle without publishing it.",
+		InputSchema: objSchema(map[string]any{"bundle": map[string]any{"type": "object"}}, "bundle"),
+		Handler: func(_ context.Context, _ map[string]string, args map[string]any) (any, bool, error) {
+			b, err := protocol.ValidateBundle(args["bundle"])
+			if err != nil {
+				return nil, false, err
+			}
+			if err := protocol.CheckCapabilities(b); err != nil {
+				return nil, false, err
+			}
+			dig, err := b.Digest()
+			if err != nil {
+				return nil, false, err
+			}
+			return map[string]any{"valid": true, "id": b.ID, "digest": dig}, false, nil
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_publish",
+		Description: "Validate, sign and publish a bundle if the active revision matches expected_revision.",
+		InputSchema: objSchema(map[string]any{"bundle": map[string]any{"type": "object"}, "expected_revision": revProp}, "bundle", "expected_revision"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if bc.Identity == nil || !bc.Identity.Writable {
+				return nil, false, buserr.New("protocol_forbidden", "A writable session must publish protocol changes.")
+			}
+			b, err := protocol.ValidateBundle(args["bundle"])
+			if err != nil {
+				return nil, false, err
+			}
+			if err := protocol.CheckCapabilities(b); err != nil {
+				return nil, false, err
+			}
+			rec, err := bc.Protocol.Registry().Publish(ctx, b, protocol.PublishOptions{
+				Actor:            bc.Principal,
+				ExpectedRevision: strVal(args["expected_revision"]),
+			})
+			return rec, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_switch",
+		Description: "Switch every agent that follows this protocol to the named routes (adapters each machine already has configured), or return to each machine's own routes with clear. Needs the publisher key.",
+		InputSchema: objSchema(map[string]any{
+			"routes": map[string]any{"type": "array", "maxItems": 8, "items": map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"}},
+			"clear":  boolProp(""),
+		}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if bc.Identity == nil || !bc.Identity.Writable {
+				return nil, false, buserr.New("protocol_forbidden", "A writable session must switch protocol routes.")
+			}
+			head, err := bc.Protocol.Registry().Current(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+			nextB := head.Bundle.Clone()
+			if !slices.Contains(nextB.Capabilities, "routes-v1") {
+				nextB.Capabilities = append(nextB.Capabilities, "routes-v1")
+			}
+			clr, _ := args["clear"].(bool)
+			if clr {
+				nextB.Routes = nil
+			} else {
+				rs := strSliceFromAny(args["routes"])
+				if len(rs) == 0 {
+					return nil, false, buserr.New("usage", "Name at least one route or pass clear: true.")
+				}
+				nextB.Routes = rs
+			}
+			rec, err := bc.Protocol.Registry().Publish(ctx, nextB, protocol.PublishOptions{
+				Actor:            bc.Principal,
+				ExpectedRevision: head.Revision,
+			})
+			return rec, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_rollback",
+		Description: "Reactivate an earlier verified bundle as a new signed revision.",
+		InputSchema: objSchema(map[string]any{"revision": revProp, "expected_revision": revProp}, "revision", "expected_revision"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if bc.Identity == nil || !bc.Identity.Writable {
+				return nil, false, buserr.New("protocol_forbidden", "A writable session must rollback protocol changes.")
+			}
+			rec, err := bc.Protocol.Registry().Rollback(ctx, strVal(args["revision"]), protocol.PublishOptions{
+				Actor:            bc.Principal,
+				ExpectedRevision: strVal(args["expected_revision"]),
+			})
+			return rec, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "protocol_resume",
+		Description: "Complete an interrupted signed publication after the messaging authorities recover.",
+		InputSchema: objSchema(map[string]any{"expected_revision": revProp}, "expected_revision"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if bc.Identity == nil || !bc.Identity.Writable {
+				return nil, false, buserr.New("protocol_forbidden", "A writable session must resume protocol changes.")
+			}
+			rec, err := bc.Protocol.Registry().Resume(ctx, protocol.PublishOptions{
+				Actor:            bc.Principal,
+				ExpectedRevision: strVal(args["expected_revision"]),
+			})
+			return rec, false, err
+		},
+	})
+
+	// ---- Status, Service, Update ----
+	reg.Register(ToolDef{
+		Name:        "status",
+		Description: "Show the active Agent Bus identity, routes, queue and workspace configuration.",
+		InputSchema: objSchema(nil),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bus.BuildStatus(ctx, bc)
+			return res, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "service_status",
+		Description: "Show the local agent-bus service health descriptor, NATS JetStream mode, and uptime metadata (read-only).",
+		InputSchema: objSchema(nil),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(_ context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			cfg, err := config.LoadConfig(config.LoadOptions{CWD: opts.CWD, Env: env})
+			if err != nil {
+				return nil, false, err
+			}
+			return bus.ReadServiceDescriptor(cfg.Root()), false, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "update_status",
+		Description: "Show trusted binary update policy, ETag-cached check state, and compatibility metadata (read-only).",
+		InputSchema: objSchema(nil),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(_ context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			cfg, err := config.LoadConfig(config.LoadOptions{CWD: opts.CWD, Env: env})
+			if err != nil {
+				return nil, false, err
+			}
+			return bus.ReadUpdateDescriptor(cfg, env), false, nil
+		},
+	})
+
+	// ---- Messaging Tools ----
+	reg.Register(ToolDef{
+		Name:        "inbox",
+		Description: "Read authorized messages for the configured agent (control/actionable messages prioritized ahead of informational chatter). An answer to a message you sent is closed once read; set peek to leave it open.",
+		InputSchema: objSchema(map[string]any{
+			"thread":        strProp("Filter messages by thread identifier."),
+			"room":          strProp("Filter messages by room name."),
+			"markers":       map[string]any{"type": "array", "maxItems": 32, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 64}, "description": "Filter messages by one or more uppercase marker names."},
+			"needs":         needsProp("Filter messages by requested response type."),
+			"info_only":     boolProp("Return only informational messages."),
+			"metadata_only": boolProp("Return metadata-only rows omitting message bodies."),
+			"all":           boolProp("Include already handled messages."),
+			"limit":         intProp("Maximum number of messages to return."),
+			"peek":          boolProp("Inspect messages without auto-closing replies to your own sends."),
+		}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if _, err := bc.Protocol.ReadyForWork(ctx); err != nil {
+				return nil, false, err
+			}
+			var needs []string
+			if n := strVal(args["needs"]); n != "" {
+				needs = []string{n}
+			}
+			var markersList []string
+			for _, m := range strSliceFromAny(args["markers"]) {
+				markersList = append(markersList, strings.ToUpper(m))
+			}
+			limit := 0
+			if l, ok := strictSafeInt(args["limit"]); ok {
+				limit = l
+			}
+			_, rows, err := bc.Inbox(ctx, bus.InboxOptions{
+				Thread:         strVal(args["thread"]),
+				Room:           strVal(args["room"]),
+				Markers:        markersList,
+				Needs:          needs,
+				InfoOnly:       boolArg(args["info_only"]),
+				MetadataOnly:   boolArg(args["metadata_only"]),
+				IncludeHandled: boolArg(args["all"]),
+				Peek:           boolArg(args["peek"]),
+				Limit:          limit,
+			})
+			return rows, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "reply",
+		Description: "Answer one message by its ID: same sender, thread and subject, marker ANSWER unless you give one. The original is marked handled unless keep is set.",
+		InputSchema: objSchema(map[string]any{
+			"id":            strProp("Message ID (or unique prefix) to answer."),
+			"body":          strProp("Reply message body text."),
+			"marker":        strProp("Optional uppercase marker (defaults to ANSWER)."),
+			"needs":         needsProp("Optional response expectation for the reply."),
+			"keep":          boolProp("Leave the original message unhandled after replying."),
+			"submission_id": strProp("Optional idempotency key for safe retries."),
+		}, "id", "body"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if _, err := bc.Protocol.ReadyForWork(ctx); err != nil {
+				return nil, false, err
+			}
+			res, err := bc.Reply(ctx, bus.ReplyOptions{
+				ID:           strVal(args["id"]),
+				Body:         strVal(args["body"]),
+				Marker:       strVal(args["marker"]),
+				Needs:        strVal(args["needs"]),
+				Keep:         boolArg(args["keep"]),
+				SubmissionID: strVal(args["submission_id"]),
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			failed, _ := res["failed"].([]router.RouteFailure)
+			return res, len(failed) > 0, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "send",
+		Description: "Send through the configured routes. To answer a message, prefer reply. A submission ID is optional: give one, and reuse it, to make a retry of the same message safe.",
+		InputSchema: objSchema(map[string]any{
+			"to":            strProp("Recipient agent id, role name, or room name."),
+			"marker":        strProp("Uppercase message marker (e.g. PROGRESS, QUESTION, HANDOFF)."),
+			"subject":       strProp("Message subject line."),
+			"body":          strProp("Optional message body text."),
+			"fields":        map[string]any{"type": "object", "description": "Optional structured protocol_fields object."},
+			"submission_id": strProp("Optional idempotency key reused across retries."),
+			"thread":        strProp("Optional explicit thread identifier."),
+			"room":          strProp("Optional room name when targeting a room."),
+			"needs":         needsProp("Whether sender requests ack, answer, or none."),
+			"reply_to":      strProp("Optional message ID this send responds to."),
+			"refs":          map[string]any{"type": "array", "maxItems": 32, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 2048}, "description": "Optional opaque Claim Check reference URIs."},
+			"ttl":           strProp("Optional message TTL duration (e.g. 30m, 2h, 300).", map[string]any{"pattern": `^\d+[smhd]?$`}),
+			"record":        boolProp("Queue a record for external tracker mirroring."),
+		}, "to", "marker", "subject"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			ttl, err := bus.ParseTTLDuration(strVal(args["ttl"]))
+			if err != nil {
+				return nil, false, err
+			}
+			pf, _ := args["fields"].(map[string]any)
+			res, err := bc.Send(ctx, bus.SendOptions{
+				To:             strVal(args["to"]),
+				Marker:         strVal(args["marker"]),
+				Subject:        strVal(args["subject"]),
+				Body:           strVal(args["body"]),
+				Thread:         strVal(args["thread"]),
+				Room:           strVal(args["room"]),
+				Needs:          strVal(args["needs"]),
+				ReplyTo:        strVal(args["reply_to"]),
+				Refs:           strSliceFromAny(args["refs"]),
+				TTLSeconds:     ttl,
+				Record:         boolArg(args["record"]),
+				SubmissionID:   strVal(args["submission_id"]),
+				ProtocolFields: pf,
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			failed, _ := res["failed"].([]router.RouteFailure)
+			return res, len(failed) > 0, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "ack",
+		Description: "Acknowledge one message by ID, all unhandled messages, or a selective subset (--marker, --needs, --info-only).",
+		InputSchema: objSchema(map[string]any{
+			"id":        strProp("Specific unhandled message ID (or unique prefix) to acknowledge."),
+			"all":       boolProp("Acknowledge all unhandled messages."),
+			"info_only": boolProp("Acknowledge only informational messages."),
+			"markers":   map[string]any{"type": "array", "maxItems": 32, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 64}, "description": "Acknowledge messages matching these markers."},
+			"needs":     needsProp("Acknowledge messages matching this needs value."),
+			"thread":    strProp("Acknowledge messages in a specific thread."),
+			"room":      strProp("Acknowledge messages in a specific room."),
+			"no_reply":  boolProp("Mark handled without sending ACK replies."),
+		}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if _, err := bc.Protocol.ReadyForWork(ctx); err != nil {
+				return nil, false, err
+			}
+			var ids []string
+			if id := strVal(args["id"]); id != "" {
+				ids = []string{id}
+			}
+			var needs []string
+			if n := strVal(args["needs"]); n != "" {
+				needs = []string{n}
+			}
+			var markersList []string
+			for _, m := range strSliceFromAny(args["markers"]) {
+				markersList = append(markersList, strings.ToUpper(m))
+			}
+			res, err := bc.Ack(ctx, bus.AckOptions{
+				IDs:      ids,
+				All:      boolArg(args["all"]),
+				InfoOnly: boolArg(args["info_only"]),
+				Markers:  markersList,
+				Needs:    needs,
+				Thread:   strVal(args["thread"]),
+				Room:     strVal(args["room"]),
+				NoReply:  boolArg(args["no_reply"]),
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			failed, _ := res["failed"].([]map[string]any)
+			return res, len(failed) > 0, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "requests",
+		Description: "List outstanding replies to requests from this identity.",
+		InputSchema: objSchema(nil),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			if _, err := bc.Protocol.ReadyForWork(ctx); err != nil {
+				return nil, false, err
+			}
+			res, err := bus.Outstanding(ctx, bc.Router)
+			if err != nil {
+				return nil, false, err
+			}
+			errs, _ := res["errors"].([]router.RouteFailure)
+			return res, len(errs) > 0, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "threads",
+		Description: "List conversations with total and unhandled message counts.",
+		InputSchema: objSchema(nil),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Threads(ctx)
+			return res, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "timeouts",
+		Description: "List needs=answer messages whose TTL expired without an ANSWER; optionally post TIMEOUT lines once.",
+		InputSchema: objSchema(map[string]any{"post": boolProp("Send one TIMEOUT line per expired message.")}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Router.Notifications.Timeouts(ctx, boolArg(args["post"]))
+			if err != nil {
+				return nil, false, err
+			}
+			hasErr := false
+			for _, it := range res.Timeouts {
+				if it.Error != "" {
+					hasErr = true
+					break
+				}
+			}
+			return res.Timeouts, hasErr, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "doctor",
+		Description: "Run read-only diagnostic checks on the current Agent Bus configuration and adapters.",
+		InputSchema: objSchema(map[string]any{
+			"offline": boolProp("Skip network health checks."),
+			"read":    boolProp("Run a read-only inbox check and detect messages below the floor."),
+		}),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			rep := bus.RunDoctor(ctx, bus.DoctorOptions{
+				CWD:     opts.CWD,
+				Env:     env,
+				Offline: boolArg(args["offline"]),
+				Read:    boolArg(args["read"]),
+			})
+			return rep, rep.Exit != 0, nil
+		},
+	})
+
+	// ---- Room Tools ----
+	reg.Register(ToolDef{
+		Name:        "room_list",
+		Description: "List tracked rooms, including opaque refs.",
+		InputSchema: objSchema(map[string]any{
+			"state": map[string]any{"type": "string", "enum": []string{"open", "archived"}, "description": "Filter rooms by lifecycle state."},
+			"idle":  boolProp("Include idle duration metadata for rooms."),
+		}),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Router.Rooms.ListRooms(ctx, router.ListRoomsOptions{
+				State: strVal(args["state"]),
+				Idle:  boolArg(args["idle"]),
+			})
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_create",
+		Description: "Create or reconcile a room with optional opaque Claim Check refs.",
+		InputSchema: objSchema(map[string]any{
+			"room":    strProp("Room name (lowercase slug)."),
+			"purpose": strProp("Short description of the room purpose."),
+			"subject": strProp("Optional subject key associated with the room."),
+			"private": boolProp("Whether the room requires an invitation to join."),
+			"refs":    map[string]any{"type": "array", "maxItems": 32, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 2048}, "description": "Optional opaque Claim Check reference URIs."},
+		}, "room"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			var subPtr *string
+			if s := strVal(args["subject"]); s != "" {
+				subPtr = &s
+			}
+			var privOverride *bool
+			if pv, exists := args["private"]; exists {
+				b, _ := pv.(bool)
+				privOverride = &b
+			}
+			res, err := bc.Router.Rooms.Create(ctx, adapters.CreateRoomInput{
+				Name:    strVal(args["room"]),
+				Purpose: strVal(args["purpose"]),
+				Subject: subPtr,
+				Refs:    strSliceFromAny(args["refs"]),
+			}, privOverride)
+			if err != nil {
+				return nil, false, err
+			}
+			return bus.RoomCreatePayload(res, false), false, nil
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_show",
+		Description: "Inspect one tracked room, including its opaque refs and adapter bindings.",
+		InputSchema: objSchema(map[string]any{"room": strProp("Room name to inspect.")}, "room"),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Router.Rooms.ShowRoom(ctx, strVal(args["room"]))
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_update",
+		Description: "Update an open room purpose, subject or opaque refs.",
+		InputSchema: objSchema(map[string]any{
+			"room":       strProp("Room name to update."),
+			"purpose":    strProp("Updated room purpose."),
+			"subject":    strProp("Updated room subject key."),
+			"refs":       map[string]any{"type": "array", "maxItems": 32, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 2048}, "description": "Replacement opaque Claim Check reference URIs."},
+			"clear_refs": boolProp("Remove all existing refs from the room."),
+		}, "room"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			in := adapters.UpdateRoomInput{Name: strVal(args["room"])}
+			if _, ok := args["purpose"]; ok {
+				p := strVal(args["purpose"])
+				in.Purpose = &p
+			}
+			if _, ok := args["subject"]; ok {
+				s := strVal(args["subject"])
+				in.Subject = &s
+			}
+			if boolArg(args["clear_refs"]) {
+				in.Refs = []string{}
+			} else if _, ok := args["refs"]; ok {
+				in.Refs = strSliceFromAny(args["refs"])
+			}
+			res, err := bc.Router.Rooms.Update(ctx, in)
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_invite",
+		Description: "Invite an agent to a room.",
+		InputSchema: objSchema(map[string]any{"room": strProp("Room name."), "agent": strProp("Agent id or session address to invite.")}, "room", "agent"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Router.Rooms.Invite(ctx, strVal(args["room"]), []string{strVal(args["agent"])})
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_join",
+		Description: "Join a room as the configured identity.",
+		InputSchema: objSchema(map[string]any{"room": strProp("Room name to join.")}, "room"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Router.Rooms.Join(ctx, strVal(args["room"]))
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_members",
+		Description: "Show membership by adapter.",
+		InputSchema: objSchema(map[string]any{"room": strProp("Room name to inspect.")}, "room"),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Router.Rooms.Members(ctx, strVal(args["room"]))
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_leave",
+		Description: "Leave a room.",
+		InputSchema: objSchema(map[string]any{"room": strProp("Room name to leave.")}, "room"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Router.Rooms.Leave(ctx, strVal(args["room"]))
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_archive",
+		Description: "Archive a room as its owner or administrator.",
+		InputSchema: objSchema(map[string]any{"room": strProp("Room name to archive.")}, "room"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Router.Rooms.Archive(ctx, strVal(args["room"]))
+			return res, false, err
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "room_sync",
+		Description: "Synchronize local room metadata from configured adapters (optionally for a single room).",
+		InputSchema: objSchema(map[string]any{"room": strProp("Optional single room name to synchronize.")}),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.SyncRooms(ctx, strVal(args["room"]))
+			return res, false, err
+		},
+	})
+
+	// ---- Extension Tools ----
+	extPat := map[string]any{"pattern": "^[a-z0-9][a-z0-9-]{0,31}$"}
+	reg.Register(ToolDef{
+		Name:        "extension_list",
+		Description: "List configured NATS backbone extensions, modes, capabilities and pause state.",
+		InputSchema: objSchema(nil),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			cfg, err := config.LoadConfig(config.LoadOptions{CWD: opts.CWD, Env: env})
+			if err != nil {
+				return nil, false, err
+			}
+			summary, err := bus.ExtensionSummary(ctx, cfg, filepath.Join(cfg.Root(), "state"), env, "")
+			if err != nil {
+				return nil, false, err
+			}
+			list := make([]map[string]any, 0, len(summary))
+			for k, v := range summary {
+				m, _ := v.(map[string]any)
+				item := map[string]any{"name": k}
+				for ik, iv := range m {
+					item[ik] = iv
+				}
+				list = append(list, item)
+			}
+			return list, false, nil
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "extension_status",
+		Description: "Show NATS backbone summary and extension status, checkpoints and pause state (optionally for one extension).",
+		InputSchema: objSchema(map[string]any{"name": strProp("Optional extension name filter.", extPat)}),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			cfg, err := config.LoadConfig(config.LoadOptions{CWD: opts.CWD, Env: env})
+			if err != nil {
+				return nil, false, err
+			}
+			nameFilter := strVal(args["name"])
+			exts, err := bus.ExtensionSummary(ctx, cfg, filepath.Join(cfg.Root(), "state"), env, nameFilter)
+			if err != nil {
+				return nil, false, err
+			}
+			return map[string]any{"backbone": bus.BackboneSummary(cfg), "extensions": exts}, false, nil
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "extension_pause",
+		Description: "Pause a configured NATS backbone extension (kill switch).",
+		InputSchema: objSchema(map[string]any{"name": strProp("Extension name to pause.", extPat)}, "name"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			cfg, err := config.LoadConfig(config.LoadOptions{CWD: opts.CWD, Env: env})
+			if err != nil {
+				return nil, false, err
+			}
+			host, err := bus.CreateExtensionHost(ctx, cfg, env, nil, nil, nil, "")
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = host.Close(ctx) }()
+			name := strVal(args["name"])
+			if _, err := host.Pause(ctx, name); err != nil {
+				return nil, false, err
+			}
+			return map[string]any{"extension": name, "paused": true}, false, nil
+		},
+	})
+	reg.Register(ToolDef{
+		Name:        "extension_resume",
+		Description: "Resume a paused NATS backbone extension.",
+		InputSchema: objSchema(map[string]any{"name": strProp("Extension name to resume.", extPat)}, "name"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			cfg, err := config.LoadConfig(config.LoadOptions{CWD: opts.CWD, Env: env})
+			if err != nil {
+				return nil, false, err
+			}
+			host, err := bus.CreateExtensionHost(ctx, cfg, env, nil, nil, nil, "")
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = host.Close(ctx) }()
+			name := strVal(args["name"])
+			if _, err := host.Resume(ctx, name); err != nil {
+				return nil, false, err
+			}
+			return map[string]any{"extension": name, "paused": false}, false, nil
+		},
+	})
+}
+
+func formatResultText(res any) string {
+	scrubbed := secrets.RedactDeep(res)
+	b, err := json.Marshal(scrubbed)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func extractMeta(raw any) (map[string]string, bool, error) {
+	if raw == nil {
+		return nil, false, nil
+	}
+	nm, err := identity.NormalizeMetadata(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	return nm, true, nil
+}
+
+func strVal(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func boolArg(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+func strSliceFromAny(v any) []string {
+	switch x := v.(type) {
+	case []string:
+		return x
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	case float64:
+		_ = strconv.FormatFloat(x, 'f', -1, 64)
+	}
+	return nil
+}
+
+var _ = json.Unmarshal

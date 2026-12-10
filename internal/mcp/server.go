@@ -1,0 +1,290 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"slices"
+	"sync"
+
+	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/version"
+)
+
+const MaxFrameBytes = 1024 * 1024
+
+var SupportedProtocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+
+// ServerOptions configures an in-process MCP Server.
+type ServerOptions struct {
+	CWD string
+	Env map[string]string
+}
+
+// Server serves JSON-RPC 2.0 MCP tools and subscribable resources without subprocess spawning.
+type Server struct {
+	Tools     *ToolRegistry
+	Resources *ResourceRegistry
+	opts      ServerOptions
+}
+
+// NewServer constructs an MCP Server initialized with all default Agent Bus tools and resources.
+func NewServer(opts ServerOptions) *Server {
+	if opts.CWD == "" {
+		opts.CWD, _ = os.Getwd()
+	}
+	tools := NewToolRegistry()
+	resources := NewResourceRegistry()
+	RegisterDefaultTools(tools, opts)
+	RegisterDefaultResources(resources, opts)
+	return &Server{
+		Tools:     tools,
+		Resources: resources,
+		opts:      opts,
+	}
+}
+
+// RPCRequest is a decoded JSON-RPC 2.0 request or notification.
+type RPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  map[string]any  `json:"params,omitempty"`
+}
+
+// HandleRequest processes a single JSON-RPC 2.0 request (returns nil for notifications with no ID).
+func (s *Server) HandleRequest(ctx context.Context, req RPCRequest, env map[string]string, subs *subManager) map[string]any {
+	if req.ID == nil {
+		return nil
+	}
+	okResp := func(res any) map[string]any {
+		return map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res}
+	}
+	errResp := func(code int, msg string) map[string]any {
+		return map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": code, "message": secrets.ScrubText(msg)}}
+	}
+	if req.JSONRPC != "2.0" {
+		return errResp(-32600, "Invalid JSON-RPC request")
+	}
+	params := req.Params
+	if params == nil {
+		params = map[string]any{}
+	}
+
+	switch req.Method {
+	case "initialize":
+		pv, _ := params["protocolVersion"].(string)
+		if !slices.Contains(SupportedProtocolVersions, pv) {
+			pv = SupportedProtocolVersions[0]
+		}
+		return okResp(map[string]any{
+			"protocolVersion": pv,
+			"capabilities": map[string]any{
+				"tools":     map[string]any{},
+				"resources": map[string]any{"subscribe": true},
+				"logging":   map[string]any{},
+			},
+			"serverInfo": map[string]any{
+				"name":    "agent-bus",
+				"version": version.Version,
+			},
+		})
+	case "ping":
+		return okResp(map[string]any{})
+	case "resources/list":
+		return okResp(map[string]any{"resources": s.Resources.ListResources()})
+	case "resources/templates/list":
+		return okResp(map[string]any{"resourceTemplates": s.Resources.ListTemplates()})
+	case "resources/read":
+		uri, _ := params["uri"].(string)
+		meta, _ := params["_meta"].(map[string]any)
+		runEnv := identity.IdentityEnvironment(meta, env)
+		text, mime, errCode, err := s.Resources.ReadResource(ctx, runEnv, uri)
+		if err != nil {
+			if errCode == 0 {
+				errCode = -32603
+			}
+			return errResp(errCode, err.Error())
+		}
+		return okResp(map[string]any{
+			"contents": []map[string]any{
+				{"uri": uri, "mimeType": mime, "text": text},
+			},
+		})
+	case "resources/subscribe", "resources/unsubscribe":
+		uri, _ := params["uri"].(string)
+		if _, ok := s.Resources.GetResource(uri); !ok {
+			return errResp(-32002, "Unknown Agent Bus resource")
+		}
+		if subs == nil {
+			return errResp(-32603, "Subscription requires a live MCP connection.")
+		}
+		if req.Method == "resources/subscribe" {
+			meta, _ := params["_meta"].(map[string]any)
+			runEnv := identity.IdentityEnvironment(meta, env)
+			if err := subs.Subscribe(ctx, uri, runEnv); err != nil {
+				return errResp(-32603, err.Error())
+			}
+		} else {
+			subs.Unsubscribe(uri)
+		}
+		return okResp(map[string]any{})
+	case "tools/list":
+		return okResp(map[string]any{"tools": s.Tools.List()})
+	case "tools/call":
+		toolName, _ := params["name"].(string)
+		def, ok := s.Tools.Get(toolName)
+		if !ok {
+			return errResp(buserr.MCPInvalidParams, "Unknown tool")
+		}
+		args, okArgs := params["arguments"].(map[string]any)
+		if params["arguments"] == nil {
+			args = map[string]any{}
+			okArgs = true
+		}
+		if !okArgs {
+			return errResp(buserr.MCPInvalidParams, "arguments must be an object")
+		}
+		if err := validateSchema(def.InputSchema, args); err != nil {
+			return errResp(buserr.MCPInvalidParams, err.Error())
+		}
+		meta, _ := params["_meta"].(map[string]any)
+		runEnv := identity.IdentityEnvironment(meta, env)
+		out, isErr, err := def.Handler(ctx, runEnv, args)
+		if err != nil {
+			return okResp(map[string]any{
+				"content": []map[string]any{{"type": "text", "text": secrets.ScrubText(err.Error())}},
+				"isError": true,
+			})
+		}
+		return okResp(map[string]any{
+			"content": []map[string]any{{"type": "text", "text": formatResultText(out)}},
+			"isError": isErr,
+		})
+	default:
+		return errResp(-32601, "Unknown MCP method")
+	}
+}
+
+// Serve runs the NDJSON JSON-RPC 2.0 MCP loop reading from in and writing responses/notifications to out.
+func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
+	var writeMu sync.Mutex
+	writeJSON := func(v any) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return
+		}
+		writeMu.Lock()
+		_, _ = out.Write(append(b, '\n'))
+		writeMu.Unlock()
+	}
+
+	subs := newSubManager(ctx, s.opts.CWD,
+		func(uri string) {
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/resources/updated",
+				"params":  map[string]any{"uri": uri},
+			})
+		},
+		func(uri string, err error) {
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/message",
+				"params": map[string]any{
+					"level":  "error",
+					"logger": "agent-bus",
+					"data":   uri + ": " + secrets.ScrubText(err.Error()),
+				},
+			})
+		},
+	)
+	defer subs.CloseAll()
+
+	baseEnv := s.opts.Env
+	if baseEnv == nil {
+		baseEnv = map[string]string{}
+	}
+	var envMu sync.Mutex
+	curEnv := baseEnv
+
+	var reqMu sync.Mutex
+	active := map[any]context.CancelFunc{}
+	var wg sync.WaitGroup
+
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 4096), MaxFrameBytes)
+	for sc.Scan() {
+		if ctx.Err() != nil {
+			break
+		}
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var req RPCRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      nil,
+				"error":   map[string]any{"code": -32700, "message": "Invalid JSON"},
+			})
+			continue
+		}
+		if req.Method == "notifications/cancelled" && req.Params != nil {
+			if targetID, ok := req.Params["requestId"]; ok {
+				reqMu.Lock()
+				if cancel := active[targetID]; cancel != nil {
+					cancel()
+				}
+				reqMu.Unlock()
+			}
+			continue
+		}
+		if req.Method == "initialize" && req.Params != nil {
+			if ci, ok := req.Params["clientInfo"].(map[string]any); ok {
+				envMu.Lock()
+				curEnv = identity.MCPHostEnvironment(ci, curEnv)
+				envMu.Unlock()
+			}
+		}
+
+		envMu.Lock()
+		envSnapshot := curEnv
+		envMu.Unlock()
+
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		if req.ID != nil {
+			reqMu.Lock()
+			active[req.ID] = reqCancel
+			reqMu.Unlock()
+		}
+
+		wg.Add(1)
+		go func(r RPCRequest, e map[string]string) {
+			defer wg.Done()
+			defer reqCancel()
+			defer func() {
+				if r.ID != nil {
+					reqMu.Lock()
+					delete(active, r.ID)
+					reqMu.Unlock()
+				}
+			}()
+			resp := s.HandleRequest(reqCtx, r, e, subs)
+			if resp != nil && reqCtx.Err() == nil {
+				writeJSON(resp)
+			}
+		}(req, envSnapshot)
+	}
+
+	wg.Wait()
+	if err := sc.Err(); err != nil {
+		return buserr.Wrap("frame_too_large", "MCP frame error", err)
+	}
+	return nil
+}

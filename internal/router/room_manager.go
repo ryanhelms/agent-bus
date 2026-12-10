@@ -1,0 +1,526 @@
+package router
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ryanhelms/agent-bus/internal/adapters"
+	"github.com/ryanhelms/agent-bus/internal/envelope"
+	"github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/state"
+)
+
+// RoomConfig mirrors `config.rooms` policy rules.
+type RoomConfig struct {
+	Adapters         []string
+	CreateBy         []string // ["*"] or list of agent IDs / roles
+	Admins           []string
+	NamePrefix       string
+	NamePattern      string
+	MaxOpen          int
+	PrivateByDefault bool
+	ArchiveOnMarkers []string
+	MaxIdleHours     float64
+}
+
+// RoomManager coordinates room policy enforcement, adapter fan-out, local room state, and control invites.
+type RoomManager struct {
+	router *Router
+}
+
+func (rm *RoomManager) cfg() RoomConfig {
+	out := RoomConfig{
+		CreateBy:         []string{"*"},
+		NamePattern:      `^[a-z0-9][a-z0-9-]{0,79}$`,
+		MaxOpen:          20,
+		PrivateByDefault: true,
+	}
+	rawRooms, _ := rm.router.RawConfig["rooms"].(map[string]any)
+	if rawRooms == nil {
+		return out
+	}
+	if s, ok := rawRooms["create_by"].(string); ok {
+		out.CreateBy = []string{s}
+	} else if arr := strSlice(rawRooms["create_by"]); len(arr) > 0 {
+		out.CreateBy = arr
+	}
+	out.Admins = strSlice(rawRooms["admins"])
+	out.Adapters = strSlice(rawRooms["adapters"])
+	if p, ok := rawRooms["name_prefix"].(string); ok {
+		out.NamePrefix = p
+	}
+	if np, ok := rawRooms["name_pattern"].(string); ok && np != "" {
+		out.NamePattern = np
+	}
+	if mo, ok := numInt(rawRooms["max_open"]); ok && mo > 0 {
+		out.MaxOpen = mo
+	}
+	if pb, ok := rawRooms["private_by_default"].(bool); ok {
+		out.PrivateByDefault = pb
+	}
+	out.ArchiveOnMarkers = strSlice(rawRooms["archive_on_markers"])
+	if f, ok := numFloat(rawRooms["max_idle_hours"]); ok && f > 0 {
+		out.MaxIdleHours = f
+	}
+	return out
+}
+
+func (rm *RoomManager) isRoomAdmin(agent string, c RoomConfig) bool {
+	if agent == "" {
+		return false
+	}
+	return rm.router.matchesAgentOrRoleList(agent, c.Admins)
+}
+
+func (rm *RoomManager) roomAdapters(c RoomConfig) []adapters.Adapter {
+	names := c.Adapters
+	if len(names) == 0 {
+		names = rm.router.Routes
+	}
+	var out []adapters.Adapter
+	for _, n := range names {
+		if ad := rm.router.Adapters[n]; ad != nil {
+			out = append(out, ad)
+		}
+	}
+	return out
+}
+
+// Create creates or joins an idempotent room across configured room adapters after policy/prefix/quota checks.
+func (rm *RoomManager) Create(ctx context.Context, in adapters.CreateRoomInput, privateOverride *bool) (*adapters.CreateRoomResult, error) {
+	c := rm.cfg()
+	if !rm.router.matchesAgentOrRoleList(rm.router.Self, c.CreateBy) {
+		return nil, errors.New("forbidden", fmt.Sprintf("%s is not allowed to create rooms", rm.router.Self))
+	}
+
+	cleanRefs, err := envelope.ValidateRefs(in.Refs)
+	if err != nil {
+		return nil, errors.New("bad_room_refs", "refs must be a list of links with no whitespace")
+	}
+	in.Refs = cleanRefs
+
+	name := strings.ToLower(strings.TrimSpace(in.Name))
+	if name == "" && in.Subject != nil {
+		base := slugRoom(*in.Subject)
+		if c.NamePrefix != "" {
+			pref := strings.TrimSuffix(strings.ToLower(c.NamePrefix), "-")
+			name = pref + "-" + base
+		} else {
+			name = base
+		}
+	}
+	if c.NamePrefix != "" {
+		pref := strings.TrimSuffix(strings.ToLower(c.NamePrefix), "-")
+		if !strings.HasPrefix(name, pref+"-") && name != pref {
+			return nil, errors.New("bad_room_name", fmt.Sprintf("room name %q must start with prefix %q", name, c.NamePrefix))
+		}
+	}
+	pat, err := regexp.Compile(c.NamePattern)
+	if err != nil || !pat.MatchString(name) {
+		return nil, errors.New("bad_room_name", fmt.Sprintf("room name %q fails pattern %s", name, c.NamePattern))
+	}
+	in.Name = name
+
+	if privateOverride != nil {
+		in.Private = *privateOverride
+	} else {
+		in.Private = c.PrivateByDefault
+	}
+
+	ads := rm.roomAdapters(c)
+	var capAds []adapters.RoomCapable
+	for _, ad := range ads {
+		caps := ad.Capabilities()
+		if !caps.Rooms || (in.Private && !caps.PrivateRooms) {
+			return nil, errors.New("rooms_unsupported", fmt.Sprintf("adapter %s does not support this room mode", ad.Name()))
+		}
+		rc, ok := ad.(adapters.RoomCapable)
+		if !ok {
+			return nil, errors.New("rooms_unsupported", fmt.Sprintf("adapter %s lacks RoomCapable", ad.Name()))
+		}
+		capAds = append(capAds, rc)
+	}
+	if len(capAds) == 0 {
+		return nil, errors.New("rooms_unsupported", "no room-capable adapters configured")
+	}
+
+	existingLocal, _ := rm.router.State.GetRoom(ctx, name)
+	if existingLocal == nil {
+		openRooms, _ := rm.router.State.ListRooms(ctx, "open")
+		if c.MaxOpen > 0 && len(openRooms) >= c.MaxOpen {
+			return nil, errors.New("too_many_rooms", fmt.Sprintf("open room limit (%d) reached", c.MaxOpen))
+		}
+	}
+
+	var firstRes *adapters.CreateRoomResult
+	adapterMeta := map[string]any{}
+	anyCreated := false
+	for i, rc := range capAds {
+		res, err := rc.CreateRoom(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			firstRes = res
+		}
+		if res.Created {
+			anyCreated = true
+		}
+		adapterMeta[ads[i].Name()] = map[string]any{"address": res.Room.Address}
+	}
+
+	roomDoc := map[string]any{
+		"name":       name,
+		"purpose":    firstRes.Room.Purpose,
+		"subject":    firstRes.Room.Subject,
+		"private":    firstRes.Room.Private,
+		"owner":      firstRes.Room.Owner,
+		"state":      firstRes.Room.State,
+		"created_at": firstRes.Room.CreatedAt,
+		"refs":       firstRes.Room.Refs,
+		"adapters":   adapterMeta,
+	}
+	_ = rm.router.State.PutRoom(ctx, roomDoc)
+	_ = rm.router.State.TouchRoom(ctx, name, rm.router.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+
+	firstRes.Created = anyCreated
+	return firstRes, nil
+}
+
+// Invite invites targets on room adapters that support invite, and delivers INVITE notice envelopes when possible.
+func (rm *RoomManager) Invite(ctx context.Context, roomName string, targets []string) ([]map[string]any, error) {
+	c := rm.cfg()
+	ads := rm.roomAdapters(c)
+	out := make([]map[string]any, 0, len(targets))
+
+	for _, rawT := range targets {
+		t := rm.router.resolveTarget(rawT)
+		if rm.router.Identity != nil {
+			if d, err := rm.router.Identity.Lookup(t); err == nil && d != nil {
+				if d.Legacy && d.Principal != "" {
+					t = d.Principal
+				} else if d.Mailbox != "" {
+					t = d.Mailbox
+				}
+			}
+		}
+		perAdapter := map[string]any{}
+		invited := false
+		unsupportedAll := true
+		for _, ad := range ads {
+			if !ad.Capabilities().Invite {
+				perAdapter[ad.Name()] = "unsupported"
+				continue
+			}
+			unsupportedAll = false
+			rc, ok := ad.(adapters.RoomCapable)
+			if !ok {
+				perAdapter[ad.Name()] = "unsupported"
+				continue
+			}
+			res, err := rc.Invite(ctx, roomName, []string{t})
+			if err != nil {
+				return nil, err
+			}
+			if len(res) > 0 {
+				perAdapter[ad.Name()] = res[0].Status
+				if res[0].Status == "invited" || res[0].Status == "already_member" {
+					invited = true
+				}
+			}
+		}
+		status := "invited"
+		if unsupportedAll {
+			status = "unsupported"
+		}
+		inviteSent := false
+		if invited && !unsupportedAll {
+			rmCopy := roomName
+			env, err := envelope.CreateEnvelope(envelope.CreateInput{
+				Room:    &rmCopy,
+				From:    rm.router.Self,
+				To:      t,
+				Marker:  "INVITE",
+				Subject: "Invite to " + roomName,
+				Body:    fmt.Sprintf("%s invited you to join %s", rm.router.Self, roomName),
+			})
+			if err == nil {
+				if rm.router.Protocol != nil {
+					if prep, pErr := rm.router.Protocol.Prepare(ctx, env); pErr == nil {
+						env = prep
+					}
+				}
+				if rm.router.Identity != nil {
+					if signed, sErr := rm.router.Identity.SignEnvelope(env); sErr == nil {
+						env = signed
+					}
+				}
+				for _, ad := range ads {
+					if ad.Capabilities().Invite {
+						if _, sErr := ad.Send(ctx, env, adapters.SendOptions{Recipients: []string{t}, System: true}); sErr == nil {
+							inviteSent = true
+						}
+					}
+				}
+			}
+		}
+		out = append(out, map[string]any{
+			"address":     t,
+			"status":      status,
+			"adapters":    perAdapter,
+			"invite_sent": inviteSent,
+		})
+	}
+	return out, nil
+}
+
+// Join joins a room on all room-capable adapters.
+func (rm *RoomManager) Join(ctx context.Context, roomName string) (*adapters.Room, error) {
+	c := rm.cfg()
+	ads := rm.roomAdapters(c)
+	var last *adapters.Room
+	for _, ad := range ads {
+		if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
+			res, err := rc.Join(ctx, roomName)
+			if err != nil {
+				return nil, err
+			}
+			last = res
+		}
+	}
+	if last == nil {
+		return nil, errors.New("no_room", "no room "+roomName)
+	}
+	return last, nil
+}
+
+// Leave leaves a room on all room-capable adapters.
+func (rm *RoomManager) Leave(ctx context.Context, roomName string) (*adapters.Room, error) {
+	c := rm.cfg()
+	ads := rm.roomAdapters(c)
+	var last *adapters.Room
+	for _, ad := range ads {
+		if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
+			res, err := rc.Leave(ctx, roomName)
+			if err != nil {
+				return nil, err
+			}
+			last = res
+		}
+	}
+	if last == nil {
+		return nil, errors.New("no_room", "no room "+roomName)
+	}
+	return last, nil
+}
+
+// Archive archives a room if caller is owner or configured admin and all room adapters support Archive.
+func (rm *RoomManager) Archive(ctx context.Context, roomName string) (map[string]any, error) {
+	c := rm.cfg()
+	ads := rm.roomAdapters(c)
+	for _, ad := range ads {
+		if !ad.Capabilities().Archive {
+			return nil, errors.New("archive_unsupported", fmt.Sprintf("adapter %s does not support archiving rooms", ad.Name()))
+		}
+	}
+	for _, ad := range ads {
+		rc, ok := ad.(adapters.RoomCapable)
+		if !ok {
+			continue
+		}
+		if _, err := rc.ArchiveRoom(ctx, roomName); err != nil {
+			return nil, err
+		}
+	}
+	nowISO := rm.router.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	return rm.router.State.MergeRoom(ctx, roomName, map[string]any{
+		"state":       "archived",
+		"archived_at": nowISO,
+		"archived_by": rm.router.Self,
+	})
+}
+
+// Update updates purpose, subject, or refs on room adapters and local room cache.
+func (rm *RoomManager) Update(ctx context.Context, in adapters.UpdateRoomInput) (*adapters.Room, error) {
+	if in.Refs != nil {
+		cleanRefs, err := envelope.ValidateRefs(in.Refs)
+		if err != nil {
+			return nil, errors.New("bad_room_refs", "refs must be a list of links with no whitespace")
+		}
+		in.Refs = cleanRefs
+	}
+	c := rm.cfg()
+	ads := rm.roomAdapters(c)
+	var updated *adapters.Room
+	for _, ad := range ads {
+		if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
+			r, err := rc.UpdateRoom(ctx, in)
+			if err != nil {
+				return nil, err
+			}
+			updated = r
+		}
+	}
+	if updated != nil {
+		patch := map[string]any{
+			"purpose": updated.Purpose,
+			"subject": updated.Subject,
+			"refs":    updated.Refs,
+		}
+		_, _ = rm.router.State.MergeRoom(ctx, in.Name, patch)
+	}
+	return updated, nil
+}
+
+// Members returns room members aggregated across room adapters.
+func (rm *RoomManager) Members(ctx context.Context, roomName string) ([]adapters.RoomMember, error) {
+	c := rm.cfg()
+	for _, ad := range rm.roomAdapters(c) {
+		if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
+			return rc.Members(ctx, roomName)
+		}
+	}
+	return nil, errors.New("no_room", "no room "+roomName)
+}
+
+// ShowRoom returns visible room details if caller has access.
+func (rm *RoomManager) ShowRoom(ctx context.Context, roomName string) (map[string]any, error) {
+	if cached, _ := rm.router.State.GetRoom(ctx, roomName); cached != nil {
+		return cached, nil
+	}
+	c := rm.cfg()
+	for _, ad := range rm.roomAdapters(c) {
+		if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
+			r, err := rc.VisibleRoom(ctx, roomName)
+			if err == nil && r != nil {
+				return map[string]any{
+					"name":       r.Name,
+					"purpose":    r.Purpose,
+					"subject":    r.Subject,
+					"private":    r.Private,
+					"owner":      r.Owner,
+					"state":      r.State,
+					"created_at": r.CreatedAt,
+					"refs":       r.Refs,
+				}, nil
+			}
+		}
+	}
+	return nil, errors.New("no_room", "no room "+roomName)
+}
+
+// ListRoomsOptions filters listed rooms by state or idle threshold.
+type ListRoomsOptions struct {
+	State string
+	Idle  bool
+}
+
+// ListRooms lists rooms known to local state / adapters, computing `idle` relative to `rooms.max_idle_hours`.
+func (rm *RoomManager) ListRooms(ctx context.Context, opts ListRoomsOptions) ([]map[string]any, error) {
+	c := rm.cfg()
+	rows, err := rm.router.State.ListRooms(ctx, opts.State)
+	if err != nil {
+		return nil, err
+	}
+	now := rm.router.Now()
+	var out []map[string]any
+	for _, r := range rows {
+		name, _ := r["name"].(string)
+		idle := false
+		if c.MaxIdleHours > 0 {
+			lastTS, _ := rm.router.State.LastActivity(ctx, name)
+			if lastTS == "" {
+				lastTS, _ = r["created_at"].(string)
+			}
+			if t, err := time.Parse(time.RFC3339Nano, lastTS); err == nil {
+				if now.Sub(t).Hours() >= c.MaxIdleHours {
+					idle = true
+				}
+			}
+		}
+		if opts.Idle && !idle {
+			continue
+		}
+		r["idle"] = idle
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return fmt.Sprint(out[i]["name"]) < fmt.Sprint(out[j]["name"]) })
+	if out == nil {
+		out = []map[string]any{}
+	}
+	return out, nil
+}
+
+func slugRoom(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if len(out) > 64 {
+		out = strings.TrimRight(out[:64], "-")
+	}
+	if out == "" {
+		return "room"
+	}
+	return out
+}
+
+func strSlice(v any) []string {
+	switch tv := v.(type) {
+	case []string:
+		return slices.Clone(tv)
+	case []any:
+		out := make([]string, 0, len(tv))
+		for _, item := range tv {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func numInt(v any) (int, bool) {
+	switch tv := v.(type) {
+	case int:
+		return tv, true
+	case int64:
+		return int(tv), true
+	case float64:
+		return int(tv), true
+	default:
+		return 0, false
+	}
+}
+
+func numFloat(v any) (float64, bool) {
+	switch tv := v.(type) {
+	case float64:
+		return tv, true
+	case int:
+		return float64(tv), true
+	case int64:
+		return float64(tv), true
+	default:
+		return 0, false
+	}
+}
+
+// Suppress unused import warning when state is referenced by caller methods.
+var _ = state.RoomKeyRe

@@ -1,0 +1,167 @@
+// Package adapters defines the Channel Adapter SPI and implements local filesystem,
+// NATS JetStream, Slack Web API/Socket Mode, and in-memory fake transports.
+package adapters
+
+import (
+	"context"
+
+	"github.com/ryanhelms/agent-bus/internal/envelope"
+)
+
+// Capabilities declares feature support for an Adapter implementation.
+type Capabilities struct {
+	Send         bool `json:"send"`
+	Receive      bool `json:"receive"`
+	Threads      bool `json:"threads"`
+	Attachments  bool `json:"attachments"`
+	History      bool `json:"history"`
+	Rooms        bool `json:"rooms"`
+	PrivateRooms bool `json:"private_rooms"`
+	Invite       bool `json:"invite"`
+	Archive      bool `json:"archive"`
+	Wake         bool `json:"wake"`
+	MaxSize      int  `json:"max_size"`
+}
+
+// CredentialSpec describes a single credential required/used by an adapter.
+type CredentialSpec struct {
+	Name        string `json:"name"`
+	Kind        string `json:"kind"` // token | password | tls | other
+	Env         string `json:"env,omitempty"`
+	Required    bool   `json:"required"`
+	Scope       string `json:"scope"` // shared | per-agent
+	Description string `json:"description,omitempty"`
+}
+
+// InboundMessage is a normalized message retrieved from an adapter inbox/history.
+type InboundMessage struct {
+	Adapter  string             `json:"adapter"`
+	Cursor   string             `json:"cursor"`
+	Envelope *envelope.Envelope `json:"envelope"`
+	Raw      map[string]any     `json:"raw,omitempty"`
+	Kind     string             `json:"kind,omitempty"`
+}
+
+// SendOptions parameterizes Adapter.Send.
+type SendOptions struct {
+	Recipients []string
+	System     bool
+}
+
+// SendReceipt is returned by Adapter.Send.
+type SendReceipt struct {
+	Adapter   string   `json:"adapter"`
+	ID        string   `json:"id"`
+	Ref       string   `json:"ref,omitempty"`
+	Duplicate bool     `json:"duplicate"`
+	Delivered []string `json:"delivered"`
+}
+
+// HistoryFilter parameterizes Adapter.History.
+type HistoryFilter struct {
+	Address string
+	Box     string // inbox | outbox
+	Thread  string
+	Room    *string
+	Since   string
+	Limit   int
+	DryRun  bool
+}
+
+// Room describes an adapter room/channel record.
+type Room struct {
+	ID         string   `json:"id,omitempty"`
+	Name       string   `json:"name"`
+	Purpose    string   `json:"purpose"`
+	Subject    *string  `json:"subject"`
+	Private    bool     `json:"private"`
+	Owner      string   `json:"owner"`
+	State      string   `json:"state"`
+	CreatedAt  string   `json:"created_at"`
+	ArchivedAt *string  `json:"archived_at"`
+	Address    string   `json:"address,omitempty"`
+	Refs       []string `json:"refs"`
+}
+
+// CreateRoomInput configures Adapter.CreateRoom.
+type CreateRoomInput struct {
+	Name    string   `json:"name"`
+	Purpose string   `json:"purpose"`
+	Subject *string  `json:"subject"`
+	Private bool     `json:"private"`
+	Refs    []string `json:"refs"`
+}
+
+// UpdateRoomInput configures Adapter.UpdateRoom.
+type UpdateRoomInput struct {
+	Name    string   `json:"name"`
+	Purpose *string  `json:"purpose,omitempty"`
+	Subject *string  `json:"subject,omitempty"`
+	Refs    []string `json:"refs,omitempty"`
+}
+
+// CreateRoomResult captures the room record and whether creation happened newly.
+type CreateRoomResult struct {
+	Room    Room `json:"room"`
+	Created bool `json:"created"`
+}
+
+// RoomMember represents a participant or invitee in a room.
+type RoomMember struct {
+	Address   string  `json:"address"`
+	Status    string  `json:"status"` // member | invited | left
+	At        string  `json:"at,omitempty"`
+	InvitedBy *string `json:"invited_by,omitempty"`
+}
+
+// InviteOutcome reports the result of inviting one address into a room.
+type InviteOutcome struct {
+	Address string `json:"address"`
+	Status  string `json:"status"`
+}
+
+// IssueResult holds credentials and adapter config minted during enrollment.
+type IssueResult struct {
+	Credentials map[string]string `json:"credentials"`
+	Config      map[string]any    `json:"config"`
+}
+
+// RevokeGuidance explains post-revocation cleanup steps for shared or per-agent creds.
+type RevokeGuidance struct {
+	Rotate []string `json:"rotate"`
+	Notes  []string `json:"notes"`
+}
+
+// Adapter defines the unified Channel Adapter contract.
+type Adapter interface {
+	Name() string
+	Type() string
+	Agent() string
+	Principal() string
+	Capabilities() Capabilities
+
+	Send(ctx context.Context, env *envelope.Envelope, opts SendOptions) (*SendReceipt, error)
+	History(ctx context.Context, filter HistoryFilter) ([]InboundMessage, error)
+	Subscribe(ctx context.Context, filter HistoryFilter, onMsg func(InboundMessage)) (func(), error)
+	Health(ctx context.Context) (map[string]any, error)
+	Close() error
+
+	// Enrollment contract
+	CredentialSpec() []CredentialSpec
+	Issue(agent, role string, credLookup func(name string) string) (*IssueResult, error)
+	OnEnroll(agent string, cfg map[string]any) (map[string]any, error)
+	Revoke(agent string) (*RevokeGuidance, error)
+}
+
+// RoomCapable is optionally implemented by adapters supporting room lifecycle & ACLs.
+type RoomCapable interface {
+	CreateRoom(ctx context.Context, in CreateRoomInput) (*CreateRoomResult, error)
+	UpdateRoom(ctx context.Context, in UpdateRoomInput) (*Room, error)
+	Invite(ctx context.Context, room string, addresses []string) ([]InviteOutcome, error)
+	Join(ctx context.Context, room string) (*Room, error)
+	Leave(ctx context.Context, room string) (*Room, error)
+	ArchiveRoom(ctx context.Context, room string) (*Room, error)
+	Members(ctx context.Context, room string) ([]RoomMember, error)
+	VisibleRoom(ctx context.Context, room string) (*Room, error)
+	ListRooms(ctx context.Context, stateFilter ...string) ([]Room, error)
+}

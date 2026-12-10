@@ -1,0 +1,601 @@
+// Package bus provides the shared in-process runtime Facade used identically by
+// CLI subcommands, the MCP stdio server, and the background service.
+package bus
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ryanhelms/agent-bus/internal/adapters"
+	"github.com/ryanhelms/agent-bus/internal/config"
+	"github.com/ryanhelms/agent-bus/internal/envelope"
+	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/events"
+	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/natsutil"
+	"github.com/ryanhelms/agent-bus/internal/protocol"
+	"github.com/ryanhelms/agent-bus/internal/router"
+	"github.com/ryanhelms/agent-bus/internal/state"
+	"github.com/ryanhelms/agent-bus/internal/version"
+)
+
+// OpenOptions configures bus.Open.
+type OpenOptions struct {
+	CWD             string
+	Env             map[string]string
+	Profile         string
+	Scope           string
+	Home            string
+	Agent           string
+	Host            string
+	Session         string
+	Title           string
+	Repository      string
+	Rename          string
+	Join            string
+	Takeover        bool
+	Metadata        map[string]string
+	HasMetadata     bool
+	ClearMeta       bool
+	Config          *config.Config
+	SkipIdentity    bool
+	NeedProtocol    bool
+	ReadOnly        bool
+	IdentityWrite   bool
+	Now             func() time.Time
+	Events          *events.BusEventBus
+	Directory       identity.Directory
+	State           state.Store
+	Sink            state.RecordSinkSPI
+	Adapters        map[string]adapters.Adapter
+}
+
+// Context holds the initialized runtime collaborators for a single Agent Bus invocation or MCP session.
+type Context struct {
+	Config    *config.Config
+	Env       map[string]string
+	CWD       string
+	Agent     string
+	Principal string
+	Endpoint  string
+	Identity  *identity.Session
+	Directory identity.Directory
+	State     state.Store
+	Sink      state.RecordSinkSPI
+	Adapters  map[string]adapters.Adapter
+	Registry  *protocol.Registry
+	Protocol  *protocol.Runtime
+	Router    *router.Router
+	Events    *events.BusEventBus
+	Pool      *natsutil.ConnectionPool
+	Version   string
+	Now       func() time.Time
+
+	ownsJS []*natsutil.JSClient
+}
+
+// Open initializes Config, Directory, Identity, Mailbox/Sink, Adapters, Protocol Runtime, and Router in-process.
+func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
+	env := opts.Env
+	if env == nil {
+		env = envFromOS()
+	}
+	cwd := opts.CWD
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	cfg := opts.Config
+	var err error
+	if cfg == nil {
+		cfg, err = config.LoadConfig(config.LoadOptions{
+			CWD:     cwd,
+			Env:     env,
+			Profile: opts.Profile,
+			Scope:   opts.Scope,
+			Home:    opts.Home,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	evBus := opts.Events
+	if evBus == nil {
+		evBus = events.NewBus()
+	}
+
+	principal := opts.Agent
+	if principal == "" {
+		principal = cfg.Agent()
+	}
+	root := cfg.Root()
+	pool := natsutil.NewConnectionPool()
+	var ownsJS []*natsutil.JSClient
+
+	dir := opts.Directory
+	if dir == nil {
+		dirCfg, _ := cfg.Raw["directory"].(map[string]any)
+		mbCfg, _ := cfg.Raw["mailbox"].(map[string]any)
+		dirType := ""
+		if dirCfg != nil {
+			dirType, _ = dirCfg["type"].(string)
+		}
+		if dirType == "" && mbCfg != nil && mbCfg["type"] == "nats" {
+			dirType = "nats"
+			dirCfg = mbCfg
+		}
+		if dirType == "nats" && dirCfg != nil {
+			cc := natsutil.ClientConfigFromMap(dirCfg)
+			d, dErr := identity.OpenNatsDirectory(ctx, cc, env)
+			if dErr != nil {
+				return nil, dErr
+			}
+			dir = d
+		} else {
+			dir = identity.NewFileDirectory(filepath.Join(root, "identity", "directory"))
+		}
+	}
+
+	var sess *identity.Session
+	endpoint := principal
+	if !opts.SkipIdentity && principal != "" {
+		idCfg, _ := cfg.Raw["identity"].(map[string]any)
+		policy := ""
+		if idCfg != nil {
+			policy, _ = idCfg["collision_policy"].(string)
+		}
+		regMap, _ := cfg.Raw["registry"].(map[string]any)
+		launched := identity.LaunchIdentity(identity.LaunchOptions{Root: root, CWD: cwd, Env: env})
+		hostVal := opts.Host
+		if hostVal == "" && launched != nil {
+			hostVal = launched.Host
+		}
+		sessVal := opts.Session
+		if sessVal == "" && launched != nil {
+			sessVal = launched.SessionID
+		}
+		titleVal := opts.Title
+		if titleVal == "" && launched != nil {
+			titleVal = launched.Title
+		}
+		sess, err = identity.EnsureIdentity(ctx, identity.EnsureOptions{
+			Root:            root,
+			CWD:             cwd,
+			Principal:       principal,
+			Host:            hostVal,
+			Session:         sessVal,
+			Title:           titleVal,
+			Rename:          opts.Rename,
+			Join:            opts.Join,
+			Takeover:        opts.Takeover,
+			CollisionPolicy: policy,
+			Metadata:        opts.Metadata,
+			HasMetadata:     opts.HasMetadata || opts.Metadata != nil,
+			ClearMeta:       opts.ClearMeta,
+			Registry:        regMap,
+			Directory:       dir,
+			Now:             func() int64 { return nowFn().UnixMilli() },
+		})
+		if err != nil {
+			if dir != nil {
+				_ = dir.Close()
+			}
+			return nil, err
+		}
+		if sess.Legacy {
+			endpoint = sess.Principal
+		} else {
+			endpoint = sess.Mailbox
+		}
+	}
+
+	st := opts.State
+	sink := opts.Sink
+	if st == nil || sink == nil {
+		mbCfg, _ := cfg.Raw["mailbox"].(map[string]any)
+		mbType := "filesystem"
+		if mbCfg != nil {
+			if t, ok := mbCfg["type"].(string); ok && t != "" {
+				mbType = t
+			}
+		}
+		recCfg, _ := cfg.Raw["record"].(map[string]any)
+		ticketPat := envelope.MachineLineDefaultKeyPattern
+		if recCfg != nil {
+			if tp, ok := recCfg["ticket_pattern"].(string); ok && tp != "" {
+				ticketPat = tp
+			}
+		}
+		fsFallback := state.NewFileState(filepath.Join(root, "state"), nowFn)
+		if mbType == "nats" && mbCfg != nil {
+			cc := natsutil.ClientConfigFromMap(mbCfg)
+			jsClient, jErr := natsutil.OpenJetStream(ctx, cc, env)
+			if jErr != nil {
+				if dir != nil {
+					_ = dir.Close()
+				}
+				return nil, jErr
+			}
+			ownsJS = append(ownsJS, jsClient)
+			buckets := natsutil.MailboxBuckets(cc.Namespace, endpoint)
+			provision := cc.Provision && !opts.ReadOnly
+			if st == nil {
+				stateRows, sErr := state.NewNatsKVRows(jsClient, buckets.Mailbox, provision)
+				if sErr != nil {
+					jsClient.Close()
+					return nil, sErr
+				}
+				st = state.NewKVState(stateRows, endpoint, fsFallback, nowFn)
+			}
+			if sink == nil {
+				recRows, rErr := state.NewNatsKVRows(jsClient, buckets.Records, provision)
+				if rErr != nil {
+					jsClient.Close()
+					return nil, rErr
+				}
+				sink = state.NewKVRecordSink(recRows, ticketPat, nowFn)
+			}
+		} else {
+			if st == nil {
+				st = fsFallback
+			}
+			if sink == nil {
+				sink = state.NewRecordSink(cfg.RecordQueueDir(), ticketPat, nowFn)
+			}
+		}
+	}
+
+	ads := opts.Adapters
+	if ads == nil {
+		ads = make(map[string]adapters.Adapter)
+		adCfgMap, _ := cfg.Raw["adapters"].(map[string]any)
+		admins := resolveRoomAdmins(cfg.Raw)
+		for name, rawAd := range adCfgMap {
+			am, ok := rawAd.(map[string]any)
+			if !ok {
+				continue
+			}
+			ad, aErr := createAdapter(name, am, adapterDeps{
+				Agent:     endpoint,
+				Principal: principal,
+				Identity:  sess,
+				Root:      root,
+				Admins:    admins,
+				Env:       env,
+				Pool:      pool,
+			})
+			if aErr != nil {
+				return nil, aErr
+			}
+			ads[name] = ad
+		}
+	}
+
+	var protoReg *protocol.Registry
+	var protoRT *protocol.Runtime
+	if opts.NeedProtocol || opts.Config != nil || cfg.Raw["protocol"] != nil {
+		protoCfg, _ := cfg.Raw["protocol"].(map[string]any)
+		var ri protocol.ReceiptIdentity
+		if sess != nil {
+			ri = sessionReceiptIdentity{sess: sess}
+		}
+		protoReg, err = protocol.OpenRegistry(protocol.RegistryOptions{
+			Root:        root,
+			ProtoConfig: protoCfg,
+			Env:         env,
+			Identity:    ri,
+		})
+		if err != nil {
+			return nil, err
+		}
+		sessID := ""
+		if sess != nil {
+			sessID = sess.Address
+		}
+		protoRT = protocol.OpenRuntime(protoReg, sessID)
+		for _, ad := range ads {
+			if na, ok := ad.(*adapters.NatsAdapter); ok {
+				rtProto := protoRT
+				na.SetProtocolRef(func(pCtx context.Context) (*envelope.ProtocolRef, error) {
+					head, pErr := rtProto.ReadyForWork(pCtx)
+					if pErr != nil {
+						return nil, pErr
+					}
+					if head == nil {
+						return nil, nil
+					}
+					return &envelope.ProtocolRef{
+						ID:       head.Bundle.ID,
+						Sequence: head.Sequence,
+						Revision: head.Revision,
+						Digest:   head.Digest,
+					}, nil
+				})
+			}
+		}
+	}
+
+	verTag := version.SenderTag(env)
+	rt := router.New(router.Options{
+		RawConfig: cfg.Raw,
+		Adapters:  ads,
+		Routes:    cfg.Routes(),
+		Self:      endpoint,
+		State:     st,
+		Sink:      sink,
+		Identity:  sess,
+		Protocol:  protoRT,
+		Events:    evBus,
+		Version:   verTag,
+		Now:       nowFn,
+	})
+
+	return &Context{
+		Config:    cfg,
+		Env:       env,
+		CWD:       cwd,
+		Agent:     principal,
+		Principal: principal,
+		Endpoint:  endpoint,
+		Identity:  sess,
+		Directory: dir,
+		State:     st,
+		Sink:      sink,
+		Adapters:  ads,
+		Registry:  protoReg,
+		Protocol:  protoRT,
+		Router:    rt,
+		Events:    evBus,
+		Pool:      pool,
+		Version:   verTag,
+		Now:       nowFn,
+		ownsJS:    ownsJS,
+	}, nil
+}
+
+// Close shuts down adapters, state, protocol registry, and NATS pools cleanly.
+func (c *Context) Close() error {
+	if c == nil {
+		return nil
+	}
+	for _, ad := range c.Adapters {
+		if ad != nil {
+			_ = ad.Close()
+		}
+	}
+	if c.Protocol != nil {
+		_ = c.Protocol.Close()
+	} else if c.Registry != nil {
+		_ = c.Registry.Close()
+	}
+	if c.Directory != nil {
+		_ = c.Directory.Close()
+	}
+	if c.State != nil {
+		_ = c.State.Close()
+	}
+	for _, jsc := range c.ownsJS {
+		if jsc != nil {
+			jsc.Close()
+		}
+	}
+	if c.Pool != nil {
+		c.Pool.CloseAll()
+	}
+	return nil
+}
+
+// AddressFor resolves the adapter-native address for an agent ID.
+func (c *Context) AddressFor(agent string, ad adapters.Adapter) string {
+	reg, _ := c.Config.Raw["registry"].(map[string]any)
+	if reg != nil {
+		if agMap, _ := reg["agents"].(map[string]any); agMap != nil {
+			if ae, _ := agMap[agent].(map[string]any); ae != nil {
+				if addrs, _ := ae["addresses"].(map[string]any); addrs != nil && ad != nil {
+					if mapped, ok := addrs[ad.Name()].(string); ok && mapped != "" {
+						return mapped
+					}
+				}
+			}
+		}
+	}
+	return agent
+}
+
+// PrincipalOf maps a session address or alias back to its principal if known, or returns addr.
+func (c *Context) PrincipalOf(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	if c.Identity != nil {
+		if owner := c.Identity.OwnerOf(addr); owner != "" {
+			return owner
+		}
+	}
+	return addr
+}
+
+type adapterDeps struct {
+	Agent     string
+	Principal string
+	Identity  *identity.Session
+	Root      string
+	Admins    []string
+	Env       map[string]string
+	Pool      *natsutil.ConnectionPool
+}
+
+// AdapterFactory instantiates an Adapter from the fixed type table (local, slack, nats, fake).
+func AdapterFactory(cfg *config.Config, env map[string]string, name, adType, agent string) (adapters.Adapter, error) {
+	return createAdapter(name, map[string]any{"type": adType}, adapterDeps{
+		Agent:     agent,
+		Principal: agent,
+		Root:      cfg.Root(),
+		Admins:    resolveRoomAdmins(cfg.Raw),
+		Env:       env,
+	})
+}
+
+func createAdapter(name string, cfg map[string]any, deps adapterDeps) (adapters.Adapter, error) {
+	adType, _ := cfg["type"].(string)
+	if adType == "" {
+		adType = name
+	}
+	switch adType {
+	case "local":
+		root, _ := cfg["root"].(string)
+		if root == "" {
+			root = filepath.Join(deps.Root, "local")
+		}
+		maxSz, _ := intFromAny(cfg["max_size"])
+		return adapters.NewLocalAdapter(adapters.LocalOptions{
+			Name:    name,
+			Agent:   deps.Agent,
+			Root:    root,
+			MaxSize: maxSz,
+			Admins:  deps.Admins,
+		})
+	case "slack":
+		ch, _ := cfg["channel"].(string)
+		apiBase, _ := cfg["api_base"].(string)
+		humanTo, _ := cfg["human_to"].(string)
+		maxSz, _ := intFromAny(cfg["max_size"])
+		return adapters.NewSlackAdapter(adapters.SlackOptions{
+			Name:         name,
+			Agent:        deps.Agent,
+			Channel:      ch,
+			APIBase:      apiBase,
+			HumanTo:      humanTo,
+			MaxSize:      maxSz,
+			Users:        strMapFromAny(cfg["users"]),
+			DisplayNames: strMapFromAny(cfg["display_names"]),
+			Env:          deps.Env,
+		}), nil
+	case "nats":
+		cc := natsutil.ClientConfigFromMap(cfg)
+		maxSz, _ := intFromAny(cfg["max_size"])
+		pollMS, _ := intFromAny(cfg["poll_ms"])
+		return adapters.NewNatsAdapter(adapters.NatsOptions{
+			Name:      name,
+			Agent:     deps.Agent,
+			Principal: deps.Principal,
+			Config:    cc,
+			Identity:  deps.Identity,
+			Env:       deps.Env,
+			MaxSize:   maxSz,
+			PollMS:    pollMS,
+			Pool:      deps.Pool,
+		})
+	case "fake":
+		return adapters.NewFakeAdapter(adapters.FakeOptions{
+			Name:   name,
+			Agent:  deps.Agent,
+			Admins: deps.Admins,
+		}), nil
+	default:
+		return nil, buserr.New("bad_config", fmt.Sprintf("adapter %q has unknown type %q", name, adType))
+	}
+}
+
+func resolveRoomAdmins(raw map[string]any) []string {
+	rmCfg, _ := raw["rooms"].(map[string]any)
+	regCfg, _ := raw["registry"].(map[string]any)
+	var roles map[string]any
+	if regCfg != nil {
+		roles, _ = regCfg["roles"].(map[string]any)
+	}
+	if rmCfg == nil {
+		return nil
+	}
+	var out []string
+	for _, a := range anyToStrings(rmCfg["admins"]) {
+		if roles != nil && roles[a] != nil {
+			out = append(out, anyToStrings(roles[a])...)
+		} else {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func anyToStrings(v any) []string {
+	switch x := v.(type) {
+	case string:
+		if x != "" {
+			return []string{x}
+		}
+	case []string:
+		return slices.Clone(x)
+	case []any:
+		var out []string
+		for _, it := range x {
+			if s, ok := it.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func strMapFromAny(v any) map[string]string {
+	m, _ := v.(map[string]any)
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, val := range m {
+		if s, ok := val.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
+
+func intFromAny(v any) (int, bool) {
+	switch tv := v.(type) {
+	case int:
+		return tv, true
+	case int64:
+		return int(tv), true
+	case float64:
+		return int(tv), true
+	case json.Number:
+		i, err := tv.Int64()
+		return int(i), err == nil
+	default:
+		return 0, false
+	}
+}
+
+func envFromOS() map[string]string {
+	out := make(map[string]string)
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+type sessionReceiptIdentity struct {
+	sess *identity.Session
+}
+
+func (s sessionReceiptIdentity) Address() string   { return s.sess.Address }
+func (s sessionReceiptIdentity) AgentName() string { return s.sess.Principal }
+func (s sessionReceiptIdentity) SignProtocolReceipt(data map[string]any) (any, error) {
+	return s.sess.SignProtocolReceipt(data)
+}
+func (s sessionReceiptIdentity) VerifyProtocolReceipt(data map[string]any, proof any) bool {
+	return s.sess.VerifyProtocolReceipt(data, proof)
+}

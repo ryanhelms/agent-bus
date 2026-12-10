@@ -1,0 +1,160 @@
+// Package natsutil implements canonical NATS subjects, hex agent tokens,
+// least-privilege broker ACL grants, deployment configuration rendering,
+// JetStream stream provisioning, and pooled TLS-aware NATS clients.
+package natsutil
+
+import (
+	"encoding/hex"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/ryanhelms/agent-bus/internal/crypto"
+	"github.com/ryanhelms/agent-bus/internal/errors"
+)
+
+const (
+	DefaultNamespace       = "bus"
+	DefaultMailboxBucket   = "AGENT_BUS_MAILBOX"
+	DefaultIdentityBucket  = "AGENT_BUS_IDENTITIES"
+	DefaultProtocolBucket  = "AGENT_BUS_PROTOCOL"
+	DefaultNonceMaxAgeNS   = int64(90_000_000_000) // 90 seconds
+)
+
+var (
+	NamespaceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	BucketRe    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	hexRe       = regexp.MustCompile(`^[0-9a-f]+$`)
+)
+
+// NamespaceSubjects enumerates canonical NATS subject prefixes and JetStream stream names.
+type NamespaceSubjects struct {
+	Namespace string `json:"namespace"`
+	Stream    string `json:"stream"`
+	Events    string `json:"events"`
+	RPC       string `json:"rpc"`
+	Reply     string `json:"reply"`
+	Wake      string `json:"wake"`
+}
+
+// ValidateNamespace checks namespace naming rules.
+func ValidateNamespace(ns string) (string, error) {
+	if ns == "" {
+		ns = DefaultNamespace
+	}
+	if !NamespaceRe.MatchString(ns) {
+		return "", errors.New("bad_config", fmt.Sprintf("namespace %q is not a valid name", ns))
+	}
+	return ns, nil
+}
+
+// Subjects computes canonical JetStream stream and core subject prefixes for namespace.
+func Subjects(namespace string) (NamespaceSubjects, error) {
+	ns, err := ValidateNamespace(namespace)
+	if err != nil {
+		return NamespaceSubjects{}, err
+	}
+	return NamespaceSubjects{
+		Namespace: ns,
+		Stream:    "ABUS_" + ns,
+		Events:    ns + ".events",
+		RPC:       ns + ".rpc.",
+		Reply:     ns + ".reply.",
+		Wake:      ns + ".wake.",
+	}, nil
+}
+
+// EventStreamConfig returns the canonical `ABUS_<ns>` JetStream stream definition.
+func EventStreamConfig(namespace string) (map[string]any, error) {
+	sub, err := Subjects(namespace)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"name":              sub.Stream,
+		"subjects":          []string{sub.Events},
+		"storage":           "file",
+		"retention":         "limits",
+		"discard":           "new",
+		"deny_delete":       true,
+		"deny_purge":        true,
+		"allow_rollup_hdrs": false,
+		"allow_msg_ttl":     false,
+	}, nil
+}
+
+// NonceStreamConfig returns the canonical `ABNONCE_<ns>` replay-nonce stream definition.
+func NonceStreamConfig(namespace string) (map[string]any, error) {
+	ns, err := ValidateNamespace(namespace)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"name":              "ABNONCE_" + ns,
+		"subjects":          []string{ns + ".nonces.*"},
+		"storage":           "file",
+		"max_age_ns":        DefaultNonceMaxAgeNS,
+		"retention":         "limits",
+		"discard":           "new",
+		"deny_delete":       true,
+		"deny_purge":        true,
+		"allow_rollup_hdrs": false,
+		"allow_msg_ttl":     false,
+	}, nil
+}
+
+// AgentToken encodes an agent/endpoint ID into lowercase UTF-8 hex for safe single-token NATS subjects.
+func AgentToken(agent string) string {
+	return hex.EncodeToString([]byte(agent))
+}
+
+// TokenAgent decodes a lowercase hex agent token back to UTF-8 string.
+func TokenAgent(tok string) (string, bool) {
+	if tok == "" || len(tok)%2 != 0 || !hexRe.MatchString(tok) {
+		return "", false
+	}
+	b, err := hex.DecodeString(tok)
+	if err != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
+// CursorFor formats a numeric JetStream stream sequence into a 16-digit zero-padded cursor.
+func CursorFor(seq uint64) string {
+	return fmt.Sprintf("%016d", seq)
+}
+
+// ParseCursor parses a 16-digit zero-padded cursor into numeric sequence.
+func ParseCursor(cursor string) (uint64, bool) {
+	if strings.TrimSpace(cursor) == "" {
+		return 0, false
+	}
+	var v uint64
+	for i := 0; i < len(cursor); i++ {
+		c := cursor[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + uint64(c-'0')
+	}
+	return v, true
+}
+
+// MailboxBucketNames holds per-agent mailbox and shared record KV bucket names.
+type MailboxBucketNames struct {
+	Mailbox string `json:"mailbox"`
+	Records string `json:"records"`
+}
+
+// MailboxBuckets returns canonical KV bucket names for an agent mailbox.
+func MailboxBuckets(baseBucket, agent string) MailboxBucketNames {
+	if baseBucket == "" {
+		baseBucket = DefaultMailboxBucket
+	}
+	sum := crypto.SHA256Hex([]byte(agent))[:32]
+	return MailboxBucketNames{
+		Mailbox: fmt.Sprintf("%s_%s", baseBucket, sum),
+		Records: fmt.Sprintf("%s_RECORDS", baseBucket),
+	}
+}

@@ -1,0 +1,213 @@
+package identity
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"testing"
+
+	"github.com/ryanhelms/agent-bus/internal/envelope"
+	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/state"
+)
+
+func TestGoldenAdvisoryMetaVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "golden-v1.4.0", "inbox-rooms-meta.json"))
+	if err != nil {
+		t.Fatalf("read inbox-rooms-meta.json: %v", err)
+	}
+	var doc struct {
+		AdvisoryMeta struct {
+			CLIList            []string           `json:"cli_list"`
+			ParsedMeta         map[string]string  `json:"parsed_meta"`
+			NormalizedMeta     map[string]string  `json:"normalized_meta"`
+			TooManyErrCode     string             `json:"too_many_keys_error_code"`
+			SampleSessions     []SessionListEntry `json:"sample_sessions"`
+			FormattedIdentList string             `json:"formatted_identity_list"`
+		} `json:"advisory_meta"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	parsed, err := ParseMetadataList(doc.AdvisoryMeta.CLIList)
+	if err != nil {
+		t.Fatalf("ParseMetadataList: %v", err)
+	}
+	if !reflect.DeepEqual(parsed, doc.AdvisoryMeta.ParsedMeta) {
+		t.Fatalf("ParsedMeta mismatch: got %v, want %v", parsed, doc.AdvisoryMeta.ParsedMeta)
+	}
+	formatted := FormatIdentityList(doc.AdvisoryMeta.SampleSessions)
+	if formatted != doc.AdvisoryMeta.FormattedIdentList {
+		t.Fatalf("FormatIdentityList mismatch:\ngot:  %q\nwant: %q", formatted, doc.AdvisoryMeta.FormattedIdentList)
+	}
+
+	tooMany := []string{"a=1", "b=2", "c=3", "d=4", "e=5", "f=6", "g=7", "h=8", "i=9"}
+	if _, err := ParseMetadataList(tooMany); !buserr.HasCode(err, doc.AdvisoryMeta.TooManyErrCode) {
+		t.Fatalf("expected %s, got %v", doc.AdvisoryMeta.TooManyErrCode, err)
+	}
+}
+
+func TestHarnessAdaptersAndPolicies(t *testing.T) {
+	for alias, canonicalHost := range map[string]string{
+		"claude-code": "claude", "codex-cli": "codex", "agy": "antigravity",
+		"cursor-ide": "cursor", "cursor-agent": "cursor", "open-code": "opencode", "gemini-cli": "gemini",
+	} {
+		if NormalizedHost(alias) != canonicalHost || ResolveHarnessAdapter(alias).ID != canonicalHost {
+			t.Fatalf("alias resolution failed for %s", alias)
+		}
+	}
+	mcpEnv := MCPHostEnvironment(map[string]any{"name": "cursor-agent"}, nil)
+	if mcpEnv["AGENT_BUS_HOST"] != "cursor" {
+		t.Fatalf("unexpected MCP host env: %v", mcpEnv)
+	}
+	metaEnv := IdentityEnvironment(map[string]any{"opencode/sessionId": "oc-1"}, nil)
+	if metaEnv["AGENT_BUS_HOST"] != "opencode" || metaEnv["AGENT_BUS_SESSION_ID"] != "oc-1" {
+		t.Fatalf("unexpected meta host env: %v", metaEnv)
+	}
+
+	for _, bad := range []string{"unknown", "constructor", "__proto__", "toString"} {
+		if _, err := GetCollisionPolicy(bad); !buserr.HasCode(err, "bad_config") {
+			t.Fatalf("expected bad_config for policy %q, got %v", bad, err)
+		}
+	}
+}
+
+func TestIdentityLifecycleSharedNameAskAndSigning(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	dirPath := filepath.Join(base, "directory")
+	dir := NewFileDirectory(dirPath)
+	work := filepath.Join(base, "Brand Sketches")
+	_ = os.MkdirAll(work, 0o755)
+
+	// 1. Separate + rename + ambiguity
+	aRoot := filepath.Join(base, "a")
+	bRoot := filepath.Join(base, "b")
+	s1, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: aRoot, CWD: work, Host: "codex", Session: "s-one", ConnectionID: "c1",
+		Title: "Review API changes", Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("EnsureIdentity s1: %v", err)
+	}
+	s2, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: bRoot, CWD: work, Host: "codex", Session: "s-two", ConnectionID: "c1",
+		Title: "Review API changes", Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("EnsureIdentity s2: %v", err)
+	}
+	_ = s1.Refresh(ctx, false)
+	if _, err := s1.Lookup("review-api-changes"); !buserr.HasCode(err, "ambiguous_address") {
+		t.Fatalf("expected ambiguous_address, got %v", err)
+	}
+	if _, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: aRoot, CWD: work, Host: "codex", Session: "s-one", ConnectionID: "c1",
+		Rename: "API captain", Directory: dir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s1.Refresh(ctx, false)
+	if found, err := s1.Lookup("review-api-changes"); err != nil || found == nil || found.Address != s2.Address {
+		t.Fatalf("expected s2 after s1 renamed, got %+v err=%v", found, err)
+	}
+
+	// 2. Ask collision policy forces rename
+	askDir := NewFileDirectory(filepath.Join(base, "askdir"))
+	_, _ = EnsureIdentity(ctx, EnsureOptions{Root: filepath.Join(base, "ask1"), CWD: work, Host: "codex", Session: "o1", Title: "Same", CollisionPolicy: "ask", Directory: askDir})
+	dup, err := EnsureIdentity(ctx, EnsureOptions{Root: filepath.Join(base, "ask2"), CWD: work, Host: "codex", Session: "o2", Title: "Same", CollisionPolicy: "ask", Directory: askDir})
+	if err != nil || !dup.NeedsName {
+		t.Fatalf("expected NeedsName on ask collision: %+v err=%v", dup, err)
+	}
+	if err := dup.Refresh(ctx, true); !buserr.HasCode(err, "name_required") {
+		t.Fatalf("expected name_required, got %v", err)
+	}
+
+	// 3. Name collision policy + concurrent WithAckClaims + trusted device signing
+	nameDir := NewFileDirectory(filepath.Join(base, "namedir"))
+	bob1Root := filepath.Join(base, "bob1")
+	bob2Root := filepath.Join(base, "bob2")
+	st1 := state.NewFileState(filepath.Join(bob1Root, "state"))
+	st2 := state.NewFileState(filepath.Join(bob2Root, "state"))
+
+	bob1, _ := EnsureIdentity(ctx, EnsureOptions{Root: bob1Root, CWD: work, Host: "claude", Principal: "bob", Session: "b1", CollisionPolicy: "name", Directory: nameDir, State: st1})
+	bob2, _ := EnsureIdentity(ctx, EnsureOptions{Root: bob2Root, CWD: work, Host: "claude", Principal: "bob", Session: "b2", CollisionPolicy: "name", Directory: nameDir, State: st2})
+	reg := map[string]any{
+		"agents": map[string]any{
+			"bob": map[string]any{"may_send": "*", "identity_devices": []string{bob1.Device, bob2.Device}},
+		},
+	}
+	bob1.registry = reg
+	bob2.registry = reg
+
+	if bob1.Mailbox != "bob" || bob2.Mailbox != "bob" || bob1.Address == bob2.Address {
+		t.Fatalf("name policy should share mailbox 'bob' with distinct addresses: %+v / %+v", bob1.Mailbox, bob2.Mailbox)
+	}
+	env, _ := envelope.CreateEnvelope(envelope.CreateInput{From: "bob", To: "alice", Marker: "HANDOFF", Subject: "PROJ-1", Body: "hi"})
+	signed, err := bob1.SignEnvelope(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bob2.Refresh(ctx, false)
+	if !bob2.VerifyEnvelope(signed) {
+		t.Fatal("bob2 must verify envelope signed by trusted bob1")
+	}
+
+	// Concurrent WithAckClaims: exactly 1 handler processes the message
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var processed int
+	wg.Add(2)
+	for _, sess := range []*Session{bob1, bob2} {
+		sess := sess
+		go func() {
+			defer wg.Done()
+			_ = sess.WithAckClaims(ctx, []*envelope.Envelope{signed}, func(chosen []*envelope.Envelope) error {
+				mu.Lock()
+				processed += len(chosen)
+				mu.Unlock()
+				return nil
+			})
+		}()
+	}
+	wg.Wait()
+	if processed != 1 {
+		t.Fatalf("expected 1 ack claim winner across bob1/bob2, got %d", processed)
+	}
+
+	// 4. Operation signature + Export/Import binding & lease_held takeover
+	proof, err := bob1.SignBusOperation("bob", "bob", "history", map[string]any{"address": "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	okOp, err := VerifyBusOperation(ctx, nameDir, reg, "bob", "bob", "history", map[string]any{"address": "bob"}, proof)
+	if err != nil || !okOp {
+		t.Fatalf("VerifyBusOperation failed: ok=%v err=%v", okOp, err)
+	}
+
+	expPath := filepath.Join(base, "exported-binding.json")
+	if err := bob1.ExportBinding(expPath); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(expPath)
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on exported binding, got %o", info.Mode().Perm())
+	}
+	transferRoot := filepath.Join(base, "transfer")
+	if err := ImportBinding(transferRoot, "claude", "b-xfer", "bob", expPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: transferRoot, CWD: work, Host: "claude", Principal: "bob", Session: "b-xfer",
+		ConnectionID: "other-conn", CollisionPolicy: "name", Directory: nameDir, Takeover: true,
+	}); err != nil {
+		t.Fatalf("Takeover failed: %v", err)
+	}
+	if err := bob1.Refresh(ctx, true); !buserr.HasCode(err, "lease_held") {
+		t.Fatalf("expected old holder lease_held after takeover, got %v", err)
+	}
+}
