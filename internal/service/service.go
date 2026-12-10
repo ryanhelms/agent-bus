@@ -448,13 +448,33 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 			}
 			return pErr
 		}
-		if _, kErr := js.KV(natsutil.DefaultIdentityBucket, true); kErr != nil {
+		idBucket := natsutil.DefaultIdentityBucket
+		if dirCfg, _ := cfg.Raw["directory"].(map[string]any); dirCfg != nil {
+			if b, ok := dirCfg["bucket"].(string); ok && b != "" {
+				idBucket = b
+			}
+		} else if idCfg, _ := cfg.Raw["identity"].(map[string]any); idCfg != nil {
+			if dirCfg, _ := idCfg["directory"].(map[string]any); dirCfg != nil {
+				if b, ok := dirCfg["bucket"].(string); ok && b != "" {
+					idBucket = b
+				}
+			}
+		}
+		protoBucket := natsutil.DefaultProtocolBucket
+		if pCfg, _ := cfg.Raw["protocol"].(map[string]any); pCfg != nil {
+			if rCfg, _ := pCfg["registry"].(map[string]any); rCfg != nil {
+				if b, ok := rCfg["bucket"].(string); ok && b != "" {
+					protoBucket = b
+				}
+			}
+		}
+		if _, kErr := js.KV(idBucket, true); kErr != nil {
 			if embeddedSrv != nil {
 				embeddedSrv.Shutdown()
 			}
 			return kErr
 		}
-		if _, kErr := js.KV(natsutil.DefaultProtocolBucket, true); kErr != nil {
+		if _, kErr := js.KV(protoBucket, true); kErr != nil {
 			if embeddedSrv != nil {
 				embeddedSrv.Shutdown()
 			}

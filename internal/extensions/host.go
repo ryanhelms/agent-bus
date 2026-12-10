@@ -626,6 +626,7 @@ func (h *ExtensionHost) Start(ctx context.Context) error {
 	order := slices.Clone(h.entryOrder)
 	h.mu.Unlock()
 
+	startedCount := 0
 	for _, name := range order {
 		entry := h.entryByName(name)
 		if entry == nil || !entry.Extension.Enabled() {
@@ -635,6 +636,7 @@ func (h *ExtensionHost) Start(ctx context.Context) error {
 			h.recordFault(entry, "start", err)
 			continue
 		}
+		startedCount++
 		h.mu.Lock()
 		entry.Started = true
 		entry.Healthy = true
@@ -644,6 +646,10 @@ func (h *ExtensionHost) Start(ctx context.Context) error {
 			"type":      entry.Extension.Type(),
 			"mode":      entry.Extension.Mode(),
 		})
+	}
+
+	if startedCount == 0 {
+		return nil
 	}
 
 	if h.eventSource != nil {

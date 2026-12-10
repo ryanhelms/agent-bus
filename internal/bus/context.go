@@ -124,17 +124,27 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 	dir := opts.Directory
 	if dir == nil {
 		dirCfg, _ := cfg.Raw["directory"].(map[string]any)
+		if dirCfg == nil {
+			if idCfg, _ := cfg.Raw["identity"].(map[string]any); idCfg != nil {
+				dirCfg, _ = idCfg["directory"].(map[string]any)
+			}
+		}
 		mbCfg, _ := cfg.Raw["mailbox"].(map[string]any)
 		dirType := ""
 		if dirCfg != nil {
 			dirType, _ = dirCfg["type"].(string)
 		}
+		fellBackToMailbox := false
 		if dirType == "" && mbCfg != nil && mbCfg["type"] == "nats" {
 			dirType = "nats"
 			dirCfg = mbCfg
+			fellBackToMailbox = true
 		}
 		if dirType == "nats" && dirCfg != nil {
 			cc := natsutil.ClientConfigFromMap(dirCfg)
+			if fellBackToMailbox {
+				cc.Bucket = ""
+			}
 			d, dErr := identity.OpenNatsDirectory(ctx, cc, env)
 			if dErr != nil {
 				return nil, dErr

@@ -280,10 +280,30 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 		if err != nil {
 			return err
 		}
-		if _, err := js.KV(natsutil.DefaultIdentityBucket, true); err != nil {
+		idBucket := natsutil.DefaultIdentityBucket
+		if dirCfg, _ := bc.Config.Raw["directory"].(map[string]any); dirCfg != nil {
+			if b, ok := dirCfg["bucket"].(string); ok && b != "" {
+				idBucket = b
+			}
+		} else if idCfg, _ := bc.Config.Raw["identity"].(map[string]any); idCfg != nil {
+			if dirCfg, _ := idCfg["directory"].(map[string]any); dirCfg != nil {
+				if b, ok := dirCfg["bucket"].(string); ok && b != "" {
+					idBucket = b
+				}
+			}
+		}
+		protoBucket := natsutil.DefaultProtocolBucket
+		if pCfg, _ := bc.Config.Raw["protocol"].(map[string]any); pCfg != nil {
+			if rCfg, _ := pCfg["registry"].(map[string]any); rCfg != nil {
+				if b, ok := rCfg["bucket"].(string); ok && b != "" {
+					protoBucket = b
+				}
+			}
+		}
+		if _, err := js.KV(idBucket, true); err != nil {
 			return err
 		}
-		if _, err := js.KV(natsutil.DefaultProtocolBucket, true); err != nil {
+		if _, err := js.KV(protoBucket, true); err != nil {
 			return err
 		}
 		out := map[string]any{
