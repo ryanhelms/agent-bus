@@ -23,10 +23,19 @@ const MaxFrameBytes = 1024 * 1024
 
 var SupportedProtocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 
+// MCPToolFunc executes an optional host-injected operational MCP tool callback
+// (such as setup, OS service lifecycle, or updater hooks) without creating import cycles.
+type MCPToolFunc func(ctx context.Context, cwd string, env map[string]string, args map[string]any) (any, error)
+
 // ServerOptions configures an in-process MCP Server.
 type ServerOptions struct {
-	CWD string
-	Env map[string]string
+	CWD              string
+	Env              map[string]string
+	SetupFn          MCPToolFunc
+	ServiceControlFn MCPToolFunc
+	ServiceLogsFn    MCPToolFunc
+	UpdateCheckFn    MCPToolFunc
+	UpdateApplyFn    MCPToolFunc
 }
 
 // Server serves JSON-RPC 2.0 MCP tools and subscribable resources without subprocess spawning.
@@ -61,8 +70,10 @@ func (s *Server) readyInstructions(env map[string]string) string {
 	parts := []string{fmt.Sprintf("v%s", version.Version)}
 	if running, _ := desc["running"].(bool); running {
 		if u, _ := desc["nats_url"].(string); u != "" {
-			parts = append(parts, "mode=service", "nats="+u)
+			parts = append(parts, "mode=service", "nats="+scrubNATSURL(u))
 		}
+	} else if extURL := configuredExternalNATSURL(cfg, desc); extURL != "" {
+		parts = append(parts, "mode=external", "nats="+extURL)
 	} else if routes := cfg.Routes(); len(routes) > 0 {
 		parts = append(parts, "routes="+strings.Join(routes, ","))
 	}

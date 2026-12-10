@@ -171,8 +171,13 @@ func cmdMCP(ctx context.Context, rt *Runtime, flags ParsedFlags) error {
 		runEnv["AGENT_BUS_AGENT"] = ag
 	}
 	srv := mcp.NewServer(mcp.ServerOptions{
-		CWD: rt.CWD,
-		Env: runEnv,
+		CWD:              rt.CWD,
+		Env:              runEnv,
+		SetupFn:          rt.MCPSetupFn,
+		ServiceControlFn: rt.MCPServiceControlFn,
+		ServiceLogsFn:    rt.MCPServiceLogsFn,
+		UpdateCheckFn:    rt.MCPUpdateCheckFn,
+		UpdateApplyFn:    rt.MCPUpdateApplyFn,
 	})
 	return srv.Serve(ctx, rt.Stdin, rt.Stdout)
 }

@@ -43,7 +43,7 @@ function serveBootstrapMCP(initialError) {
   let savedInitParams = {
     protocolVersion: SUPPORTED_PROTOCOL_VERSIONS[0],
     capabilities: {},
-    clientInfo: { name: "agent-bus-bootstrap-proxy", version: "2.0.0" },
+    clientInfo: { name: "agent-bus-bootstrap-proxy", version: "2.1.0" },
   };
   let lastError = initialError || null;
   let proxyChild = null;
@@ -69,6 +69,7 @@ function serveBootstrapMCP(initialError) {
         "Download and verify the signed Go agent-bus binary (Ed25519 + SHA-256), run idempotent setup, verify connectivity, and activate live MCP tools without restarting.",
       inputSchema: {
         type: "object",
+        additionalProperties: false,
         properties: {
           mode: {
             type: "string",
@@ -77,11 +78,34 @@ function serveBootstrapMCP(initialError) {
           },
           external_nats: {
             type: "string",
-            description: "External NATS server URL when mode is external.",
+            description: "External NATS server URL when mode is external (never embed credentials in URL).",
           },
           profile: {
             type: "string",
             description: "Optional named trusted profile.",
+          },
+          ca_file: {
+            type: "string",
+            description: "Optional PEM CA certificate file path for external TLS NATS brokers.",
+          },
+          token_env: {
+            type: "string",
+            pattern: "^[A-Za-z_][A-Za-z0-9_]*$",
+            description: "Environment variable name holding a NATS auth token (never a literal secret).",
+          },
+          user_env: {
+            type: "string",
+            pattern: "^[A-Za-z_][A-Za-z0-9_]*$",
+            description: "Environment variable name holding a NATS username (never a literal secret).",
+          },
+          password_env: {
+            type: "string",
+            pattern: "^[A-Za-z_][A-Za-z0-9_]*$",
+            description: "Environment variable name holding a NATS password (never a literal secret).",
+          },
+          creds_file: {
+            type: "string",
+            description: "Optional path to a NATS .creds file (JWT + NKey).",
           },
         },
       },
@@ -204,7 +228,7 @@ function serveBootstrapMCP(initialError) {
             resources: { subscribe: true, listChanged: true },
             logging: {},
           },
-          serverInfo: { name: "agent-bus-bootstrap", version: "2.0.0" },
+          serverInfo: { name: "agent-bus-bootstrap", version: "2.1.0" },
         });
         break;
       }
@@ -233,10 +257,20 @@ function serveBootstrapMCP(initialError) {
         if (name === "setup_install") {
           const logs = [];
           try {
+            if ("token" in args || "password" in args || "secret" in args) {
+              throw new Error(
+                "literal credentials are not accepted; pass token_env, user_env/password_env, or creds_file instead",
+              );
+            }
             const res = await ensureReady({
               mode: args.mode || "",
               externalNats: args.external_nats || "",
               profile: args.profile || process.env.AGENT_BUS_PROFILE || "",
+              caFile: args.ca_file || "",
+              tokenEnv: args.token_env || "",
+              userEnv: args.user_env || "",
+              passwordEnv: args.password_env || "",
+              credsFile: args.creds_file || "",
               force: true,
               log: (ln) => {
                 logs.push(ln);

@@ -308,7 +308,7 @@ export async function installSignedBinary({
 
   const headers = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "agent-bus-plugin-bootstrap/2.0.0",
+    "User-Agent": "agent-bus-plugin-bootstrap/2.1.0",
   };
   if (env.GITHUB_TOKEN) {
     headers.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
@@ -444,10 +444,83 @@ async function queryRuntimeStatus(binPath, env) {
   }
 }
 
-async function runGoSetup(binPath, { mode = "auto", externalNats = "", profile = "", env = process.env }) {
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function assertEnvVarName(flag, val) {
+  const trimmed = String(val || "").trim();
+  if (!trimmed) return "";
+  if (!ENV_VAR_NAME_RE.test(trimmed)) {
+    throw new Error(`${flag} must be an environment variable name (e.g. AGENT_BUS_NATS_TOKEN), never a literal secret`);
+  }
+  return trimmed;
+}
+
+function assertNoUrlCredentials(raw) {
+  for (const part of String(raw || "").split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      continue;
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error(
+        "external-nats URL must not embed credentials; pass --token-env, --user-env/--password-env, or --creds-file instead",
+      );
+    }
+  }
+}
+
+export function buildSetupArgs({
+  mode = "auto",
+  externalNats = "",
+  profile = "",
+  caFile = "",
+  tokenEnv = "",
+  userEnv = "",
+  passwordEnv = "",
+  credsFile = "",
+} = {}) {
   const args = ["setup", "--mode", mode, "--non-interactive", "--json"];
-  if (profile) args.push("--profile", profile);
-  if (externalNats) args.push("--external-nats", externalNats);
+  if (profile) args.push("--profile", String(profile).trim());
+  if (externalNats) {
+    assertNoUrlCredentials(externalNats);
+    args.push("--external-nats", String(externalNats).trim());
+  }
+  if (caFile) args.push("--ca-file", String(caFile).trim());
+  if (tokenEnv) args.push("--token-env", assertEnvVarName("--token-env", tokenEnv));
+  if (userEnv) args.push("--user-env", assertEnvVarName("--user-env", userEnv));
+  if (passwordEnv) args.push("--password-env", assertEnvVarName("--password-env", passwordEnv));
+  if (credsFile) args.push("--creds-file", String(credsFile).trim());
+  return args;
+}
+
+async function runGoSetup(
+  binPath,
+  {
+    mode = "auto",
+    externalNats = "",
+    profile = "",
+    caFile = "",
+    tokenEnv = "",
+    userEnv = "",
+    passwordEnv = "",
+    credsFile = "",
+    env = process.env,
+  },
+) {
+  const args = buildSetupArgs({
+    mode,
+    externalNats,
+    profile,
+    caFile,
+    tokenEnv,
+    userEnv,
+    passwordEnv,
+    credsFile,
+  });
 
   const childEnv = { ...env };
   try {
@@ -472,6 +545,11 @@ export async function ensureReady({
   mode = "",
   externalNats = "",
   profile = process.env.AGENT_BUS_PROFILE || "",
+  caFile = "",
+  tokenEnv = "",
+  userEnv = "",
+  passwordEnv = "",
+  credsFile = "",
   env = process.env,
   cwd = process.cwd(),
   force = false,
@@ -588,6 +666,11 @@ export async function ensureReady({
         mode: setupMode,
         externalNats,
         profile,
+        caFile,
+        tokenEnv,
+        userEnv,
+        passwordEnv,
+        credsFile,
         env,
       });
 
@@ -632,17 +715,28 @@ export async function ensureReady({
   );
 }
 
-// Direct CLI entrypoint: `node bootstrap.mjs [--mode auto|service|local|external] [--external-nats URL] [--profile NAME] [--force] [--json]`
+// Direct CLI entrypoint: `node bootstrap.mjs [--mode auto|service|local|external] [--external-nats URL] [--ca-file PATH] [--token-env VAR] [--user-env VAR] [--password-env VAR] [--creds-file PATH] [--profile NAME] [--force] [--json]`
 const isDirect = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isDirect) {
   const args = process.argv.slice(2);
   let mode = "";
   let externalNats = "";
   let profile = process.env.AGENT_BUS_PROFILE || "";
+  let caFile = "";
+  let tokenEnv = "";
+  let userEnv = "";
+  let passwordEnv = "";
+  let credsFile = "";
   let force = false;
   let asJson = false;
+  let cliError = "";
+  const forbiddenSecretFlags = ["--token", "--password", "--passwd", "--secret"];
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
+    if (forbiddenSecretFlags.some((f) => a === f || a.startsWith(`${f}=`))) {
+      cliError = `refusing literal secret flag ${a.split("=")[0]}; use --token-env, --user-env/--password-env, or --creds-file instead`;
+      break;
+    }
     if (a === "--json") asJson = true;
     else if (a === "--force") force = true;
     else if (a === "--mode" && args[i + 1]) mode = args[++i];
@@ -651,12 +745,28 @@ if (isDirect) {
     else if (a.startsWith("--external-nats=")) externalNats = a.slice("--external-nats=".length);
     else if (a === "--profile" && args[i + 1]) profile = args[++i];
     else if (a.startsWith("--profile=")) profile = a.slice("--profile=".length);
+    else if (a === "--ca-file" && args[i + 1]) caFile = args[++i];
+    else if (a.startsWith("--ca-file=")) caFile = a.slice("--ca-file=".length);
+    else if (a === "--token-env" && args[i + 1]) tokenEnv = args[++i];
+    else if (a.startsWith("--token-env=")) tokenEnv = a.slice("--token-env=".length);
+    else if (a === "--user-env" && args[i + 1]) userEnv = args[++i];
+    else if (a.startsWith("--user-env=")) userEnv = a.slice("--user-env=".length);
+    else if (a === "--password-env" && args[i + 1]) passwordEnv = args[++i];
+    else if (a.startsWith("--password-env=")) passwordEnv = a.slice("--password-env=".length);
+    else if (a === "--creds-file" && args[i + 1]) credsFile = args[++i];
+    else if (a.startsWith("--creds-file=")) credsFile = a.slice("--creds-file=".length);
   }
   try {
+    if (cliError) throw new Error(cliError);
     const res = await ensureReady({
       mode,
       externalNats,
       profile,
+      caFile,
+      tokenEnv,
+      userEnv,
+      passwordEnv,
+      credsFile,
       force,
       log: (line) => process.stderr.write(`${line}\n`),
     });

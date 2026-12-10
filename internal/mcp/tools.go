@@ -11,6 +11,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/adapters"
 	"github.com/ryanhelms/agent-bus/internal/bus"
 	"github.com/ryanhelms/agent-bus/internal/config"
+	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
@@ -121,7 +122,9 @@ func metaProp() map[string]any {
 	}
 }
 
-// RegisterDefaultTools registers all 41 canonical v1.4.0 MCP tools plus read-only service_status and update_status.
+// RegisterDefaultTools registers all canonical Agent Bus MCP tools (messaging, rooms, identity,
+// protocol governance, records, setup/config, service lifecycle, updates, recovery, extensions,
+// safe enrollment, and NATS provisioning/grants).
 func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 	openBus := func(ctx context.Context, env map[string]string, extra ...func(*bus.OpenOptions)) (*bus.Context, error) {
 		o := bus.OpenOptions{
@@ -141,7 +144,7 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 		Description: "Register or resume this host session and return its stable mailbox address. Optional metadata is strictly advisory display data and grants zero permissions.",
 		InputSchema: objSchema(map[string]any{
 			"metadata":   metaProp(),
-			"clear_meta": boolProp(""),
+			"clear_meta": boolProp("Clear all advisory metadata attached to this session."),
 		}),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			meta, hasMeta, err := extractMeta(args["metadata"])
@@ -772,6 +775,14 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 			"refs":          map[string]any{"type": "array", "maxItems": 32, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 2048}, "description": "Optional opaque Claim Check reference URIs."},
 			"ttl":           strProp("Optional message TTL duration (e.g. 30m, 2h, 300).", map[string]any{"pattern": `^\d+[smhd]?$`}),
 			"record":        boolProp("Queue a record for external tracker mirroring."),
+			"key":           strProp("Optional ticket/issue key for the first-line machine header (requires state)."),
+			"state":         map[string]any{"type": "string", "enum": envelope.MachineStates, "description": "Optional machine-line status state (requires key)."},
+			"pr":            intProp("Optional pull request number for the machine header."),
+			"head":          strProp("Optional commit SHA (7 to 40 hex characters) for the machine header.", map[string]any{"pattern": "^[0-9a-fA-F]{7,40}$"}),
+			"asof":          strProp("Optional external comment id (digits) this update is as-of.", map[string]any{"pattern": "^[0-9]+$"}),
+			"re":            strProp("Optional external comment id (digits) this update responds to.", map[string]any{"pattern": "^[0-9]+$"}),
+			"jira":          strProp("Optional external tracker comment id (digits) for the machine header.", map[string]any{"pattern": "^[0-9]+$"}),
+			"turn":          strProp("Optional next-turn agent or side name (or none) for the machine header.", map[string]any{"pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}),
 		}, "to", "marker", "subject"),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			bc, err := openBus(ctx, env)
@@ -780,6 +791,22 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 			}
 			defer func() { _ = bc.Close() }()
 			ttl, err := bus.ParseTTLDuration(strVal(args["ttl"]))
+			if err != nil {
+				return nil, false, err
+			}
+			mlInput := map[string]any{}
+			for _, k := range []string{"key", "state", "pr", "head", "asof", "re", "jira", "turn"} {
+				if v, ok := args[k]; ok && v != nil {
+					mlInput[k] = v
+				}
+			}
+			ticketPat := envelope.MachineLineDefaultKeyPattern
+			if recCfg, _ := bc.Config.Raw["record"].(map[string]any); recCfg != nil {
+				if tp, ok := recCfg["ticket_pattern"].(string); ok && tp != "" {
+					ticketPat = tp
+				}
+			}
+			ml, err := envelope.MachineFields(mlInput, ticketPat)
 			if err != nil {
 				return nil, false, err
 			}
@@ -798,6 +825,7 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 				Record:         boolArg(args["record"]),
 				SubmissionID:   strVal(args["submission_id"]),
 				ProtocolFields: pf,
+				MachineFields:  ml,
 			})
 			if err != nil {
 				return nil, false, err
@@ -938,7 +966,7 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 				Offline: boolArg(args["offline"]),
 				Read:    boolArg(args["read"]),
 			})
-			return rep, rep.Exit != 0, nil
+			return rep, rep.Fail > 0, nil
 		},
 	})
 
@@ -1052,15 +1080,37 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 	})
 	reg.Register(ToolDef{
 		Name:        "room_invite",
-		Description: "Invite an agent to a room.",
-		InputSchema: objSchema(map[string]any{"room": strProp("Room name."), "agent": strProp("Agent id or session address to invite.")}, "room", "agent"),
+		Description: "Invite one or more agents to a room.",
+		InputSchema: objSchema(map[string]any{
+			"room":  strProp("Room name."),
+			"agent": strProp("Single agent id or session address to invite."),
+			"agents": map[string]any{
+				"type":        "array",
+				"minItems":    1,
+				"maxItems":    32,
+				"items":       map[string]any{"type": "string", "minLength": 1, "maxLength": 256},
+				"description": "One or more agent ids or session addresses to invite.",
+			},
+		}, "room"),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			var targets []string
+			if single := strings.TrimSpace(strVal(args["agent"])); single != "" {
+				targets = append(targets, single)
+			}
+			for _, ag := range strSliceFromAny(args["agents"]) {
+				if s := strings.TrimSpace(ag); s != "" && !slices.Contains(targets, s) {
+					targets = append(targets, s)
+				}
+			}
+			if len(targets) == 0 {
+				return nil, false, buserr.New("usage", "room_invite requires agent or agents")
+			}
 			bc, err := openBus(ctx, env)
 			if err != nil {
 				return nil, false, err
 			}
 			defer func() { _ = bc.Close() }()
-			res, err := bc.Router.Rooms.Invite(ctx, strVal(args["room"]), []string{strVal(args["agent"])})
+			res, err := bc.Router.Rooms.Invite(ctx, strVal(args["room"]), targets)
 			return res, false, err
 		},
 	})
@@ -1224,6 +1274,8 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 			return map[string]any{"extension": name, "paused": false}, false, nil
 		},
 	})
+
+	registerOperationalTools(reg, opts, openBus)
 }
 
 func formatResultText(res any) string {

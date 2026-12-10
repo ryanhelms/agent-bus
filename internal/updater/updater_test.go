@@ -203,7 +203,7 @@ func TestEmbeddedKeyParsesCleanlyAndAutoDisabledInCI(t *testing.T) {
 }
 
 func TestUpdaterFailClosedSignatureChecksumDrainSwapAndRollback(t *testing.T) {
-	nextVer := "2.1.0"
+	nextVer := "2.2.0"
 	goodArchive := buildFakeBinaryTarGz(t, nextVer, runtime.GOOS, true)
 	fix := startMockGitHubReleases(t, nextVer, goodArchive)
 	work, targetBin, env := setupUpdaterTestEnv(t, nextVer)
@@ -308,5 +308,86 @@ func TestUpdaterFailClosedSignatureChecksumDrainSwapAndRollback(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(targetBin); !strings.Contains(string(raw), nextVer) {
 		t.Fatalf("expected target binary swapped to %s, got %s", nextVer, string(raw))
+	}
+}
+
+func TestMCPUpdateCheckAndApply(t *testing.T) {
+	nextVer := "2.2.0"
+	goodArchive := buildFakeBinaryTarGz(t, nextVer, runtime.GOOS, true)
+	fix := startMockGitHubReleases(t, nextVer, goodArchive)
+	work, targetBin, env := setupUpdaterTestEnv(t, nextVer)
+
+	prevHook := mcpUpdaterOptionsHook
+	t.Cleanup(func() { mcpUpdaterOptionsHook = prevHook })
+	mcpUpdaterOptionsHook = func(o *Options) {
+		o.TargetBinary = targetBin
+		o.APIBaseURL = fix.server.URL
+		o.VerifyKeys = []ed25519.PublicKey{fix.pubKey}
+		o.HealthTimeout = 2 * time.Second
+	}
+
+	ctx := context.Background()
+
+	// 1. MCPUpdateCheck respects trusted user policy and caches via ETag.
+	rawChk1, err := MCPUpdateCheck(ctx, work, env, map[string]any{})
+	if err != nil {
+		t.Fatalf("MCPUpdateCheck #1 failed: %v", err)
+	}
+	chk1, ok := rawChk1.(*CheckResult)
+	if !ok || !chk1.UpdateAvailable || chk1.LatestVersion != nextVer || chk1.CurrentVersion != "2.1.0" || chk1.Policy != "notify" {
+		t.Fatalf("unexpected MCPUpdateCheck #1 result: %#v", rawChk1)
+	}
+
+	rawChk2, err := MCPUpdateCheck(ctx, work, env, nil)
+	if err != nil {
+		t.Fatalf("MCPUpdateCheck #2 failed: %v", err)
+	}
+	chk2 := rawChk2.(*CheckResult)
+	if !chk2.NotModified || !chk2.UpdateAvailable {
+		t.Fatalf("expected ETag 304 hit on MCPUpdateCheck #2, got %+v", chk2)
+	}
+
+	// 2. MCPUpdateApply with dry_run=true verifies Ed25519 + SHA-256 + preflight without mutating target binary.
+	rawDry, err := MCPUpdateApply(ctx, work, env, map[string]any{
+		"dry_run": true,
+		"force":   true,
+	})
+	if err != nil {
+		t.Fatalf("MCPUpdateApply(dry_run) failed: %v", err)
+	}
+	dryRes := rawDry.(*CheckResult)
+	if !dryRes.DryRun || dryRes.Applied || dryRes.StagedVersion != nextVer || dryRes.StagedPath == "" {
+		t.Fatalf("unexpected dry_run result: %+v", dryRes)
+	}
+	if raw, _ := os.ReadFile(targetBin); !strings.Contains(string(raw), "2.0.0") {
+		t.Fatalf("dry_run must not mutate target binary: %s", string(raw))
+	}
+
+	// 3. MCPUpdateApply fails closed on tampered signature.
+	fix.tamperSig.Store(true)
+	if _, err := MCPUpdateApply(ctx, work, env, map[string]any{"force": true}); !buserr.HasCode(err, "update_signature") {
+		t.Fatalf("expected update_signature error on tampered sig, got %v", err)
+	}
+	fix.tamperSig.Store(false)
+
+	// 4. MCPUpdateApply with force=true atomically applies verified release.
+	rawApply, err := MCPUpdateApply(ctx, work, env, map[string]any{"force": true})
+	if err != nil {
+		t.Fatalf("MCPUpdateApply failed: %v", err)
+	}
+	applyRes := rawApply.(*CheckResult)
+	if !applyRes.Applied || applyRes.RolledBack || applyRes.CurrentVersion != nextVer {
+		t.Fatalf("unexpected apply result: %+v", applyRes)
+	}
+	if raw, _ := os.ReadFile(targetBin); !strings.Contains(string(raw), nextVer) {
+		t.Fatalf("expected target binary swapped to %s, got %s", nextVer, string(raw))
+	}
+
+	// 5. Type validation on MCP args.
+	if _, err := MCPUpdateApply(ctx, work, env, map[string]any{"dry_run": "yes"}); !buserr.HasCode(err, "usage") {
+		t.Fatalf("expected usage error for non-boolean dry_run, got %v", err)
+	}
+	if _, err := MCPUpdateCheck(ctx, work, env, map[string]any{"force": "yes"}); !buserr.HasCode(err, "usage") {
+		t.Fatalf("expected usage error for non-boolean force, got %v", err)
 	}
 }

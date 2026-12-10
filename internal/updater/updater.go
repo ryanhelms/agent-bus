@@ -81,6 +81,7 @@ type CheckResult struct {
 	Manifest        *ReleaseManifest `json:"manifest,omitempty"`
 	StagedPath      string           `json:"staged_path,omitempty"`
 	StagedVersion   string           `json:"staged_version,omitempty"`
+	DryRun          bool             `json:"dry_run,omitempty"`
 	Applied         bool             `json:"applied,omitempty"`
 	RolledBack      bool             `json:"rolled_back,omitempty"`
 }
@@ -859,4 +860,107 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 	default:
 		return cli.ExitUsage, buserr.New("usage", "unknown update subcommand: "+sub)
 	}
+}
+
+var mcpUpdaterOptionsHook func(*Options)
+
+func copyEnv(env map[string]string) map[string]string {
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		out[k] = v
+	}
+	return out
+}
+
+func mcpArgString(args map[string]any, key string) (string, error) {
+	if args == nil {
+		return "", nil
+	}
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", buserr.New("usage", fmt.Sprintf("%s must be a string", key))
+	}
+	return strings.TrimSpace(s), nil
+}
+
+func mcpArgBool(args map[string]any, key string) (bool, error) {
+	if args == nil {
+		return false, nil
+	}
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return false, nil
+	}
+	b, ok := raw.(bool)
+	if !ok {
+		return false, buserr.New("usage", fmt.Sprintf("%s must be a boolean", key))
+	}
+	return b, nil
+}
+
+// MCPUpdateCheck queries GitHub Releases with ETag caching while respecting trusted user update policy.
+func MCPUpdateCheck(ctx context.Context, cwd string, env map[string]string, args map[string]any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	profile, err := mcpArgString(args, "profile")
+	if err != nil {
+		return nil, err
+	}
+	force, err := mcpArgBool(args, "force")
+	if err != nil {
+		return nil, err
+	}
+	opts := Options{
+		CWD:     cwd,
+		Env:     copyEnv(env),
+		Profile: profile,
+		Force:   force,
+	}
+	if mcpUpdaterOptionsHook != nil {
+		mcpUpdaterOptionsHook(&opts)
+	}
+	return Check(ctx, opts)
+}
+
+// MCPUpdateApply runs verified fail-closed update staging/apply (Ed25519 + SHA-256 + preflight + atomic swap + rollback).
+func MCPUpdateApply(ctx context.Context, cwd string, env map[string]string, args map[string]any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	profile, err := mcpArgString(args, "profile")
+	if err != nil {
+		return nil, err
+	}
+	force, err := mcpArgBool(args, "force")
+	if err != nil {
+		return nil, err
+	}
+	dryRun, err := mcpArgBool(args, "dry_run")
+	if err != nil {
+		return nil, err
+	}
+	stageOnly, err := mcpArgBool(args, "stage_only")
+	if err != nil {
+		return nil, err
+	}
+	opts := Options{
+		CWD:       cwd,
+		Env:       copyEnv(env),
+		Profile:   profile,
+		Force:     force,
+		StageOnly: dryRun || stageOnly,
+	}
+	if mcpUpdaterOptionsHook != nil {
+		mcpUpdaterOptionsHook(&opts)
+	}
+	res, err := Apply(ctx, opts)
+	if dryRun && res != nil {
+		res.DryRun = true
+	}
+	return res, err
 }
