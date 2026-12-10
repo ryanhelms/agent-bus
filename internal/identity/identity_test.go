@@ -211,3 +211,56 @@ func TestIdentityLifecycleSharedNameAskAndSigning(t *testing.T) {
 		t.Fatalf("expected old holder lease_held after takeover, got %v", err)
 	}
 }
+
+type countingDirectory struct {
+	Directory
+	listCalls int
+}
+
+func (c *countingDirectory) List(ctx context.Context, prefix string) (map[string]map[string]any, error) {
+	c.listCalls++
+	return c.Directory.List(ctx, prefix)
+}
+
+func TestEnsureIdentity_SingleDirectoryListAndImmediateLookup(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	_ = os.MkdirAll(work, 0o755)
+	dir := &countingDirectory{Directory: NewFileDirectory(filepath.Join(base, "dir"))}
+
+	sess, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "r1"), CWD: work, Host: "claude", Session: "perf-1", Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("EnsureIdentity failed: %v", err)
+	}
+	if dir.listCalls != 1 {
+		t.Fatalf("EnsureIdentity called Directory.List %d times, want 1 (avoid redundant WAN scan)", dir.listCalls)
+	}
+	found, err := sess.Lookup(sess.Address)
+	if err != nil || found == nil || found.ID != sess.ID {
+		t.Fatalf("expected immediate self Lookup(%q), got %+v err=%v", sess.Address, found, err)
+	}
+	// Rename must also perform a single List scan and update the indexed address cleanly.
+	oldAddr := sess.Address
+	dir.listCalls = 0
+	renamed, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "r1"), CWD: work, Host: "claude", Session: "perf-1",
+		Rename: "renamed-worker", Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("EnsureIdentity rename failed: %v", err)
+	}
+	if dir.listCalls != 1 {
+		t.Fatalf("EnsureIdentity rename called Directory.List %d times, want 1", dir.listCalls)
+	}
+	if got, err := renamed.Lookup(renamed.Address); err != nil || got == nil || got.ID != renamed.ID {
+		t.Fatalf("expected Lookup(%q) after rename, got %+v err=%v", renamed.Address, got, err)
+	}
+	if oldAddr != renamed.Address {
+		if stale, _ := renamed.Lookup(oldAddr); stale != nil && stale.ID == renamed.ID {
+			t.Fatalf("stale old address %q still mapped in s.rows after rename to %q", oldAddr, renamed.Address)
+		}
+	}
+}

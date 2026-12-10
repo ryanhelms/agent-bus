@@ -486,3 +486,80 @@ func TestRoomInviteForwardsRefsAndArchiveDeliversRoomArchived(t *testing.T) {
 		t.Fatalf("expected capped %d refs on INVITE, got %+v err=%v", envelope.MaxRefsCount, recBMax, err)
 	}
 }
+
+func TestRoomAndEnvelopeRefsSecretBlocking(t *testing.T) {
+	ctx := context.Background()
+	hub := adapters.NewFakeHub()
+	now := time.Date(2026, 12, 10, 21, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	dir := t.TempDir()
+	ad := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: "agent-a", Hub: hub})
+	a := New(Options{
+		RawConfig: map[string]any{
+			"rooms": map[string]any{"create_by": "*", "max_open": 10, "private_by_default": true},
+		},
+		Adapters: map[string]adapters.Adapter{"fake": ad},
+		Routes:   []string{"fake"},
+		Self:     "agent-a",
+		State:    state.NewFileState(filepath.Join(dir, "state"), clock),
+		Sink:     state.NewRecordSink(filepath.Join(dir, "records"), "", clock),
+		Now:      clock,
+	})
+
+	// Build secret-shaped values dynamically so repository hygiene checks stay clean.
+	ghTok := "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	credURL := "https://alice:" + "supersecretpass@example.com/org/repo"
+
+	// Room Create must block secrets in purpose, subject, and refs.
+	if _, err := a.Rooms.Create(ctx, adapters.CreateRoomInput{
+		Name:    "sec-purpose",
+		Purpose: "leaked " + ghTok,
+	}, nil); !buserr.HasCode(err, "secret_detected") {
+		t.Fatalf("Create with secret in purpose: want secret_detected, got %v", err)
+	}
+	subjSec := ghTok
+	if _, err := a.Rooms.Create(ctx, adapters.CreateRoomInput{
+		Name:    "sec-subject",
+		Subject: &subjSec,
+	}, nil); !buserr.HasCode(err, "secret_detected") {
+		t.Fatalf("Create with secret in subject: want secret_detected, got %v", err)
+	}
+	if _, err := a.Rooms.Create(ctx, adapters.CreateRoomInput{
+		Name: "sec-refs",
+		Refs: []string{credURL},
+	}, nil); !buserr.HasCode(err, "secret_detected") {
+		t.Fatalf("Create with secret in refs: want secret_detected, got %v", err)
+	}
+
+	// Clean room creation succeeds, then Update must block secrets in purpose, subject, and refs.
+	if _, err := a.Rooms.Create(ctx, adapters.CreateRoomInput{
+		Name:    "sec-clean",
+		Purpose: "normal discussion",
+	}, nil); err != nil {
+		t.Fatalf("clean Create failed: %v", err)
+	}
+	badPurpose := "updated " + ghTok
+	if _, err := a.Rooms.Update(ctx, adapters.UpdateRoomInput{
+		Name:    "sec-clean",
+		Purpose: &badPurpose,
+	}); !buserr.HasCode(err, "secret_detected") {
+		t.Fatalf("Update with secret in purpose: want secret_detected, got %v", err)
+	}
+	if _, err := a.Rooms.Update(ctx, adapters.UpdateRoomInput{
+		Name: "sec-clean",
+		Refs: []string{credURL},
+	}); !buserr.HasCode(err, "secret_detected") {
+		t.Fatalf("Update with secret in refs: want secret_detected, got %v", err)
+	}
+
+	// Outbound Send must block secrets smuggled in envelope refs[].
+	if _, err := a.Send(ctx, SendRequest{
+		To:      "agent-b",
+		Marker:  "PROGRESS",
+		Subject: "clean-subject",
+		Body:    "clean body",
+		Refs:    []string{credURL},
+	}); !buserr.HasCode(err, "secret_detected") {
+		t.Fatalf("Send with secret in refs: want secret_detected, got %v", err)
+	}
+}

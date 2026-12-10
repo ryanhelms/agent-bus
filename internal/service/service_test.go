@@ -388,6 +388,26 @@ func TestServiceStatusUnhealthyNoNil(t *testing.T) {
 	if code != cli.ExitOK || strings.Contains(staleOut, "<nil>") || !strings.Contains(staleOut, "service status=unhealthy os_service=running running=false healthy=false") {
 		t.Fatalf("unexpected stale PID status output: code=%d out=%q", code, staleOut)
 	}
+
+	// 5. Detached mode (os_service=unsupported) with stale PID must report effective_status=unhealthy and actionable last_error.
+	serviceStatusHooksOverride = &controlHooks{
+		statusFn:         func(opts Options) (string, error) { return "unsupported", nil },
+		readDescriptorFn: bus.ReadServiceDescriptor,
+	}
+	code, detJSON, errOut := runStatus("--json")
+	if code != cli.ExitOK {
+		t.Fatalf("detached stale PID service status failed: code=%d out=%q err=%q", code, detJSON, errOut)
+	}
+	var detDoc map[string]any
+	if err := json.Unmarshal([]byte(detJSON), &detDoc); err != nil {
+		t.Fatalf("parse detached stale json: %v (%s)", err, detJSON)
+	}
+	if detDoc["effective_status"] != "unhealthy" || detDoc["running"] != false || detDoc["healthy"] != false {
+		t.Fatalf("expected detached stale PID effective_status=unhealthy, got %+v", detDoc)
+	}
+	if le, _ := detDoc["last_error"].(string); !strings.Contains(le, "stale PID") {
+		t.Fatalf("expected detached stale PID last_error to mention stale PID, got %+v", detDoc)
+	}
 }
 
 func TestRecordsListReadsSharedNATSKVWithoutConfiguredAgent(t *testing.T) {
@@ -426,6 +446,13 @@ func TestRecordsListReadsSharedNATSKVWithoutConfiguredAgent(t *testing.T) {
 			},
 		}, &logBuf)
 	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-errCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
 
 	select {
 	case <-readyCh:

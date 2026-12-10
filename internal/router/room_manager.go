@@ -12,6 +12,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/adapters"
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	"github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
 	"github.com/ryanhelms/agent-bus/internal/state"
 )
 
@@ -103,6 +104,15 @@ func (rm *RoomManager) Create(ctx context.Context, in adapters.CreateRoomInput, 
 		return nil, errors.New("bad_room_refs", "refs must be a list of links with no whitespace")
 	}
 	in.Refs = cleanRefs
+
+	scanFields := map[string]any{"purpose": in.Purpose, "refs": cleanRefs}
+	if in.Subject != nil {
+		scanFields["subject"] = *in.Subject
+	}
+	if hits := secrets.ScanFields(scanFields); len(hits) > 0 {
+		rm.router.emit("room.secret_blocked", "router", map[string]any{"rule": hits[0].Rule, "field": hits[0].Field, "action": "create"})
+		return nil, errors.New("secret_detected", fmt.Sprintf("refused: the room %s looks like it contains a secret (%s). Nothing was created.", hits[0].Field, hits[0].Rule))
+	}
 
 	name := strings.ToLower(strings.TrimSpace(in.Name))
 	if name == "" && in.Subject != nil {
@@ -429,6 +439,22 @@ func (rm *RoomManager) Update(ctx context.Context, in adapters.UpdateRoomInput) 
 			return nil, errors.New("bad_room_refs", "refs must be a list of links with no whitespace")
 		}
 		in.Refs = cleanRefs
+	}
+	scanFields := map[string]any{}
+	if in.Purpose != nil {
+		scanFields["purpose"] = *in.Purpose
+	}
+	if in.Subject != nil {
+		scanFields["subject"] = *in.Subject
+	}
+	if in.Refs != nil {
+		scanFields["refs"] = in.Refs
+	}
+	if len(scanFields) > 0 {
+		if hits := secrets.ScanFields(scanFields); len(hits) > 0 {
+			rm.router.emit("room.secret_blocked", "router", map[string]any{"rule": hits[0].Rule, "field": hits[0].Field, "action": "update"})
+			return nil, errors.New("secret_detected", fmt.Sprintf("refused: the room %s looks like it contains a secret (%s). Nothing was updated.", hits[0].Field, hits[0].Rule))
+		}
 	}
 	c := rm.cfg()
 	ads := rm.roomAdapters(c)

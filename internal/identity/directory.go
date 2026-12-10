@@ -246,9 +246,10 @@ func (n *NatsDirectory) List(ctx context.Context, prefix string) (map[string]map
 	if err != nil {
 		return nil, errors.Wrap("identity_unavailable", "list identity keys", err)
 	}
-	out := make(map[string]map[string]any, len(keys))
-	for _, k := range keys {
-		if m, err := n.Read(ctx, k); err == nil && m != nil {
+	vals := state.FetchKVValues(ctx, n.rows, keys)
+	out := make(map[string]map[string]any, len(vals))
+	for k, v := range vals {
+		if m, ok := v.(map[string]any); ok && m != nil {
 			out[k] = m
 		}
 	}

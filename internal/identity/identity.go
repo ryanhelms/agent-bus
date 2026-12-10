@@ -320,7 +320,7 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 
 	writable := true
 	var outErr error
-	_, chErr := s.dir.Change(ctx, "sessions."+s.ID, func(cur map[string]any) (map[string]any, any, error) {
+	committed, chErr := s.dir.Change(ctx, "sessions."+s.ID, func(cur map[string]any) (map[string]any, any, error) {
 		if cur != nil {
 			var curRow DirRow
 			raw, _ := json.Marshal(cur)
@@ -377,12 +377,13 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 		if err != nil {
 			return nil, nil, err
 		}
-		return map[string]any{
+		row := map[string]any{
 			"cert":        s.cert,
 			"endorsement": s.endorse,
 			"data":        data,
 			"sig":         sig,
-		}, nil, nil
+		}
+		return row, row, nil
 	})
 	if chErr != nil {
 		return chErr
@@ -393,15 +394,33 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 	}
 	s.Writable = writable
 	if !writable {
+		s.mu.Lock()
+		s.rows = existingRows
+		s.mu.Unlock()
 		return nil
 	}
 
-	reloaded, err := loadVerifiedRows(ctx, s.dir)
-	if err != nil {
-		return err
+	// Merge the committed verified self row directly into existingRows to avoid
+	// a redundant full directory scan over remote NATS KV.
+	if rawRow, ok := committed.(map[string]any); ok && rawRow != nil {
+		verified, vErr := parseAndVerifyDirRow(rawRow)
+		if vErr != nil {
+			return vErr
+		}
+		if verified != nil {
+			for k, r := range existingRows {
+				if r != nil && r.Data.ID == s.ID {
+					delete(existingRows, k)
+				}
+			}
+			existingRows[verified.Data.ID] = verified
+			if verified.Data.Address != "" {
+				existingRows[verified.Data.Address] = verified
+			}
+		}
 	}
 	s.mu.Lock()
-	s.rows = reloaded
+	s.rows = existingRows
 	s.mu.Unlock()
 	return nil
 }

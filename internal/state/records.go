@@ -528,13 +528,10 @@ func (k *KVRecordSink) List(ctx context.Context, status ...string) ([]map[string
 	if len(status) > 0 {
 		want = status[0]
 	}
+	vals := FetchKVValues(ctx, k.rows, keys)
 	var out []map[string]any
 	for _, key := range keys {
-		v, err := k.rows.Value(ctx, key)
-		if err != nil {
-			continue
-		}
-		if m, ok := v.(map[string]any); ok {
+		if m, ok := vals[key].(map[string]any); ok {
 			if want == "" || m["state"] == want {
 				out = append(out, m)
 			}
@@ -551,12 +548,11 @@ func (k *KVRecordSink) Claim(ctx context.Context, limit ...int) ([]map[string]an
 	if err != nil {
 		return nil, err
 	}
-	all := make([]map[string]any, 0, len(keys))
+	vals := FetchKVValues(ctx, k.rows, keys)
+	all := make([]map[string]any, 0, len(vals))
 	for _, key := range keys {
-		if v, err := k.rows.Value(ctx, key); err == nil {
-			if m, ok := v.(map[string]any); ok {
-				all = append(all, m)
-			}
+		if m, ok := vals[key].(map[string]any); ok {
+			all = append(all, m)
 		}
 	}
 	sort.Slice(all, func(i, j int) bool {

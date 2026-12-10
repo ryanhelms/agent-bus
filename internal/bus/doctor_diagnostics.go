@@ -1237,6 +1237,18 @@ func ReadOnboardingDescriptor(root string) map[string]any {
 	return redacted
 }
 
+func isLinuxProcStatDead(stat string) bool {
+	idx := strings.LastIndexByte(stat, ')')
+	if idx < 0 || idx+1 >= len(stat) {
+		return false
+	}
+	rest := strings.TrimSpace(stat[idx+1:])
+	if len(rest) == 0 {
+		return false
+	}
+	return rest[0] == 'Z' || rest[0] == 'X' || rest[0] == 'x'
+}
+
 func defaultIsPIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -1249,10 +1261,22 @@ func defaultIsPIDAlive(pid int) bool {
 		return false
 	}
 	err = proc.Signal(syscall.Signal(0))
-	if err == nil || stderrors.Is(err, syscall.EPERM) {
-		return true
+	if err != nil && !stderrors.Is(err, syscall.EPERM) {
+		return false
 	}
-	return false
+	if runtime.GOOS == "linux" {
+		raw, rErr := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if rErr != nil {
+			if os.IsNotExist(rErr) {
+				return false
+			}
+			return true
+		}
+		if isLinuxProcStatDead(string(raw)) {
+			return false
+		}
+	}
+	return true
 }
 
 func missingAdapterCredEnvs(cfg *config.Config, ad adapters.Adapter, adapterName string, env map[string]string) []string {

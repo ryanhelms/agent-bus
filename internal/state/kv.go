@@ -27,6 +27,54 @@ type KVRows interface {
 	Leased(ctx context.Context, key string, fn func() (any, error)) (any, error)
 }
 
+const kvFetchConcurrency = 16
+
+// FetchKVValues reads multiple keys from KVRows using bounded concurrency over
+// the shared connection so remote NATS JetStream scans avoid N sequential WAN RTTs
+// without requiring consumer creation grants.
+func FetchKVValues(ctx context.Context, rows KVRows, keys []string) map[string]any {
+	out := make(map[string]any, len(keys))
+	if len(keys) == 0 || rows == nil {
+		return out
+	}
+	if len(keys) == 1 {
+		if v, err := rows.Value(ctx, keys[0]); err == nil && v != nil {
+			out[keys[0]] = v
+		}
+		return out
+	}
+	workers := kvFetchConcurrency
+	if len(keys) < workers {
+		workers = len(keys)
+	}
+	jobs := make(chan string, len(keys))
+	for _, k := range keys {
+		jobs <- k
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for k := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if v, err := rows.Value(ctx, k); err == nil && v != nil {
+					mu.Lock()
+					out[k] = v
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
 type memKVItem struct {
 	raw []byte
 	rev uint64
@@ -459,13 +507,11 @@ func (k *KVState) PendingAcks(ctx context.Context, agent string) ([]map[string]a
 	if err != nil {
 		return nil, err
 	}
-	out := make([]map[string]any, 0, len(keys))
+	vals := FetchKVValues(ctx, k.rows, keys)
+	out := make([]map[string]any, 0, len(vals))
 	for _, key := range keys {
-		v, err := k.rows.Value(ctx, key)
-		if err == nil {
-			if m, ok := v.(map[string]any); ok {
-				out = append(out, m)
-			}
+		if m, ok := vals[key].(map[string]any); ok {
+			out = append(out, m)
 		}
 	}
 	return out, nil
@@ -512,14 +558,14 @@ func (k *KVState) PausedList(ctx context.Context) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]string, len(keys))
+	vals := FetchKVValues(ctx, k.rows, keys)
+	out := make(map[string]string, len(vals))
 	for _, key := range keys {
 		name := strings.TrimPrefix(key, "pause.")
 		if name == "all" {
 			name = "ALL"
 		}
-		v, _ := k.rows.Value(ctx, key)
-		out[name] = fmt.Sprint(v)
+		out[name] = fmt.Sprint(vals[key])
 	}
 	return out, nil
 }
@@ -573,14 +619,12 @@ func (k *KVState) ListRooms(ctx context.Context, stateFilter ...string) ([]map[s
 	if len(stateFilter) > 0 {
 		want = stateFilter[0]
 	}
+	vals := FetchKVValues(ctx, k.rows, keys)
 	var out []map[string]any
 	for _, key := range keys {
-		v, err := k.rows.Value(ctx, key)
-		if err == nil {
-			if m, ok := v.(map[string]any); ok {
-				if want == "" || m["state"] == want {
-					out = append(out, m)
-				}
+		if m, ok := vals[key].(map[string]any); ok {
+			if want == "" || m["state"] == want {
+				out = append(out, m)
 			}
 		}
 	}
@@ -662,12 +706,11 @@ func (o *KVOutbox) List(ctx context.Context) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	vals := FetchKVValues(ctx, o.kv.rows, keys)
 	var out []map[string]any
 	for _, k := range keys {
-		if v, err := o.kv.rows.Value(ctx, k); err == nil {
-			if m, ok := v.(map[string]any); ok {
-				out = append(out, m)
-			}
+		if m, ok := vals[k].(map[string]any); ok {
+			out = append(out, m)
 		}
 	}
 	return out, nil

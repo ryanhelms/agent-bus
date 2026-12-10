@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { detectState } from "../scripts/detect-state.mjs";
 
 const execFileAsync = promisify(execFile);
-const PROBE_TIMEOUT_MS = 2000;
+const PROBE_TIMEOUT_MS = 5000;
 const antigravityMode = process.argv.includes("--antigravity");
 
 function finish(message = "") {
