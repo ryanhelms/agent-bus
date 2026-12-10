@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -362,5 +363,91 @@ func TestCLIOperatorLifecycleAttributionPresenceAndViewers(t *testing.T) {
 	code, out, errOut = runCLITest(t, repo, envAgent, "", "room", "viewers", "ops-room", "--json")
 	if code != ExitOK || strings.TrimSpace(out) != "[]" {
 		t.Fatalf("expected empty room viewers after clear-viewing, code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestCLIBoolFlagSetCoversAllBoolFlagsWithoutStringClashes(t *testing.T) {
+	// 1. Regression checks for --active, --clear-wire, and --markdown value parsing.
+	pos, flags, err := parseCLIArgs([]string{"identity", "list", "--active", "--json"})
+	if err != nil {
+		t.Fatalf("parse identity list --active --json: %v", err)
+	}
+	if len(pos) != 2 || !flags.Bool("active") || !flags.Bool("json") {
+		t.Fatalf("expected --active and --json parsed as booleans, pos=%v bools=%v values=%v", pos, flags.Bools, flags.Values)
+	}
+
+	pos, flags, err = parseCLIArgs([]string{"protocol", "switch", "--clear-wire", "--json"})
+	if err != nil {
+		t.Fatalf("parse protocol switch --clear-wire --json: %v", err)
+	}
+	if len(pos) != 2 || !flags.Bool("clear-wire") || !flags.Bool("json") {
+		t.Fatalf("expected --clear-wire and --json parsed as booleans, pos=%v bools=%v values=%v", pos, flags.Bools, flags.Values)
+	}
+
+	pos, flags, err = parseCLIArgs([]string{"protocol", "compile", "--markdown", "spec.md", "--title", "Spec", "--json"})
+	if err != nil {
+		t.Fatalf("parse protocol compile --markdown: %v", err)
+	}
+	if len(pos) != 2 || flags.Str("markdown") != "spec.md" || flags.Str("title") != "Spec" || !flags.Bool("json") {
+		t.Fatalf("expected --markdown to take string value spec.md, pos=%v bools=%v values=%v", pos, flags.Bools, flags.Values)
+	}
+
+	// 2. End-to-end CLI identity list --active --json returns valid JSON array.
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "state")
+	repo := filepath.Join(tmp, "repo")
+	home := filepath.Join(tmp, "home")
+	_ = os.MkdirAll(repo, 0o755)
+	_ = os.MkdirAll(home, 0o755)
+	cfgPath := filepath.Join(home, ".config", "agent-bus", "config.json")
+	_ = os.MkdirAll(filepath.Dir(cfgPath), 0o700)
+	_ = os.WriteFile(cfgPath, []byte(fmt.Sprintf(`{"root":%q,"routes":["local"],"adapters":{"local":{"dir":%q}}}`, root, filepath.Join(root, "local"))), 0o600)
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"AGENT_BUS_AGENT": "flag-tester",
+	}
+	code, _, errOut := runCLITest(t, repo, env, "", "identity", "ensure", "--json")
+	if code != ExitOK {
+		t.Fatalf("identity ensure failed: %s", errOut)
+	}
+	code, out, errOut := runCLITest(t, repo, env, "", "identity", "list", "--active", "--json")
+	if code != ExitOK {
+		t.Fatalf("identity list --active --json failed code=%d err=%s", code, errOut)
+	}
+	var listed []map[string]any
+	if err := json.Unmarshal([]byte(out), &listed); err != nil || len(listed) != 1 || listed[0]["lease_active"] != true {
+		t.Fatalf("expected valid JSON array with 1 active session, got: %s (err=%v)", out, err)
+	}
+
+	// 3. Static invariant: every flags.Bool("x") across CLI/service/updater must be in boolFlagSet,
+	//    and no value flag (Str/Strs/CSV/PositiveInt/NonnegInt/PositiveFloat) may be in boolFlagSet.
+	repoRoot := repoRootDir(t)
+	boolCallRe := regexp.MustCompile(`flags\.Bool\("([^"]+)"\)`)
+	valCallRe := regexp.MustCompile(`flags\.(?:Str|Strs|CSV|PositiveInt|NonnegInt|PositiveFloat)\("([^"]+)"\)`)
+	for _, relDir := range []string{"internal/cli", "internal/service", "internal/updater"} {
+		entries, err := os.ReadDir(filepath.Join(repoRoot, relDir))
+		if err != nil {
+			t.Fatalf("readdir %s: %v", relDir, err)
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(repoRoot, relDir, ent.Name()))
+			if err != nil {
+				t.Fatalf("read %s/%s: %v", relDir, ent.Name(), err)
+			}
+			for _, m := range boolCallRe.FindAllStringSubmatch(string(raw), -1) {
+				if !boolFlagSet[m[1]] {
+					t.Errorf("%s/%s uses flags.Bool(%q) which is missing from boolFlagSet", relDir, ent.Name(), m[1])
+				}
+			}
+			for _, m := range valCallRe.FindAllStringSubmatch(string(raw), -1) {
+				if boolFlagSet[m[1]] {
+					t.Errorf("%s/%s uses value flag %q which is mistakenly registered in boolFlagSet", relDir, ent.Name(), m[1])
+				}
+			}
+		}
 	}
 }
