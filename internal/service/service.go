@@ -49,6 +49,7 @@ type Options struct {
 	Port         int // 0 => default 4222, <0 => ephemeral free port
 	Namespace    string
 	TLSDir       string
+	CAFile       string
 	NoTLS        bool
 	Agent        string
 	WriteProfile bool
@@ -845,6 +846,7 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 		Port:         port,
 		Namespace:    flags.Str("namespace"),
 		TLSDir:       flags.Str("tls-dir"),
+		CAFile:       flags.Str("ca-file"),
 		NoTLS:        flags.Bool("no-tls"),
 		Agent:        flags.Str("agent"),
 		WriteProfile: flags.Bool("write-profile"),
@@ -981,7 +983,7 @@ func CLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags cli.P
 				_, _ = WriteTrustedProfile(opts, fmt.Sprintf("tls://%s:%d", dh, p), b.CAFile)
 			} else if opts.ExternalNATS != "" {
 				first := strings.TrimSpace(strings.Split(opts.ExternalNATS, ",")[0])
-				_, _ = WriteTrustedProfile(opts, first, "")
+				_, _ = WriteTrustedProfile(opts, first, opts.CAFile)
 			}
 		}
 		if err := kservice.Control(svc, sub); err != nil {

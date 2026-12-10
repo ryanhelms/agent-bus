@@ -250,6 +250,7 @@ func TestSetupExplicitExternalMode(t *testing.T) {
 			Root:         root,
 			Profile:      "team",
 			ExternalNATS: "tls://broker.example.test:4222",
+			CAFile:       "/etc/certs/ca.pem",
 		},
 		Mode: "external",
 		VerifyBusFn: func(ctx context.Context, opts Options, mode string) (string, []string, error) {
@@ -264,5 +265,9 @@ func TestSetupExplicitExternalMode(t *testing.T) {
 	}
 	if !strings.HasSuffix(res.ConfigPath, filepath.Join("profiles", "team.json")) {
 		t.Fatalf("expected team profile path, got %q", res.ConfigPath)
+	}
+	cfgRaw, err := os.ReadFile(res.ConfigPath)
+	if err != nil || !strings.Contains(string(cfgRaw), "/etc/certs/ca.pem") {
+		t.Fatalf("expected ca_file in external profile config, got: %s (err=%v)", string(cfgRaw), err)
 	}
 }

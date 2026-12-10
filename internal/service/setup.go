@@ -532,7 +532,11 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 		}
 		first := strings.TrimSpace(strings.Split(ext, ",")[0])
 		natsURL = first
-		writtenPath, err := WriteTrustedProfile(opts.Service, first, "")
+		caFile := strings.TrimSpace(opts.Service.CAFile)
+		if caFile == "" {
+			caFile = strings.TrimSpace(opts.Service.Env["AGENT_BUS_CA_FILE"])
+		}
+		writtenPath, err := WriteTrustedProfile(opts.Service, first, caFile)
 		if err != nil {
 			return nil, err
 		}
@@ -651,6 +655,7 @@ func SetupCLIHandler(ctx context.Context, rt *cli.Runtime, args []string, flags 
 			Port:         port,
 			Namespace:    flags.Str("namespace"),
 			TLSDir:       flags.Str("tls-dir"),
+			CAFile:       flags.Str("ca-file"),
 			NoTLS:        flags.Bool("no-tls"),
 			Agent:        flags.Str("agent"),
 		},
