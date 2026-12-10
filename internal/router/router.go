@@ -289,7 +289,7 @@ func (r *Router) buildOutboundPipeline() *interceptors.Pipeline {
 		},
 		"core_secret_scan": func(ctx context.Context, st map[string]any, next interceptors.Next) (map[string]any, error) {
 			env := st["envelope"].(*envelope.Envelope)
-			if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body}); len(hits) > 0 {
+			if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body, "refs": env.Refs}); len(hits) > 0 {
 				r.emit("message.secret_blocked", "router", map[string]any{"rule": hits[0].Rule, "id": env.ID})
 				return nil, errors.New("secret_detected", "message blocked: secret pattern "+hits[0].Rule)
 			}
@@ -316,7 +316,7 @@ func (r *Router) buildInboundPipeline() *interceptors.Pipeline {
 			if msg.Envelope == nil || envelope.Validate(msg.Envelope) != nil {
 				return map[string]any{"rejected": true, "reason": "invalid_envelope"}, nil
 			}
-			if hits := secrets.ScanFields(map[string]any{"subject": msg.Envelope.Subject, "body": msg.Envelope.Body}); len(hits) > 0 {
+			if hits := secrets.ScanFields(map[string]any{"subject": msg.Envelope.Subject, "body": msg.Envelope.Body, "refs": msg.Envelope.Refs}); len(hits) > 0 {
 				return map[string]any{"rejected": true, "reason": "secret_detected"}, nil
 			}
 			if msg.Envelope.To != r.Self && msg.Envelope.Room == nil {

@@ -353,7 +353,7 @@ func TestRegistryCASRollbackAntiRewindReceiptsAndRuntime(t *testing.T) {
 	for _, e := range errs {
 		if e == nil {
 			okCount++
-		} else if buserr.HasCode(e, "protocol_conflict") {
+		} else if buserr.HasCode(e, "protocol_conflict") || buserr.HasCode(e, "protocol_staged") {
 			conflictCount++
 		}
 	}

@@ -1281,10 +1281,12 @@ var (
 
 func inspectServiceStatus(opts Options, hooks controlHooks) map[string]any {
 	desc := cloneDescriptorMap(hooks.readDescriptorFn(opts.Root))
+	stalePID := 0
 	if pid := descriptorPID(desc); pid > 0 && !isPIDAlive(pid) {
 		desc["running"] = false
 		desc["healthy"] = false
 		desc["stale_pid"] = pid
+		stalePID = pid
 	}
 	osStatus := "unsupported"
 	if st, sErr := hooks.statusFn(opts); sErr == nil && st != "" {
@@ -1310,7 +1312,14 @@ func inspectServiceStatus(opts Options, hooks controlHooks) map[string]any {
 		if strOrNone(desc["last_error"]) == "none" {
 			if logErr := lastErrorFromServiceLog(filepath.Join(opts.Root, "logs", "service.log")); logErr != "" {
 				desc["last_error"] = logErr
+			} else if stalePID > 0 {
+				desc["last_error"] = fmt.Sprintf("stale PID %d is not alive", stalePID)
 			}
+		}
+	case stalePID > 0:
+		effectiveStatus = "unhealthy"
+		if strOrNone(desc["last_error"]) == "none" {
+			desc["last_error"] = fmt.Sprintf("stale PID %d is not alive", stalePID)
 		}
 	case running && !healthy:
 		effectiveStatus = "unhealthy"

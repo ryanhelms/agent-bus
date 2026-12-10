@@ -167,3 +167,41 @@ func TestKVStateIdentityAndOutbox(t *testing.T) {
 		t.Fatalf("expected submission_conflict on KVOutbox, got %v", err)
 	}
 }
+
+type slowValueRows struct {
+	KVRows
+	delay time.Duration
+}
+
+func (s *slowValueRows) Value(ctx context.Context, key string) (any, error) {
+	select {
+	case <-time.After(s.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return s.KVRows.Value(ctx, key)
+}
+
+func TestFetchKVValuesBoundedConcurrency(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryKVRows()
+	keys := make([]string, 32)
+	for i := range keys {
+		k := "items." + string(rune('a'+(i%26))) + "-" + time.Duration(i).String()
+		keys[i] = k
+		if err := mem.Set(ctx, k, map[string]any{"i": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 32 keys * 15ms would take >=480ms sequentially; with concurrency=16 it finishes in ~30-60ms.
+	slow := &slowValueRows{KVRows: mem, delay: 15 * time.Millisecond}
+	start := time.Now()
+	got := FetchKVValues(ctx, slow, keys)
+	elapsed := time.Since(start)
+	if len(got) != len(keys) {
+		t.Fatalf("FetchKVValues returned %d entries, want %d", len(got), len(keys))
+	}
+	if elapsed >= 300*time.Millisecond {
+		t.Fatalf("FetchKVValues took %v for 32 keys (expected bounded concurrent speedup)", elapsed)
+	}
+}
