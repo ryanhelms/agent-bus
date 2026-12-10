@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import react from '@vitejs/plugin-react';
+import { pluginDocs } from '@ryanhelms/docs/vite';
 import { defineConfig } from 'vitest/config';
 import { resolveVersionMeta } from './scripts/resolve-version.mjs';
 
@@ -23,17 +24,20 @@ function pluginVersionArtifactPlugin() {
         `${JSON.stringify(versionMeta, null, 2)}\n`,
         'utf8',
       );
-      const indexHtml = path.join(distDir, 'index.html');
-      const notFoundHtml = path.join(distDir, '404.html');
-      if (fs.existsSync(indexHtml) && !fs.existsSync(notFoundHtml)) {
-        fs.copyFileSync(indexHtml, notFoundHtml);
-      }
     },
   };
 }
 
 export default defineConfig({
-  plugins: [react(), pluginVersionArtifactPlugin()],
+  plugins: [
+    react(),
+    pluginDocs({
+      siteDir: import.meta.dirname,
+      pluginName: versionMeta.name,
+      version: versionMeta.tag,
+    }),
+    pluginVersionArtifactPlugin(),
+  ],
   define: {
     __PLUGIN_META__: JSON.stringify(versionMeta),
   },

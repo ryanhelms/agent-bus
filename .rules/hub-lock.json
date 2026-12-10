@@ -2,12 +2,16 @@
   "version": 1,
   "hub": "plugin-rulebook-hub",
   "remote": "https://github.com/ryanhelms/plugin-rulebook-hub.git",
-  "commit": "3104e23035fd8cb45efec13614144e4d53763721",
-  "pulledAt": "2026-12-10T20:09:13.555Z",
+  "commit": "b077660ddf6c65b433b315b3c5d0a4b74d016260",
+  "pulledAt": "2026-12-10T21:12:37.343Z",
   "files": {
     "hub/plugin-rulebook-hub/global/core.md": {
       "source": "rules/global/core.md",
       "sha256": "656bbaac8de60e7bdb1d2068a36e4cc29632780f55a7e7a22a15b0d6585549e9"
+    },
+    "hub/plugin-rulebook-hub/global/documentation-standard.md": {
+      "source": "rules/global/documentation-standard.md",
+      "sha256": "204e16eab9907bf323f80875a7dcb0bed6b3ef459bf0496d91311a2e820b3ff9"
     },
     "hub/plugin-rulebook-hub/global/security-no-secrets.md": {
       "source": "rules/global/security-no-secrets.md",
@@ -15,7 +19,7 @@
     },
     "hub/plugin-rulebook-hub/stacks/helms-console-ui.md": {
       "source": "rules/stacks/helms-console-ui.md",
-      "sha256": "c0684420bcd90c09f67e997aa30ff74d4fe47e6d9b72f1e89a74b5b1832dfb10"
+      "sha256": "c0299fea9017d2f4e3f03e63c4d4958043b125afc1cabc142b2a3b10478d70a8"
     },
     "hub/plugin-rulebook-hub/stacks/plugin-authoring.md": {
       "source": "rules/stacks/plugin-authoring.md",
@@ -23,7 +27,7 @@
     },
     "hub/plugin-rulebook-hub/stacks/react-vite-plugin-site.md": {
       "source": "rules/stacks/react-vite-plugin-site.md",
-      "sha256": "f1badc1c589bfc181a04c61d8f73bea1c7ed1f2e7f1fdde300e2b4c6ae55c0fc"
+      "sha256": "5b5763131d7ef4b00bf2d4e760530145bf4ef1d3daea4a003a3941733f733ccb"
     },
     "hub/plugin-rulebook-hub/workflows/cloudflare-static-deploy.md": {
       "source": "rules/workflows/cloudflare-static-deploy.md",
@@ -36,6 +40,10 @@
     "hub/plugin-rulebook-hub/workflows/marketplace-vendoring.md": {
       "source": "rules/workflows/marketplace-vendoring.md",
       "sha256": "b2e7fe04a71f693c75ab9d1b2a1d7de825226a890e4d1cd432cfc6e51115e5a5"
+    },
+    "hub/plugin-rulebook-hub/workflows/okf-documentation.md": {
+      "source": "rules/workflows/okf-documentation.md",
+      "sha256": "3b07a18b8575d06955eecc82ceea8bf71a8cecbe12d7d2173deaa69602b1ed49"
     },
     "hub/plugin-rulebook-hub/workflows/release-and-versioning.md": {
       "source": "rules/workflows/release-and-versioning.md",

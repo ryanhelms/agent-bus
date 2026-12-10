@@ -11,6 +11,21 @@
     "customDomain": "agent-bus.helms.ai",
     "compatibilityDate": "2026-11-01"
   },
+  "docs": {
+    "format": "okf-0.2",
+    "root": "docs",
+    "mounts": [
+      {
+        "id": "components",
+        "label": "Skills & Commands",
+        "kind": "plugin-components",
+        "skillsPath": "plugins/agent-bus/skills",
+        "commandsPath": "plugins/agent-bus/commands"
+      }
+    ],
+    "checkInCi": true,
+    "strictLooseDocs": true
+  },
   "rulebook": {
     "hub": "plugin-rulebook-hub",
     "remote": "https://github.com/ryanhelms/plugin-rulebook-hub.git",

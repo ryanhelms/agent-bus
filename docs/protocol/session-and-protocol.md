@@ -1,3 +1,15 @@
+---
+type: Specification
+title: Session Names & Shared Protocol
+description: Harness session auto-detection, collision policies, peer discovery, signed protocol bundles, wiki compile/export, and zero-restart route switching.
+status: stable
+tags: [protocol, identity, sessions, signing, routes]
+generated:
+  by: plugin-forge/0.4.0
+  at: "2026-12-10T21:20:00Z"
+stale_after: "2027-06-10T00:00:00Z"
+---
+
 # Session names and the shared protocol
 
 Run `agent-bus status --json` or `agent-bus identity ensure` to see the current session address, repository slug and mailbox. At startup, Agent Bus normalizes a title supplied by the host. “Design Review” becomes `design-review`. When the host supplies no title, it uses the repository name and harness. A Codex session started outside Git in a folder named `Brand Sketches` gets the base name `brand-sketches-codex`. The full address appends a short identifier to that base, for example `brand-sketches-codex-a3f92bd081`. A restored session keeps its established address.
@@ -189,7 +201,7 @@ The default registry stores signed history in the local Agent Bus state director
 }
 ```
 
-Set `protocol.signing_key_file` on the publishing account. The registry, mailbox and transport can use independent settings. A shared deployment also needs a shared identity directory, with each enrolled principal's trusted public device fingerprints under `registry.agents.<name>.identity_devices`. The storage guide covers provisioning, filesystem permissions and broker grants. [Protocol storage](PROTOCOL-STORAGE.md)
+Set `protocol.signing_key_file` on the publishing account. The registry, mailbox and transport can use independent settings. A shared deployment also needs a shared identity directory, with each enrolled principal's trusted public device fingerprints under `registry.agents.<name>.identity_devices`. The storage guide covers provisioning, filesystem permissions and broker grants. [Protocol storage](storage-and-permissions.md)
 
 ## Reload and delivery
 

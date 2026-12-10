@@ -1,3 +1,15 @@
+---
+type: Playbook
+title: Shared Protocol Storage
+description: Provisioning a shared POSIX filesystem protocol registry and scoped NATS JetStream KV bucket permissions for signed team protocols.
+status: stable
+tags: [protocol, storage, permissions, posix, jetstream]
+generated:
+  by: plugin-forge/0.4.0
+  at: "2026-12-10T21:20:00Z"
+stale_after: "2027-06-10T00:00:00Z"
+---
+
 # Shared protocol storage
 
 Agent Bus keeps its default filesystem registry and publisher signing key private to the account that owns the installation. A shared filesystem registry uses separate directories for version history, staged publications, and session receipts. It requires a POSIX filesystem with atomic hard links within each directory. Each device keeps its own private Agent Bus root for identity keys, verified checkpoints and pending receipts.
@@ -28,3 +40,5 @@ A session that reaches a registry before its receipt directory is provisioned ke
 Use a dedicated protocol KV bucket in the trusted user configuration. Provision it with an administrator credential and set `provision: false` on ordinary clients. A reader needs bucket-specific stream info and direct/message-get permissions and its own reply inbox prefix. Receiving immediate activation notifications also requires subscribe permission to `$KV.<bucket>.versions.*`. Polling reconciles missed notifications. Grant the session publish permission on `$KV.<bucket>.receipts.<session-address-sha256>.*`.
 
 Reserve publish permission on `$KV.<bucket>.stages.*` and `$KV.<bucket>.versions.*` for the operator with the configured Ed25519 signing key. A publisher using managed NATS messaging needs read and append access to each configured messaging authority journal for the activation barrier. Untrusted sessions do not need stream-management or consumer-creation privileges to read the registry. [JetStream key-value storage](https://docs.nats.io/nats-concepts/jetstream/key-value-store)
+
+See also [Session Names & Shared Protocol](session-and-protocol.md) and [NATS JetStream Backbone](../backbone/nats-jetstream.md).

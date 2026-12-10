@@ -3,6 +3,7 @@ export interface ValidateDeployOptions {
   allowTemplate?: boolean;
   checkSecrets?: boolean;
   skipRulebook?: boolean;
+  skipDocs?: boolean;
 }
 
 export interface ValidateDeployResult {
@@ -31,3 +32,4 @@ export declare function extractRepoSlug(repoUrlOrRemote: string): string;
 export declare function resolveRepoSlug(repoRoot: string, deployCfg?: Record<string, unknown>): string;
 export declare function parseDependabotSecretRefs(dependabotPath: string): string[];
 export declare function validateDeployConfig(options?: ValidateDeployOptions): ValidateDeployResult;
+export declare function validateDeployConfigAsync(options?: ValidateDeployOptions): Promise<ValidateDeployResult>;

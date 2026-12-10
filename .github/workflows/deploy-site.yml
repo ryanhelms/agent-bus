@@ -35,7 +35,22 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Validate local deployment configuration
+      - name: Install website dependencies
+        working-directory: ${{ env.SITE_PATH }}
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund || {
+              echo "::error::npm ci failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
+              exit 1
+            }
+          else
+            npm install --no-audit --no-fund || {
+              echo "::error::npm install failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
+              exit 1
+            }
+          fi
+
+      - name: Validate local deployment configuration and OKF documentation
         run: |
           if [ "$GITHUB_REPOSITORY" = "ryanhelms/plugin-site-template" ]; then
             node site/scripts/validate-deploy-config.mjs --site-dir site --allow-template
@@ -78,21 +93,6 @@ jobs:
           console.log(`built_at=${builtAt}`);
           EOF
 
-      - name: Install website dependencies
-        working-directory: ${{ env.SITE_PATH }}
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund || {
-              echo "::error::npm ci failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
-              exit 1
-            }
-          else
-            npm install --no-audit --no-fund || {
-              echo "::error::npm install failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
-              exit 1
-            }
-          fi
-
       - name: Typecheck, test, and build static website
         working-directory: ${{ env.SITE_PATH }}
         env:
@@ -106,7 +106,7 @@ jobs:
           npm test
           npm run build
 
-      - name: Verify built dist/version.json
+      - name: Verify built dist/version.json and OKF docs endpoints
         working-directory: ${{ env.SITE_PATH }}
         env:
           EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
@@ -118,7 +118,14 @@ jobs:
               console.error(`version.json mismatch: got ${v.version}, expected ${process.env.EXPECTED_VERSION}`);
               process.exit(1);
             }
-            console.log("Verified dist/version.json:", v);
+            for (const f of ["dist/docs.json", "dist/docs-index.json", "dist/llms.txt", "dist/llms-full.txt"]) {
+              if (!fs.existsSync(f)) {
+                console.error(`Missing required docs artifact: ${f}`);
+                process.exit(1);
+              }
+            }
+            const docs = JSON.parse(fs.readFileSync("dist/docs.json", "utf8"));
+            console.log("Verified dist/version.json & OKF docs:", { version: v.version, concepts: docs.conceptCount, bundles: docs.bundles.length });
           '
 
       - name: Verify Cloudflare deployment secrets on main

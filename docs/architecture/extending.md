@@ -1,3 +1,15 @@
+---
+type: Guide
+title: Extending Agent Bus
+description: Three-tier pluggability model covering BackboneExtension, out-of-process NDJSON JSON-RPC sidecars, HMAC-signed webhooks, InterceptorPipeline, and custom adapters.
+status: stable
+tags: [extending, plugins, webhooks, subprocess, interceptors]
+generated:
+  by: plugin-forge/0.4.0
+  at: "2026-12-10T21:20:00Z"
+stale_after: "2027-06-10T00:00:00Z"
+---
+
 # Extending `agent-bus`
 
 This guide covers every supported extension seam in `agent-bus`—from in-process `BackboneExtension` implementations and signed outbound webhooks to language-agnostic out-of-process sidecars, composable interceptors, custom transport adapters, and protocol sources.
@@ -437,3 +449,5 @@ const source = checkProtocolSource(new MarkdownProtocolSource());
 ```
 
 Verify custom sources with `checkProtocolSource()` and the protocol source conformance helpers in `test/helpers/protocol-conformance.mjs`.
+
+See also [Go v2 Runtime Architecture](go-runtime-rfc.md) and [NATS JetStream Backbone](../backbone/nats-jetstream.md).

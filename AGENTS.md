@@ -110,6 +110,17 @@ Keep `always` rules concise (under 200 lines / 24 KB total across `AGENTS.md`). 
   - `docs:`, `chore:`, `ci:`, `test:`, `refactor:` do not force a version bump on their own.
 - Never force-push `main` or rewrite published release tags.
 
+# Canonical Documentation Standard (OKF 0.2)
+
+- Store all repository documentation as a conformant **OKF 0.2** bundle under `docs/` (validated in CI via `@ryanhelms/okf` and `@ryanhelms/docs/check`).
+- **Never** create loose `<NAME>.md` documentation files at the repository root or in ad-hoc folders (`DESIGN.md`, `PROTOCOL.md`, `NOTES.md`, `design/*.md`, etc.).
+- **Exemptions that MUST stay in place (never removed or converted into `docs/`):**
+  - Standard root files: `README.md`, `CHANGELOG.md`, `AGENTS.md`, `CLAUDE.md`, `LICENSE`.
+  - Protected plugin runtime assets declared in `vendor.json` `output[]`: `skills/`, `commands/`, `references/`, `knowledge/`, `agents/`, `hooks/`, `scripts/`, and `evals/`.
+- Never duplicate or relocate protected plugin runtime assets to document them — surface them on the deployed site via read-only `deploy.config.json` `docs.mounts` (`kind: "okf" | "markdown-tree" | "plugin-components"`).
+- Keep `README.md` concise as a landing page linking to `https://<plugin>.helms.ai/docs`; place architecture guides, references, playbooks, and deep operational docs inside `docs/`.
+- Whenever skills, commands, MCP tools, flags, or deployment config change, update the matching `docs/` concept and prepend a dated entry to `docs/log.md`.
+
 # Canonical Rulebook Discipline
 
 - Treat `.rules/` and subscribed hub rules in `.rules/hub/` as the single source of truth; never hand-edit generated projections (`AGENTS.md`, `CLAUDE.md`, `.claude/rules/`, `.agents/rules/`).
@@ -128,5 +139,6 @@ For harnesses without native path or topic rule loading (such as Codex), read th
 | `.rules/hub/plugin-rulebook-hub/stacks/react-vite-plugin-site.md` | Path match | `site/**`, `src/**`, `index.html`, `vite.config.*`, `.npmrc`, `package.json`, `**/deploy.config.json` — React + Vite + TypeScript plugin website structure, @ryanhelms packages, local deploy config, and version contract |
 | `.rules/hub/plugin-rulebook-hub/workflows/cloudflare-static-deploy.md` | Path match | `**/wrangler.jsonc`, `**/deploy.config.json`, `.github/workflows/**` — Self-contained local Cloudflare Workers Static Assets deployment and pre-deploy config validation |
 | `.rules/hub/plugin-rulebook-hub/workflows/marketplace-vendoring.md` | Topic match | How plugins vendor into ryanhelms/marketplace via shared GitHub workflows |
+| `.rules/hub/plugin-rulebook-hub/workflows/okf-documentation.md` | Path match | `docs/**`, `**/docs/**`, `**/deploy.config.json` — OKF 0.2 authoring schema, read-only plugin mounts, and CI documentation verification |
 | `.rules/hub/plugin-rulebook-hub/workflows/release-and-versioning.md` | Topic match | How to bump plugin and website versions in lockstep and release cleanly |
 <!-- rulebook:end -->

@@ -8,7 +8,8 @@ paths:
 
 # Helms Design System (@ryanhelms/tokens + @ryanhelms/ui)
 
-- Import `@ryanhelms/ui/css/fonts.css`, `@ryanhelms/tokens/index.css`, and `@ryanhelms/ui/css/base/reset.css` + `reduced-motion.css` in entry order; prefer `@ryanhelms/ui` React components (`Button`, `LinkButton`, `Badge`, `Tag`, `Surface`, `CommandBox`, `FactList`, `SectionTitle`, `Timeline`, `DataTable`, `StatusBar`) over hand-rolled equivalents.
+- `@ryanhelms/ui` (`atoms/`, `molecules/`, `organisms/`, `templates/`) is the **single standard components package** across all `ryanhelms` repositories. Import shared components (`PluginSiteTemplate`, `SiteHeader`, `SiteFooter`, `InstallConsole`, `ReleaseLedger`, `SectionBand`, `CodeBlock`, `DigestBadge`, `Kbd`, `Button`, `LinkButton`, `Badge`, `Tag`, `Surface`, `CommandBox`, `FactList`, `Timeline`, `DataTable`, `StatusBar`) instead of duplicating site chrome or UI primitives per repo; promote any new reusable component into `marketplace-source/packages/ui` in its proper atomic layer.
+- Import `@ryanhelms/ui/css/fonts.css`, `@ryanhelms/tokens/index.css`, `@ryanhelms/ui/css/base/reset.css`, `@ryanhelms/ui/css/base/reduced-motion.css`, and `@ryanhelms/docs/styles.css` in entry order.
 - Never hardcode literal hex/rgb colors or literal font families in component or page stylesheets — consume `var(--bg-*)`, `var(--line-*)`, `var(--text-*)`, `var(--accent*)`, `var(--signal)`, and `var(--font-*)` tokens from `@ryanhelms/tokens`.
 - Support dark-first rendering with a persisted light/dark toggle (`data-theme="dark" | "light"` on `<html>`).
 - Enforce accessibility and layout invariants:

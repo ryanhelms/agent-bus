@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PLACEHOLDER_RE = /__[A-Z0-9_]+__|<plugin-name>|<worker>/;
 const DEPENDABOT_SECRET_RE = /\$\{\{\s*secrets\.([A-Z0-9_]+)\s*\}\}/g;
@@ -85,6 +85,7 @@ function parseCliArgs(argv) {
     allowTemplate: false,
     checkSecrets: false,
     skipRulebook: false,
+    skipDocs: false,
     json: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -92,6 +93,7 @@ function parseCliArgs(argv) {
     if (a === '--allow-template') opts.allowTemplate = true;
     else if (a === '--check-secrets' || a === '--check-github') opts.checkSecrets = true;
     else if (a === '--skip-rulebook') opts.skipRulebook = true;
+    else if (a === '--skip-docs') opts.skipDocs = true;
     else if (a === '--json') opts.json = true;
     else if (a === '--site-dir' && argv[i + 1]) opts.siteDir = path.resolve(argv[++i]);
   }
@@ -214,6 +216,11 @@ export function validateDeployConfig({
     if (wrangler.assets?.directory !== './dist') {
       errors.push(`wrangler.jsonc assets.directory must be "./dist" (got "${wrangler.assets?.directory ?? ''}")`);
     }
+    if (wrangler.assets?.not_found_handling !== 'single-page-application') {
+      errors.push(
+        `wrangler.jsonc assets.not_found_handling must be "single-page-application" for /docs routing (got "${wrangler.assets?.not_found_handling ?? ''}")`,
+      );
+    }
     if (!allowTemplate) {
       if (PLACEHOLDER_RE.test(wranglerRaw)) {
         errors.push('wrangler.jsonc still contains templated placeholder values');
@@ -286,6 +293,7 @@ export function validateDeployConfig({
     const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
     if (!deps['@ryanhelms/tokens']) errors.push('package.json must depend on @ryanhelms/tokens');
     if (!deps['@ryanhelms/ui']) errors.push('package.json must depend on @ryanhelms/ui');
+    if (!deps['@ryanhelms/docs']) errors.push('package.json must depend on @ryanhelms/docs');
     orgDepNames = Object.keys(deps).filter((n) => n.startsWith(`${orgScope}/`)).sort();
     if (!allowTemplate && siteCfg?.version && pkg.version !== siteCfg.version) {
       errors.push(`site package.json version ("${pkg.version}") disagrees with plugin.site.json ("${siteCfg.version}")`);
@@ -509,9 +517,60 @@ export function validateDeployConfig({
   };
 }
 
+export async function validateDeployConfigAsync(options = {}) {
+  const result = validateDeployConfig(options);
+  if (options.skipDocs) return result;
+
+  const deployCfg = readJson(path.join(result.siteDir, 'deploy.config.json'));
+  if (!deployCfg || deployCfg.__parseError || deployCfg.docs?.checkInCi === false) {
+    return result;
+  }
+
+  const checkCandidates = [
+    path.join(result.siteDir, 'node_modules', '@ryanhelms', 'docs', 'node', 'check.mjs'),
+    path.join(result.repoRoot, 'node_modules', '@ryanhelms', 'docs', 'node', 'check.mjs'),
+  ];
+  const checkModPath = checkCandidates.find((p) => fs.existsSync(p));
+  if (!checkModPath) {
+    result.warnings.push('Skipped OKF docs check (@ryanhelms/docs not installed yet; run npm ci before validate:deploy).');
+    return result;
+  }
+
+  const script = [
+    'const { checkDocsSite } = await import(process.argv[1]);',
+    'const opts = JSON.parse(process.argv[2]);',
+    'const res = await checkDocsSite(opts);',
+    'process.stdout.write(JSON.stringify(res));',
+  ].join(' ');
+  const stdout = execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      script,
+      pathToFileURL(checkModPath).href,
+      JSON.stringify({ siteDir: result.siteDir, repoRoot: result.repoRoot, deployConfig: deployCfg }),
+    ],
+    { cwd: result.repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const docsResult = JSON.parse(stdout);
+
+  for (const err of docsResult.errors) result.errors.push(err);
+  for (const warn of docsResult.warnings) result.warnings.push(warn);
+  result.checks.push({
+    check: 'okf-docs',
+    ok: docsResult.ok,
+    bundles: docsResult.checkedBundles.length,
+    looseFiles: docsResult.looseFiles.length,
+  });
+  result.ok = result.errors.length === 0;
+  result.needsUserAction = !result.ok;
+  return result;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const opts = parseCliArgs(process.argv.slice(2));
-  const result = validateDeployConfig(opts);
+  const result = await validateDeployConfigAsync(opts);
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else if (result.ok) {

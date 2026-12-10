@@ -1,3 +1,15 @@
+---
+type: Playbook
+title: Run a Shared NATS Broker
+description: Operator playbook for deploying a shared TLS NATS JetStream broker and messaging authority for multi-machine Agent Bus teams.
+status: stable
+tags: [nats, deployment, tls, docker, broker]
+generated:
+  by: plugin-forge/0.4.0
+  at: "2026-12-10T21:20:00Z"
+stale_after: "2027-06-10T00:00:00Z"
+---
+
 # Run a shared NATS broker for Agent Bus
 
 This folder starts one NATS broker with JetStream, TLS from a private certificate authority, and one login per role. It also starts the messaging authority. Use it when two or more people on different machines share a bus.
@@ -68,3 +80,5 @@ Set these in trusted user configuration. Project config files cannot set them.
 
 - **A single broker.** If this host is down, the bus is down.
 - **Sessions share a login.** All of one person's sessions use that person's login. The broker cannot tell them apart. Signatures and device fingerprints do that.
+
+See also [NATS JetStream Backbone](nats-jetstream.md) and [Shared Protocol Storage](../protocol/storage-and-permissions.md).

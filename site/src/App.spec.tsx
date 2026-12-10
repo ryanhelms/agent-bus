@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { App } from './App';
 import { resolveVersionMeta } from '../scripts/resolve-version.mjs';
 
@@ -14,11 +14,24 @@ const TEST_META = {
 };
 
 describe('Plugin site template', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
   it('displays the live plugin version across header, build facts, and status bar', () => {
     render(<App meta={TEST_META} />);
     const versionMatches = screen.getAllByText('v1.4.2');
     expect(versionMatches.length).toBeGreaterThanOrEqual(3);
     expect(screen.getAllByText('abc1234').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('exposes the Documentation link in the header and renders the OKF /docs browser', () => {
+    render(<App meta={TEST_META} />);
+    const docsLinks = screen.getAllByRole('link', { name: 'Documentation' });
+    expect(docsLinks.length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(docsLinks[0]!);
+    expect(window.location.pathname).toBe('/docs');
+    expect(screen.getByRole('heading', { level: 1, name: /documentation/i })).toBeInTheDocument();
   });
 
   it('switches harness install commands when selecting another tab', () => {

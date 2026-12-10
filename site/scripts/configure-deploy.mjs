@@ -96,7 +96,22 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Validate local deployment configuration
+      - name: Install website dependencies
+        working-directory: \${{ env.SITE_PATH }}
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund || {
+              echo "::error::npm ci failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
+              exit 1
+            }
+          else
+            npm install --no-audit --no-fund || {
+              echo "::error::npm install failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
+              exit 1
+            }
+          fi
+
+      - name: Validate local deployment configuration and OKF documentation
         run: |
           if [ "$GITHUB_REPOSITORY" = "ryanhelms/plugin-site-template" ]; then
             ${validateCmd} --allow-template
@@ -139,21 +154,6 @@ jobs:
           console.log(\`built_at=\${builtAt}\`);
           EOF
 
-      - name: Install website dependencies
-        working-directory: \${{ env.SITE_PATH }}
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund || {
-              echo "::error::npm ci failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
-              exit 1
-            }
-          else
-            npm install --no-audit --no-fund || {
-              echo "::error::npm install failed. If @ryanhelms/* returned 403 read_package, provision PACKAGES_READ_TOKEN from ryanhelms/plugin-deploy-vault (run: npm run setup:github) or grant Actions read access on the package."
-              exit 1
-            }
-          fi
-
       - name: Typecheck, test, and build static website
         working-directory: \${{ env.SITE_PATH }}
         env:
@@ -167,7 +167,7 @@ jobs:
           npm test
           npm run build
 
-      - name: Verify built dist/version.json
+      - name: Verify built dist/version.json and OKF docs endpoints
         working-directory: \${{ env.SITE_PATH }}
         env:
           EXPECTED_VERSION: \${{ steps.meta.outputs.version }}
@@ -179,7 +179,14 @@ jobs:
               console.error(\`version.json mismatch: got \${v.version}, expected \${process.env.EXPECTED_VERSION}\`);
               process.exit(1);
             }
-            console.log("Verified dist/version.json:", v);
+            for (const f of ["dist/docs.json", "dist/docs-index.json", "dist/llms.txt", "dist/llms-full.txt"]) {
+              if (!fs.existsSync(f)) {
+                console.error(\`Missing required docs artifact: \${f}\`);
+                process.exit(1);
+              }
+            }
+            const docs = JSON.parse(fs.readFileSync("dist/docs.json", "utf8"));
+            console.log("Verified dist/version.json & OKF docs:", { version: v.version, concepts: docs.conceptCount, bundles: docs.bundles.length });
           '
 
       - name: Verify Cloudflare deployment secrets on main
@@ -432,6 +439,33 @@ export function configureDeploy({
         : ['.'];
   const resolvedCommitMode = commitMode || (isSubdirSite ? 'pr' : 'direct');
 
+  const joinRel = (a, b) => (!a || a === '.' ? b : `${a.replace(/\/+$/, '')}/${b}`);
+  const detectDocsMounts = () => {
+    if (Array.isArray(existingDeploy.docs?.mounts) && existingDeploy.docs.mounts.length > 0) {
+      return existingDeploy.docs.mounts;
+    }
+    const mounts = [];
+    const kbRel = joinRel(pluginPathRel, 'knowledge');
+    if (fs.existsSync(path.resolve(repoRoot, kbRel, 'index.md'))) {
+      mounts.push({ id: 'knowledge', label: 'Knowledge Base', kind: 'okf', path: kbRel });
+    }
+    const refsRel = joinRel(pluginPathRel, 'references');
+    if (fs.existsSync(path.resolve(repoRoot, refsRel))) {
+      mounts.push({ id: 'references', label: 'Plugin References', kind: 'markdown-tree', path: refsRel });
+    }
+    const skillsRel = joinRel(pluginPathRel, 'skills');
+    const commandsRel = joinRel(pluginPathRel, 'commands');
+    const agentsRel = joinRel(pluginPathRel, 'agents');
+    const compMount = { id: 'components', label: 'Skills & Commands', kind: 'plugin-components' };
+    if (fs.existsSync(path.resolve(repoRoot, skillsRel))) compMount.skillsPath = skillsRel;
+    if (fs.existsSync(path.resolve(repoRoot, commandsRel))) compMount.commandsPath = commandsRel;
+    if (fs.existsSync(path.resolve(repoRoot, agentsRel))) compMount.agentsPath = agentsRel;
+    if (compMount.skillsPath || compMount.commandsPath || compMount.agentsPath) {
+      mounts.push(compMount);
+    }
+    return mounts;
+  };
+
   const nextDeployCfg = {
     configured: true,
     pluginName: inferredName,
@@ -444,6 +478,15 @@ export function configureDeploy({
       workerName: resolvedWorker,
       customDomain: resolvedDomain,
       compatibilityDate: existingDeploy.cloudflare?.compatibilityDate || '2026-11-01',
+    },
+    docs: {
+      format: existingDeploy.docs?.format || 'okf-0.2',
+      root: existingDeploy.docs?.root || 'docs',
+      mounts: detectDocsMounts(),
+      checkInCi: existingDeploy.docs?.checkInCi ?? true,
+      strictLooseDocs: existingDeploy.docs?.strictLooseDocs ?? true,
+      ...(existingDeploy.docs?.hygieneRoot ? { hygieneRoot: existingDeploy.docs.hygieneRoot } : {}),
+      ...(existingDeploy.docs?.ignorePaths ? { ignorePaths: existingDeploy.docs.ignorePaths } : {}),
     },
     rulebook: {
       hub: existingDeploy.rulebook?.hub || 'plugin-rulebook-hub',
@@ -476,7 +519,7 @@ export function configureDeploy({
   "assets": {
     "directory": "./dist",
     "html_handling": "auto-trailing-slash",
-    "not_found_handling": "404-page"
+    "not_found_handling": "single-page-application"
   }${routesLine},
   "observability": {
     "enabled": true

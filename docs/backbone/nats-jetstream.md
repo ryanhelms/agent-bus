@@ -1,3 +1,15 @@
+---
+type: Guide
+title: NATS JetStream Backbone
+description: Run Agent Bus on NATS JetStream locally or on a shared TLS deployment with scoped broker grants, sealed session RPCs, and Backbone Extensions.
+status: stable
+tags: [nats, jetstream, backbone, grants, extensions]
+generated:
+  by: plugin-forge/0.4.0
+  at: "2026-12-10T21:20:00Z"
+stale_after: "2027-06-10T00:00:00Z"
+---
+
 # Agent Bus with NATS JetStream
 
 NATS JetStream is the canonical communication backbone of `agent-bus`. The `nats` adapter transports messages and room events through the authoritative JetStream journal (`ABUS_<namespace>`). External messaging products (such as Slack, or future Teams/Discord/Matrix/webhook integrations) and UI/audit enhancers attach as **Backbone Extensions** (`lib/extensions/`) that replicate/bridge or wire-tap the NATS backbone rather than acting as competing primary routers. The standalone `local` filesystem adapter remains the zero-daemon dev/offline fallback, and existing standalone `routes: ["slack"]` configs remain supported for backwards compatibility.
@@ -88,7 +100,7 @@ agent-bus nats provision-mailbox --agent alice
 
 Named sessions use their enrolled principal's broker subjects. Each request signs its operation, endpoint, input, reply subject and an ephemeral NATS Curve response key. The authority reads the shared identity directory, verifies the enrolled device and live session lease, and seals the reply to that key. Other sessions sharing the broker login can receive the encrypted bytes. Their own keys cannot open the reply. Each request reserves its nonce once across authority replicas. The nonce stream `ABNONCE_bus` has subject `bus.nonces.*`, file storage, limits retention, `discard:new`, a 90-second maximum age, and denied delete/purge. Disable stream rollup, per-message TTL, mirrors and sources. A provisioning authority creates this stream on its first signed session request.
 
-Upgrade all messaging authorities before activating a new protocol. The publisher sends an authenticated `protocol_barrier` RPC to each configured messaging authority along with the signed staged activation; the publisher login needs no direct read or append access to the messaging event stream. The authority verifies the activation signature and publisher allowlist before appending the barrier to the JetStream event log. The same JetStream sequence orders each protocol barrier, new message, and room mutation. A publisher that stops after installing a barrier can resume the signed change. During recovery, the service still returns history and existing delivery receipts. A request supplying new recipients needs the active revision. [Protocol configuration and recovery](PROTOCOL.md)
+Upgrade all messaging authorities before activating a new protocol. The publisher sends an authenticated `protocol_barrier` RPC to each configured messaging authority along with the signed staged activation; the publisher login needs no direct read or append access to the messaging event stream. The authority verifies the activation signature and publisher allowlist before appending the barrier to the JetStream event log. The same JetStream sequence orders each protocol barrier, new message, and room mutation. A publisher that stops after installing a barrier can resume the signed change. During recovery, the service still returns history and existing delivery receipts. A request supplying new recipients needs the active revision. [Protocol configuration and recovery](../protocol/session-and-protocol.md)
 
 NATS identifies historical deliveries by journal order. Slack and local files use their own admission times for older unversioned messages. A mapped Slack person's message uses the later of its Slack post and edit times. On the local adapter an explicitly configured person can bind an account using `registry.agents.<person>.identities.local` with a value such as `uid:501`. Every process with that operating-system identity shares its trust. Local history uses the latest file change and recorded transport time. Keep system clocks synchronized near cutover. Copying or editing a legacy file can change the evidence for its original admission.
 

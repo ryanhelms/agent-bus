@@ -1,3 +1,15 @@
+---
+type: Architecture
+title: Go v2 Runtime Architecture
+description: Single-binary Go module boundaries, pure-Go cryptography and TLS parity, thin marketplace plugin layout, and phased verification gates.
+status: stable
+tags: [architecture, go, runtime, crypto, rfc]
+generated:
+  by: plugin-forge/0.4.0
+  at: "2026-12-10T21:20:00Z"
+stale_after: "2027-06-10T00:00:00Z"
+---
+
 # Agent Bus v2.0.0 Go Runtime Architecture & Implementation Plan
 
 This document specifies the Go module, package boundaries, concurrency/state invariants, and phased delivery plan for converting `agent-bus` from Node.js v1.4.0 into a single static Go binary with 100% wire and cryptographic parity.
@@ -51,3 +63,5 @@ This document specifies the Go module, package boundaries, concurrency/state inv
 3. **Phase 2**: Implement embedded NATS JetStream, Authority, ExtensionHost, pure-Go TLS, and OS-agnostic `agent-bus service` (`install|start|stop|restart|status|logs|uninstall|run`).
 4. **Phase 3**: Implement GoReleaser `.goreleaser.yml`, multi-arch OCI `Dockerfile`, signed updater (`update check|apply`) with fail-closed/drain/rollback tests, and thin marketplace plugin (`plugins/agent-bus/`).
 5. **Phase 4**: Wire `agent-bus-stadium` to the Go binary/OCI image and thin plugin, boot the 5-agent multi-harness swarm (`alpha`, `beta`, `gamma`, `delta`, `epsilon`) + `ui-bridge`, implement a bounded feature plan in `app/`, and pass `app/` unit tests, `npm run verify:logs`, and `npm run verify:ui`.
+
+See also [Extending Agent Bus](extending.md) and [Agent Bus Overview](../getting-started/overview.md).

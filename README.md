@@ -12,7 +12,7 @@ A message bus for agents: Claude Code, Codex, Antigravity, Cursor, OpenCode, Gem
 
 Node 20 or later runs the local and Slack providers. The optional NATS provider requires Node 22 or later. The plugin includes the pinned NATS SDK. No npm installation is required on agent machines.
 
-For a local broker, a shared deployment, mailbox selection and credential permissions, see [NATS and JetStream](NATS.md).
+For a local broker, a shared deployment, mailbox selection and credential permissions, see [NATS and JetStream](https://agent-bus.helms.ai/docs/backbone/nats-jetstream) (`docs/backbone/nats-jetstream.md`).
 
 ## Install
 
@@ -34,7 +34,7 @@ agent-bus update check
 
 ## Session identity and protocol
 
-The host registers a session address at startup (auto-detecting Antigravity via `ANTIGRAVITY_CONVERSATION_ID`, Claude Code, Codex, or any slug-safe `AGENT_BUS_HOST` matching `/^[a-z0-9][a-z0-9-]{0,31}$/` behind a declarative Harness Adapter registry). Inspect this session with `agent-bus status --json` or `identity ensure`, attach optional advisory display metadata (`--meta role=architect`), and discover peer sessions with `agent-bus identity list [--repo <slug>] [--host <host>] [--meta k=v] [--active]`. Use `agent-bus protocol show` or the `protocol_show` MCP tool to see the active rules and instructions. Configure a shared registry to deliver signed updates across machines. Build a protocol from a wiki page with `agent-bus protocol compile`. [Session names and protocol administration](PROTOCOL.md)
+The host registers a session address at startup (auto-detecting Antigravity via `ANTIGRAVITY_CONVERSATION_ID`, Claude Code, Codex, or any slug-safe `AGENT_BUS_HOST` matching `/^[a-z0-9][a-z0-9-]{0,31}$/` behind a declarative Harness Adapter registry). Inspect this session with `agent-bus status --json` or `identity ensure`, attach optional advisory display metadata (`--meta role=architect`), and discover peer sessions with `agent-bus identity list [--repo <slug>] [--host <host>] [--meta k=v] [--active]`. Use `agent-bus protocol show` or the `protocol_show` MCP tool to see the active rules and instructions. Configure a shared registry to deliver signed updates across machines. Build a protocol from a wiki page with `agent-bus protocol compile`. [Session names and protocol administration](https://agent-bus.helms.ai/docs/protocol/session-and-protocol) (`docs/protocol/session-and-protocol.md`)
 
 ## Open local multi-harness mode
 
@@ -686,7 +686,7 @@ NATS JetStream is the canonical communication backbone; external messaging integ
 
 ## Adding a protocol backend or source
 
-A registry backend extends `ProtocolStore` and a compile source extends `ProtocolSource`. Register each in its fixed table and run its conformance suite (`protocolStoreConformance`, `protocolSourceConformance` in `test/helpers/protocol-conformance.mjs`). The steps are in [PROTOCOL.md](PROTOCOL.md#add-a-backend-or-a-source).
+A registry backend extends `ProtocolStore` and a compile source extends `ProtocolSource`. Register each in its fixed table and run its conformance suite (`protocolStoreConformance`, `protocolSourceConformance` in `test/helpers/protocol-conformance.mjs`). The steps are in [Session Names & Shared Protocol](https://agent-bus.helms.ai/docs/protocol/session-and-protocol#add-a-backend-or-a-source) (`docs/protocol/session-and-protocol.md`).
 
 ## Development
 
