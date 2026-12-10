@@ -409,13 +409,19 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 	}
 
 	var cc natsutil.ClientConfig
-	if nm := natsAdapterMap(cfg); nm != nil {
+	nm := natsAdapterMap(cfg)
+	if nm != nil {
 		cc = natsutil.ClientConfigFromMap(nm)
 	}
 	cc.Name = "agent-bus-service"
 	cc.Servers = clientURLs
 	cc.Namespace = opts.Namespace
-	cc.Provision = true
+	// Embedded NATS or unconfigured external NATS provisions idempotently;
+	// explicit `provision: false` on external NATS lets least-privilege authority creds connect safely.
+	shouldProvision := opts.ExternalNATS == "" || nm == nil || cc.Provision
+	if shouldProvision {
+		cc.Provision = true
+	}
 	if caFile != "" {
 		cc.TLS = &natsutil.TLSClientConfig{CAFile: caFile}
 	}
@@ -429,26 +435,35 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 	}
 	defer js.Close()
 
-	evStream, nonceStream, err := js.ProvisionNamespaceStreams(ctx, opts.Namespace)
-	if err != nil {
-		if embeddedSrv != nil {
-			embeddedSrv.Shutdown()
+	evSpec, _ := natsutil.EventStreamConfig(opts.Namespace)
+	nonSpec, _ := natsutil.NonceStreamConfig(opts.Namespace)
+	evStream, _ := evSpec["name"].(string)
+	nonceStream, _ := nonSpec["name"].(string)
+	if shouldProvision {
+		var pErr error
+		evStream, nonceStream, pErr = js.ProvisionNamespaceStreams(ctx, opts.Namespace)
+		if pErr != nil {
+			if embeddedSrv != nil {
+				embeddedSrv.Shutdown()
+			}
+			return pErr
 		}
-		return err
-	}
-	if _, err := js.KV(natsutil.DefaultIdentityBucket, true); err != nil {
-		if embeddedSrv != nil {
-			embeddedSrv.Shutdown()
+		if _, kErr := js.KV(natsutil.DefaultIdentityBucket, true); kErr != nil {
+			if embeddedSrv != nil {
+				embeddedSrv.Shutdown()
+			}
+			return kErr
 		}
-		return err
-	}
-	if _, err := js.KV(natsutil.DefaultProtocolBucket, true); err != nil {
-		if embeddedSrv != nil {
-			embeddedSrv.Shutdown()
+		if _, kErr := js.KV(natsutil.DefaultProtocolBucket, true); kErr != nil {
+			if embeddedSrv != nil {
+				embeddedSrv.Shutdown()
+			}
+			return kErr
 		}
-		return err
+		logLine("provisioned streams (%s, %s) and KV buckets", evStream, nonceStream)
+	} else {
+		logLine("external NATS pre-provisioned (streams %s, %s)", evStream, nonceStream)
 	}
-	logLine("provisioned streams (%s, %s) and KV buckets", evStream, nonceStream)
 
 	profilePath := ""
 	if opts.WriteProfile || opts.Profile != "" {
@@ -478,7 +493,7 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		"type":      "nats",
 		"servers":   clientURLs,
 		"namespace": opts.Namespace,
-		"provision": true,
+		"provision": shouldProvision,
 	}
 	if caFile != "" {
 		natsMap["tls"] = map[string]any{"ca_file": caFile}
@@ -511,7 +526,22 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		Profile:    cfg.Profile,
 	}
 
-	dirRows, err := identity.OpenNatsDirectory(ctx, cc, opts.Env)
+	dirCC := cc
+	if idCfg, _ := svcCfg.Raw["identity"].(map[string]any); idCfg != nil {
+		if idDirMap, _ := idCfg["directory"].(map[string]any); idDirMap != nil {
+			dirCC = natsutil.ClientConfigFromMap(idDirMap)
+			if len(dirCC.Servers) == 0 {
+				dirCC.Servers = clientURLs
+			}
+			if dirCC.Namespace == "" {
+				dirCC.Namespace = opts.Namespace
+			}
+			if !shouldProvision {
+				dirCC.Provision = false
+			}
+		}
+	}
+	dirRows, err := identity.OpenNatsDirectory(ctx, dirCC, opts.Env)
 	if err != nil {
 		if embeddedSrv != nil {
 			embeddedSrv.Shutdown()
@@ -583,10 +613,21 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 
 	readyOnce := sync.Once{}
 	regMap, _ := svcCfg.Raw["registry"].(map[string]any)
+	var admins []string
+	if roomsCfg, _ := svcCfg.Raw["rooms"].(map[string]any); roomsCfg != nil {
+		if rawAdmins, ok := roomsCfg["admins"].([]any); ok {
+			for _, a := range rawAdmins {
+				if s, ok := a.(string); ok && s != "" {
+					admins = append(admins, s)
+				}
+			}
+		}
+	}
 	auth, err := authority.New(js, authority.Options{
 		Client:          cc,
 		Env:             opts.Env,
-		Provision:       true,
+		Provision:       shouldProvision,
+		Admins:          admins,
 		Directory:       dirRows,
 		Registry:        regMap,
 		ProtocolRuntime: protoRT,

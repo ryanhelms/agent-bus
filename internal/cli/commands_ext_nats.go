@@ -365,11 +365,24 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 		}
 		defer js.Close()
 
+		regMap, _ := bc.Config.Raw["registry"].(map[string]any)
+		var admins []string
+		if roomsCfg, _ := bc.Config.Raw["rooms"].(map[string]any); roomsCfg != nil {
+			if rawAdmins, ok := roomsCfg["admins"].([]any); ok {
+				for _, a := range rawAdmins {
+					if s, ok := a.(string); ok && s != "" {
+						admins = append(admins, s)
+					}
+				}
+			}
+		}
 		auth, err := authority.New(js, authority.Options{
 			Client:          cc,
 			Env:             bc.Env,
 			Provision:       cc.Provision,
+			Admins:          admins,
 			Directory:       bc.Directory,
+			Registry:        regMap,
 			ProtocolRuntime: bc.Protocol,
 		})
 		if err != nil {
