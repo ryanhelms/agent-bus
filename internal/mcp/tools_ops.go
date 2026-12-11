@@ -1606,11 +1606,11 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 
 	reg.Register(ToolDef{
 		Name:        "nats_grants",
-		Description: "Generate least-privilege NATS publish/subscribe subject allowlists for an agent, authority, extension, mailbox, or directory role.",
+		Description: "Generate least-privilege NATS publish/subscribe subject allowlists for an agent, authority, extension, mailbox, directory, reactions, or supervisor role.",
 		InputSchema: objSchema(map[string]any{
 			"role": map[string]any{
 				"type":        "string",
-				"enum":        []string{"agent", "authority", "extension", "mailbox", "directory"},
+				"enum":        []string{"agent", "authority", "extension", "mailbox", "directory", "reactions", "supervisor"},
 				"description": "Broker client role for which to compute subject grants.",
 			},
 			"namespace":    strProp("JetStream namespace slug (defaults to configured NATS namespace or bus).", nsPat),
@@ -1618,103 +1618,38 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 			"inbox_prefix": strProp("Optional custom NATS _INBOX prefix (e.g. _INBOX.alpha).", map[string]any{"minLength": 1, "maxLength": 128}),
 			"bucket":       strProp("Optional KV bucket name override (for mailbox or directory roles).", bucketPat),
 			"bridge":       boolProp("For role=extension: include bidirectional bridge RPC/directory/protocol grants (default false: tap-only)."),
-			"write":        boolProp("For role=directory: allow directory KV writes (default true; set false for read-only)."),
+			"write":        boolProp("For role=directory, reactions, or supervisor: allow KV/Object Store writes (default true; set false for read-only)."),
 		}, "role"),
 		Annotations: map[string]any{"readOnlyHint": true},
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			cfg, _ := config.LoadConfig(config.LoadOptions{CWD: opts.CWD, Env: env})
-			role := strVal(args["role"])
-			ns := strVal(args["namespace"])
-			if ns == "" && cfg != nil {
-				if _, m := anyNATSAdapter(cfg); m != nil {
-					ns = natsutil.ClientConfigFromMap(m).Namespace
-				}
+			var writePtr *bool
+			if _, ok := args["write"]; ok {
+				w := boolArg(args["write"])
+				writePtr = &w
 			}
-			var err error
-			ns, err = natsutil.ValidateNamespace(ns)
-			if err != nil {
-				return nil, false, err
-			}
-			agent := strVal(args["agent"])
-			if agent == "" && (role == "agent" || role == "mailbox") {
-				if cfg != nil {
-					agent = cfg.Agent()
-				}
-				if agent == "" {
-					if bc, bErr := openBus(ctx, env, func(o *bus.OpenOptions) {
+			res, err := bus.ComputeNatsGrants(ctx, cfg, bus.NatsGrantsOptions{
+				Role:        strVal(args["role"]),
+				Namespace:   strVal(args["namespace"]),
+				Agent:       strVal(args["agent"]),
+				InboxPrefix: strVal(args["inbox_prefix"]),
+				Bucket:      strVal(args["bucket"]),
+				Bridge:      boolArg(args["bridge"]),
+				Write:       writePtr,
+				ResolveAgentFn: func(rCtx context.Context) string {
+					if bc, bErr := openBus(rCtx, env, func(o *bus.OpenOptions) {
 						o.ReadOnly = true
 						o.NeedProtocol = false
 						o.SkipIdentity = false
 					}); bErr == nil && bc != nil {
-						agent = bc.Endpoint
+						ep := bc.Endpoint
 						_ = bc.Close()
+						return ep
 					}
-				}
-			}
-			inboxPrefix := strVal(args["inbox_prefix"])
-			bucket := strVal(args["bucket"])
-
-			var perms natsutil.PermissionSet
-			switch role {
-			case "agent":
-				if agent == "" {
-					return nil, false, buserr.New("usage", "nats_grants for role=agent requires agent")
-				}
-				perms = natsutil.MessagingGrants(natsutil.MessagingGrantsOptions{
-					Namespace:   ns,
-					Agent:       agent,
-					InboxPrefix: inboxPrefix,
-				})
-			case "authority":
-				perms = natsutil.AuthorityGrants(natsutil.AuthorityGrantsOptions{
-					Namespace: ns,
-					Inbox:     inboxPrefix,
-				})
-			case "extension":
-				var agents []string
-				if agent != "" {
-					agents = []string{agent}
-				}
-				perms = natsutil.ExtensionGrants(natsutil.ExtensionGrantsOptions{
-					Namespace: ns,
-					Bridge:    boolArg(args["bridge"]),
-					Agents:    agents,
-					Inbox:     inboxPrefix,
-				})
-			case "mailbox":
-				if agent == "" {
-					return nil, false, buserr.New("usage", "nats_grants for role=mailbox requires agent")
-				}
-				perms = natsutil.MailboxGrants(natsutil.MailboxGrantsOptions{
-					Bucket: bucket,
-					Agent:  agent,
-					Inbox:  inboxPrefix,
-				})
-			case "directory":
-				var writePtr *bool
-				if _, ok := args["write"]; ok {
-					w := boolArg(args["write"])
-					writePtr = &w
-				}
-				perms = natsutil.DirectoryGrants(natsutil.DirectoryGrantsOptions{
-					Bucket: bucket,
-					Write:  writePtr,
-					Inbox:  inboxPrefix,
-				})
-			default:
-				return nil, false, buserr.New("usage", "unknown nats_grants role: "+role)
-			}
-
-			return map[string]any{
-				"role":         role,
-				"namespace":    ns,
-				"agent":        nullIfBlank(agent),
-				"bucket":       nullIfBlank(bucket),
-				"inbox_prefix": nullIfBlank(inboxPrefix),
-				"permissions":  perms,
-				"publish":      perms.Publish,
-				"subscribe":    perms.Subscribe,
-			}, false, nil
+					return ""
+				},
+			})
+			return res, false, err
 		},
 	})
 }

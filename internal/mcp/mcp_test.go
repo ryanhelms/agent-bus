@@ -1234,6 +1234,26 @@ func TestNatsGrantsAndProvisioning(t *testing.T) {
 			wantPub: "$JS.API.DIRECT.GET.KV_TEAM_IDS.>",
 			wantSub: "_INBOX.dir.>",
 		},
+		{
+			args:    map[string]any{"role": "reactions", "namespace": "team", "inbox_prefix": "_INBOX.react"},
+			wantPub: "$KV.ABREACT_team.>",
+			wantSub: "$KV.ABREACT_team.>",
+		},
+		{
+			args:    map[string]any{"role": "reactions", "namespace": "team", "write": false, "inbox_prefix": "_INBOX.reactro"},
+			wantPub: "$JS.API.DIRECT.GET.KV_ABREACT_team.>",
+			wantSub: "_INBOX.reactro.>",
+		},
+		{
+			args:    map[string]any{"role": "supervisor", "namespace": "team", "inbox_prefix": "_INBOX.sup"},
+			wantPub: "$KV.ABEXT_STATE_team.>",
+			wantSub: "team.ext.ctrl.*.*",
+		},
+		{
+			args:    map[string]any{"role": "supervisor", "namespace": "team", "write": false, "inbox_prefix": "_INBOX.supro"},
+			wantPub: "$JS.API.DIRECT.GET.KV_ABEXT_STATE_team.>",
+			wantSub: "_INBOX.supro.>",
+		},
 	} {
 		txt, isErr, rpcErr := callToolJSON(t, srv, env, "nats_grants", tc.args)
 		if rpcErr != nil || isErr {

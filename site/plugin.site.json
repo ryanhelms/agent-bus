@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, Slack-style emoji reactions, protocol barriers, and 85 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.7.0",
+      "date": "2026-12-11",
+      "summary": "Add agent-bus nats grants CLI parity and expand least-privilege NATS grants with reactions (ABREACT_<ns>) and supervisor (ABEXT_* KV/Object Store + Control Bus RPCs) roles via shared bus.ComputeNatsGrants and natsutil.SupervisorGrants, and disable HTML escaping in CLI --json output so NATS wildcard subjects render cleanly."
+    },
     {
       "version": "2.6.1",
       "date": "2026-12-11",

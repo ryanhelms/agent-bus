@@ -281,3 +281,57 @@ func TestPoolKeyDistinguishesTokensAndTLS(t *testing.T) {
 		t.Fatal("expected identical pool keys for matching target/auth/TLS across subsystems")
 	}
 }
+
+func TestReactionAndSupervisorGrants(t *testing.T) {
+	rwReact := ReactionGrants(ReactionGrantsOptions{Namespace: "team", Inbox: "_INBOX.react"})
+	if !containsStr(rwReact.Publish.Allow, "$KV.ABREACT_team.>") || !containsStr(rwReact.Publish.Allow, "$JS.API.DIRECT.GET.KV_ABREACT_team.>") {
+		t.Fatalf("unexpected RW ReactionGrants publish: %+v", rwReact.Publish.Allow)
+	}
+	roReact := ReactionGrants(ReactionGrantsOptions{Namespace: "team", Write: boolPtr(false), Inbox: "_INBOX.react"})
+	if containsStr(roReact.Publish.Allow, "$KV.ABREACT_team.>") {
+		t.Fatalf("RO ReactionGrants must not allow $KV.ABREACT_team.> writes: %+v", roReact.Publish.Allow)
+	}
+
+	rwSup := SupervisorGrants(SupervisorGrantsOptions{Namespace: "team", Inbox: "_INBOX.sup"})
+	for _, wantPub := range []string{
+		"$JS.API.STREAM.INFO.ABUS_team",
+		"$JS.API.STREAM.INFO.KV_ABEXT_REGISTRY_team",
+		"$KV.ABEXT_REGISTRY_team.>",
+		"$KV.ABEXT_STATE_team.>",
+		"$KV.ABEXT_LEASES_team.>",
+		"$KV.ABEXT_CHECKPOINT_team.>",
+		"$KV.ABEXT_DLQ_team.>",
+		"$JS.API.STREAM.INFO.OBJ_ABEXT_BLOBS_team",
+		"$O.ABEXT_BLOBS_team.M.>",
+		"$O.ABEXT_BLOBS_team.C.>",
+		"team.ext.ctrl.*.*",
+	} {
+		if !containsStr(rwSup.Publish.Allow, wantPub) {
+			t.Fatalf("RW SupervisorGrants missing publish %q in %+v", wantPub, rwSup.Publish.Allow)
+		}
+	}
+	for _, wantSub := range []string{"_INBOX.sup.>", "team.events", "team.ext.ctrl.*.*", "$KV.ABEXT_REGISTRY_team.>"} {
+		if !containsStr(rwSup.Subscribe.Allow, wantSub) {
+			t.Fatalf("RW SupervisorGrants missing subscribe %q in %+v", wantSub, rwSup.Subscribe.Allow)
+		}
+	}
+
+	roSup := SupervisorGrants(SupervisorGrantsOptions{Namespace: "team", Write: boolPtr(false), Inbox: "_INBOX.ui"})
+	for _, forbidPub := range []string{"$KV.ABEXT_REGISTRY_team.>", "$KV.ABEXT_STATE_team.>", "$O.ABEXT_BLOBS_team.M.>"} {
+		if containsStr(roSup.Publish.Allow, forbidPub) {
+			t.Fatalf("RO SupervisorGrants must not allow %q: %+v", forbidPub, roSup.Publish.Allow)
+		}
+	}
+	if !containsStr(roSup.Publish.Allow, "$JS.API.DIRECT.GET.KV_ABEXT_STATE_team.>") || !containsStr(roSup.Publish.Allow, "team.ext.ctrl.*.*") {
+		t.Fatalf("RO SupervisorGrants missing state read / control RPC publish: %+v", roSup.Publish.Allow)
+	}
+}
+
+func containsStr(list []string, target string) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}

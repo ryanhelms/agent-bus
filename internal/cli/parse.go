@@ -176,6 +176,8 @@ var boolFlagSet = map[string]bool{
 	"clear-viewing":     true,
 	"operator-from-git": true,
 	"no-register":       true,
+	"bridge":            true,
+	"write":             true,
 }
 
 // parseCLIArgs splits argv into positional args and parsed GNU flags, supporting `--` stop sentinel.
@@ -281,8 +283,12 @@ func (rt *Runtime) rawOut(line string) {
 
 func (rt *Runtime) printJSON(v any) {
 	safe := secrets.RedactDeep(v)
-	b, _ := json.MarshalIndent(safe, "", "  ")
-	_, _ = fmt.Fprintln(rt.Stdout, string(b))
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(safe)
+	_, _ = fmt.Fprint(rt.Stdout, b.String())
 }
 
 func (rt *Runtime) print(flags ParsedFlags, data any, text string) {

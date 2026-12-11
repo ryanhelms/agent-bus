@@ -70,3 +70,69 @@ func TestCLIReactionsAndOperatorAttribution(t *testing.T) {
 		t.Fatalf("unreact failed: code=%d out=%s err=%s", code, unreactOut, errOut)
 	}
 }
+
+func TestCLINatsGrantsAllRoles(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"root":   filepath.Join(dir, "state"),
+		"routes": []string{"local"},
+		"adapters": map[string]any{
+			"local": map[string]any{"type": "local"},
+		},
+	})
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(argv ...string) (int, string, string) {
+		var outBuf, errBuf bytes.Buffer
+		code := Run(context.Background(), append([]string{"--config", cfgPath}, argv...), Runtime{
+			CWD:    dir,
+			Env:    map[string]string{"HOME": dir},
+			Stdout: &outBuf,
+			Stderr: &errBuf,
+		})
+		return code, outBuf.String(), errBuf.String()
+	}
+
+	code, helpOut, _ := run("--help")
+	if code != ExitOK || !strings.Contains(helpOut, "nats <serve|provision|provision-mailbox|grants>") {
+		t.Fatalf("expected --help to include nats grants subcommand, got code=%d out=%s", code, helpOut)
+	}
+
+	// Reactions role (RW + RO via --write=false)
+	code, out, errOut := run("nats", "grants", "--role", "reactions", "--namespace", "team", "--json")
+	if code != ExitOK || !strings.Contains(out, "$KV.ABREACT_team.>") {
+		t.Fatalf("nats grants reactions failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = run("nats", "grants", "reactions", "--namespace", "team", "--write=false", "--json")
+	if code != ExitOK || strings.Contains(out, `"$KV.ABREACT_team.>"`) && !strings.Contains(out, `"subscribe"`) {
+		t.Fatalf("nats grants reactions RO failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var roReact map[string]any
+	_ = json.Unmarshal([]byte(out), &roReact)
+	pubMap, _ := roReact["publish"].(map[string]any)
+	pubJSON, _ := json.Marshal(pubMap)
+	if strings.Contains(string(pubJSON), "$KV.ABREACT_team.>") {
+		t.Fatalf("nats grants reactions --write=false must not allow KV publish writes: %s", out)
+	}
+
+	// Supervisor role (RW + RO)
+	code, out, errOut = run("nats", "grants", "--role", "supervisor", "--namespace", "team", "--json")
+	if code != ExitOK || !strings.Contains(out, "$KV.ABEXT_REGISTRY_team.>") || !strings.Contains(out, "$O.ABEXT_BLOBS_team.M.>") || !strings.Contains(out, "team.ext.ctrl.*.*") {
+		t.Fatalf("nats grants supervisor failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// Auto-session agent resolution when static config.agent is absent
+	code, out, errOut = run("nats", "grants", "--role", "agent", "--namespace", "team", "--json")
+	if code != ExitOK || !strings.Contains(out, `"team.rpc.`) {
+		t.Fatalf("nats grants agent auto-session failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// Missing role returns ExitUsage
+	code, _, _ = run("nats", "grants", "--json")
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage for nats grants without role, got %d", code)
+	}
+}
