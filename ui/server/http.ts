@@ -124,6 +124,11 @@ export function createUiHttpServer(config: UiConfig, facade: BusBridgeFacade): h
         return sendJson(res, 200, topology);
       }
 
+      if (req.method === 'GET' && pathname === '/api/rooms/archived') {
+        const rooms = await facade.getArchivedRooms();
+        return sendJson(res, 200, { rooms });
+      }
+
       const extMatch = req.method === 'GET' ? /^\/api\/extensions\/([^/]+)\/detail$/.exec(pathname) : null;
       if (extMatch && extMatch[1]) {
         const detail = await facade.getExtensionDetail(decodeURIComponent(extMatch[1]));

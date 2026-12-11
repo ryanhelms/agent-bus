@@ -2,6 +2,7 @@
 
 ## 2026-12-10
 
+- Updated the portable Web UI (`ui/`) for `v2.3.3` contracts: wired native `status.paused`/`paused_all` no-echo adapter pause display + banner reasons, MCP `no_register: true` passive reads, lazy archived room loading, `config_explain` provenance scrubbing, `nats_grants` role inspection + 5 JetStream KV buckets, passive-readonly mailbox hiding with truthful wiretap empty states, narrow-table fit layout, `ActorName` attribution for `paused_by`/`claimed_by`, digest-pinned `v2.3.3` container base, and a parallel `ui` GitHub Actions CI job.
 - Eliminated the blocking 5-second remote `agent-bus status --json` probe during `mcp-launch.mjs` startup (preventing Codex and other harnesses from racing past MCP `initialize`), shared a single token/TLS-aware `natsutil.ConnectionPool` across Directory, Mailbox/Records, Protocol Registry, and NATS adapter in `bus.Open`, and parallelized `BuildStatus` with single-scan records/pause reads in `v2.3.4`.
 - Added the portable Agent Bus Web UI (`ui/`, Preact + Signals + strict TypeScript client + zero-dependency Node 22 ESM bridge) and documented its operating modes (`readonly`/`operator`), fail-closed security boundaries, environment variables, and container deployment in `docs/architecture/web-ui.md`.
 - Fixed critical out-of-order cursor floor advancement in `Router.MarkHandled` and `Router.Receive`, exposed structured `paused` (`ALL` & per-adapter `paused_at`/`reason`/`paused_by`) + `paused_all` on `status --json`, and added `--no-register` / `AGENT_BUS_NO_REGISTER=1` passive read-only mode in `v2.3.3`.

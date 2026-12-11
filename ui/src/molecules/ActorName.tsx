@@ -6,6 +6,7 @@ export interface ActorNameProps {
   readonly operator?: OperatorAttribution | null;
   readonly signatureState?: SignatureState;
   readonly showSignature?: boolean;
+  readonly addressTitle?: string;
 }
 
 export function ActorName({
@@ -14,12 +15,13 @@ export function ActorName({
   operator = null,
   signatureState = 'none',
   showSignature = false,
+  addressTitle,
 }: ActorNameProps) {
   const label = actorKind === 'operator' && operator ? `@${operator.handle}` : displayName;
   const cls = `actor-name actor-name--${actorKind}`;
 
   return (
-    <span className={cls}>
+    <span className={cls} title={addressTitle}>
       <span>{label}</span>
       {actorKind === 'agent' && operator ? (
         <span className="actor-name__meta">operator @{operator.handle}</span>

@@ -3,6 +3,7 @@ import type {
   DoctorReport,
   ExtensionDetailPayload,
   NatsTopology,
+  RoomRecord,
   UiSnapshot,
 } from '../domain/types';
 
@@ -54,6 +55,13 @@ export class BusApiClient {
     const res = await fetch(this.url('/api/grants'), { cache: 'no-store' });
     if (!res.ok) throw new Error(await this.extractError(res));
     return (await res.json()) as NatsTopology;
+  }
+
+  async getArchivedRooms(): Promise<readonly RoomRecord[]> {
+    const res = await fetch(this.url('/api/rooms/archived'), { cache: 'no-store' });
+    if (!res.ok) throw new Error(await this.extractError(res));
+    const data = (await res.json()) as { rooms: RoomRecord[] };
+    return data.rooms;
   }
 
   async getExtensionDetail(name: string): Promise<ExtensionDetailPayload> {

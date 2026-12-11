@@ -49,9 +49,10 @@ export function DataTable<TRow>({
         const visibleColumns = columns.filter(
           (col) => !col.hasValue || items.some((row) => col.hasValue!(row)),
         );
+        const fitNarrow = visibleColumns.length <= 3;
         return (
           <div className="data-table-wrap">
-            <table className="data-table">
+            <table className={fitNarrow ? 'data-table data-table--fit' : 'data-table'}>
               {caption ? <caption>{caption}</caption> : null}
               <thead>
                 <tr>

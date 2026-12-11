@@ -125,12 +125,50 @@ export function navigate(next: Partial<AppRoute>): void {
   routeSignal.value = merged;
   railOpenSignal.value = false;
   if (typeof window !== 'undefined' && window.location.hash !== hash) {
-    window.location.hash = hash;
+    window.history.pushState(null, '', hash);
   }
 }
 
 export function navigateTab(tab: NavTab): void {
+  if (tab === 'trace') {
+    const snap = snapshotSignal.value;
+    const cur = routeSignal.value;
+    if (snap && !snap.status.identity) {
+      const firstOpen = snap.rooms.find((r) => r.state === 'open') ?? snap.rooms[0];
+      if (firstOpen && (cur.trace.kind === 'inbox' || cur.trace.kind === 'requests' || cur.trace.kind === 'timeouts')) {
+        navigate({ tab, trace: { kind: 'room', name: firstOpen.name }, selection: null, params: {} });
+        return;
+      }
+    }
+  }
   navigate({ tab, selection: null, params: {} });
+}
+
+function applyIncomingSnapshot(snap: UiSnapshot): void {
+  batch(() => {
+    snapshotSignal.value = snap;
+    loadStatusSignal.value = 'ready';
+    loadErrorSignal.value = null;
+    if (snap.doctor) {
+      doctorStateSignal.value = { status: 'ready', data: snap.doctor, error: null };
+    }
+    // R1: Passive readonly bridge without identity has no mailbox; land on first room.
+    const cur = routeSignal.value;
+    if (
+      !snap.status.identity &&
+      cur.tab === 'trace' &&
+      (cur.trace.kind === 'inbox' || cur.trace.kind === 'requests' || cur.trace.kind === 'timeouts')
+    ) {
+      const firstRoom = snap.rooms.find((r) => r.state === 'open') ?? snap.rooms[0];
+      if (firstRoom) {
+        const nextRoute: AppRoute = { ...cur, trace: { kind: 'room', name: firstRoom.name } };
+        routeSignal.value = nextRoute;
+        if (typeof window !== 'undefined') {
+          window.history.replaceState(null, '', buildHashRoute(nextRoute));
+        }
+      }
+    }
+  });
 }
 
 export function navigateTrace(trace: TraceScope): void {
@@ -155,14 +193,7 @@ export async function refreshSnapshot(): Promise<void> {
   loadStatusSignal.value = snapshotSignal.value ? 'ready' : 'loading';
   try {
     const snap = await busApi.getSnapshot();
-    batch(() => {
-      snapshotSignal.value = snap;
-      loadStatusSignal.value = 'ready';
-      loadErrorSignal.value = null;
-      if (snap.doctor) {
-        doctorStateSignal.value = { status: 'ready', data: snap.doctor, error: null };
-      }
-    });
+    applyIncomingSnapshot(snap);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     batch(() => {
@@ -170,6 +201,31 @@ export async function refreshSnapshot(): Promise<void> {
       loadErrorSignal.value = msg;
     });
   }
+}
+
+let archivedFetchPromise: Promise<void> | null = null;
+export async function loadArchivedRooms(): Promise<void> {
+  if (archivedFetchPromise) return archivedFetchPromise;
+  archivedFetchPromise = busApi
+    .getArchivedRooms()
+    .then((archived) => {
+      const snap = snapshotSignal.value;
+      if (!snap || archived.length === 0) return;
+      const byName = new Map(snap.rooms.map((r) => [r.name, r]));
+      for (const room of archived) {
+        byName.set(room.name, room);
+      }
+      const merged = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+      snapshotSignal.value = {
+        ...snap,
+        rooms: merged,
+        archivedRoomsCount: Math.max(snap.archivedRoomsCount, merged.filter((r) => r.state === 'archived').length),
+      };
+    })
+    .catch(() => {
+      archivedFetchPromise = null;
+    });
+  return archivedFetchPromise;
 }
 
 export async function loadDoctor(offline = false): Promise<void> {
@@ -257,6 +313,7 @@ export function startStoreLifecycle(): () => void {
     routeSignal.value = parseHashRoute(window.location.hash);
   };
   window.addEventListener('hashchange', onHashChange);
+  window.addEventListener('popstate', onHashChange);
 
   const onKeyDown = (e: KeyboardEvent): void => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -278,14 +335,7 @@ export function startStoreLifecycle(): () => void {
 
   const stopStream = busApi.connectStream({
     onSnapshot(snap) {
-      batch(() => {
-        snapshotSignal.value = snap;
-        loadStatusSignal.value = 'ready';
-        loadErrorSignal.value = null;
-        if (snap.doctor) {
-          doctorStateSignal.value = { status: 'ready', data: snap.doctor, error: null };
-        }
-      });
+      applyIncomingSnapshot(snap);
     },
     onStateChange(status, attempt, reason) {
       connectionSignal.value = { status, attempt, reason };
@@ -328,6 +378,7 @@ export function startStoreLifecycle(): () => void {
     clearInterval(presenceTimer);
     mq?.removeEventListener('change', onMediaChange);
     window.removeEventListener('hashchange', onHashChange);
+    window.removeEventListener('popstate', onHashChange);
     window.removeEventListener('keydown', onKeyDown);
     document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('pagehide', onPageHide);

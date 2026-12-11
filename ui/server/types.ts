@@ -53,6 +53,7 @@ export interface RoomRecord {
   readonly state: 'open' | 'archived';
   readonly archivedAt: string | null;
   readonly refs: readonly string[];
+  readonly membersKnown: boolean;
   readonly members: readonly RoomMember[];
   readonly viewers: readonly RoomViewer[];
 }
@@ -172,6 +173,7 @@ export interface EnrollAutoStatus {
 export interface AdapterState {
   readonly adapter: string;
   readonly paused: boolean;
+  readonly pausedViaAll: boolean;
   readonly pausedSince: string | null;
   readonly pausedBy: string | null;
   readonly reason: string | null;
@@ -245,6 +247,8 @@ export interface UiSnapshot {
   readonly mode: UiMode;
   readonly actingOperator: OperatorAttribution | null;
   readonly sourceKind: 'mcp' | 'cli';
+  readonly wiretapConfigured: boolean;
+  readonly archivedRoomsCount: number;
   readonly status: StatusSummary;
   readonly adapters: readonly AdapterState[];
   readonly service: ServiceStatus;

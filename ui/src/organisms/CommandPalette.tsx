@@ -17,6 +17,8 @@ export interface CommandPaletteProps {
 
 export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const selectedRef = useRef(false);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
 
@@ -24,11 +26,19 @@ export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
     const el = dialogRef.current;
     if (!el) return;
     if (open && !el.open) {
+      openerRef.current =
+        typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      selectedRef.current = false;
       setQuery('');
       setActiveIdx(0);
       el.showModal();
     } else if (!open && el.open) {
       el.close();
+      if (!selectedRef.current && openerRef.current && openerRef.current.isConnected) {
+        openerRef.current.focus();
+      }
     }
   }, [open]);
 
@@ -43,6 +53,7 @@ export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
     : items;
 
   const choose = (item: PaletteItem): void => {
+    selectedRef.current = true;
     onClose();
     item.onSelect();
   };

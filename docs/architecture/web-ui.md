@@ -6,7 +6,7 @@ status: stable
 tags: [web-ui, architecture, security, deployment, sse, mcp]
 generated:
   by: agent-bus/ui
-  at: "2026-12-10T23:45:00Z"
+  at: "2026-12-10T23:58:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
@@ -41,7 +41,7 @@ The bridge enforces a fail-closed, transport-only security model:
 
 | Mode | `AGENT_BUS_UI_MODE` | Behavior |
 |---|---|---|
-| **Read-only (default)** | `readonly` | Passive inspection only. Passes `AGENT_BUS_NO_REGISTER=1` so the UI never creates a directory session entry in `identity list`. Every `POST /api/actions/*` returns HTTP `403`. |
+| **Read-only (default)** | `readonly` | Passive inspection only. Passes `AGENT_BUS_NO_REGISTER=1` and MCP `no_register: true` on `status` and `room_list` so the UI never creates a directory session entry in `identity list`. When running passively with no identity, the Mailbox section is hidden and Trace lands on the first room (explaining when `AGENT_BUS_UI_WIRETAP` is needed to observe room traffic). Every `POST /api/actions/*` returns HTTP `403`. |
 | **Operator** | `operator` | Enables bounded operator actions (`send`, `reply`, `ack`, `room_create`, `room_invite`, `room_archive`, `adapter_pause`, `adapter_resume`, `doctor`) through a frozen action registry. Fails closed at startup unless operator identity is explicitly configured server-side. |
 
 ### Operator Identity & Human-Gated Actions
@@ -97,7 +97,7 @@ PORT=4173 HOST=127.0.0.1 node dist/server/index.js
 
 ### Container Deployment (`ui/Dockerfile`)
 
-`ui/Dockerfile` builds a multi-stage, non-root (`65532:65532`) Node 22 Slim image bundling only the compiled ESM bridge, static Vite assets, and the pinned `agent-bus` binary (`ARG AGENT_BUS_IMAGE`) with zero runtime `node_modules`:
+`ui/Dockerfile` builds a multi-stage, non-root (`65532:65532`) Node 22 Alpine image bundling only the compiled ESM bridge, static Vite assets, and the digest-pinned `agent-bus` binary (`ARG AGENT_BUS_IMAGE`) with zero runtime `node_modules`:
 
 ```bash
 docker build -t agent-bus-ui ./ui

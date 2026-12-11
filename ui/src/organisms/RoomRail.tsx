@@ -8,38 +8,46 @@ import { RailItem } from '../molecules/RailItem';
 
 export interface RoomRailProps {
   readonly open: boolean;
+  readonly hasIdentity: boolean;
   readonly scope: TraceScope;
   readonly inboxUnread: number;
   readonly openRequestsCount: number;
   readonly timeoutsCount: number;
   readonly rooms: readonly RoomRecord[];
+  readonly archivedCount: number;
   readonly roomUnread: Readonly<Record<string, number>>;
   readonly directPeers: readonly { readonly peer: string; readonly label: string; readonly unread: number }[];
   readonly mode: UiMode;
   readonly onSelectScope: (scope: TraceScope) => void;
+  readonly onExpandArchived?: () => void;
   readonly onCreateRoom?: (name: string, purpose: string) => Promise<boolean>;
 }
 
 export function RoomRail({
   open,
+  hasIdentity,
   scope,
   inboxUnread,
   openRequestsCount,
   timeoutsCount,
   rooms,
+  archivedCount,
   roomUnread,
   directPeers,
   mode,
   onSelectScope,
+  onExpandArchived,
   onCreateRoom,
 }: RoomRailProps) {
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [newPurpose, setNewPurpose] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
 
   const openRooms = rooms.filter((r) => r.state === 'open');
   const archivedRooms = rooms.filter((r) => r.state === 'archived');
+  const totalArchived = Math.max(archivedCount, archivedRooms.length);
 
   const submitCreate = async (): Promise<void> => {
     if (!onCreateRoom || !newName.trim()) return;
@@ -55,35 +63,37 @@ export function RoomRail({
 
   return (
     <aside className={open ? 'room-rail room-rail--open' : 'room-rail'} aria-label="Bus channels">
-      <section className="room-rail__section" aria-label="Mailbox">
-        <div className="room-rail__heading">
-          <span>Mailbox</span>
-        </div>
-        <RailItem
-          label="Inbox"
-          count={inboxUnread}
-          active={scope.kind === 'inbox'}
-          onClick={() => onSelectScope({ kind: 'inbox' })}
-        />
-        {openRequestsCount > 0 ? (
+      {hasIdentity ? (
+        <section className="room-rail__section" aria-label="Mailbox">
+          <div className="room-rail__heading">
+            <span>Mailbox</span>
+          </div>
           <RailItem
-            label="Open requests"
-            count={openRequestsCount}
-            countTone="warn"
-            active={scope.kind === 'requests'}
-            onClick={() => onSelectScope({ kind: 'requests' })}
+            label="Inbox"
+            count={inboxUnread}
+            active={scope.kind === 'inbox'}
+            onClick={() => onSelectScope({ kind: 'inbox' })}
           />
-        ) : null}
-        {timeoutsCount > 0 ? (
-          <RailItem
-            label="Timeouts"
-            count={timeoutsCount}
-            countTone="bad"
-            active={scope.kind === 'timeouts'}
-            onClick={() => onSelectScope({ kind: 'timeouts' })}
-          />
-        ) : null}
-      </section>
+          {openRequestsCount > 0 ? (
+            <RailItem
+              label="Open requests"
+              count={openRequestsCount}
+              countTone="warn"
+              active={scope.kind === 'requests'}
+              onClick={() => onSelectScope({ kind: 'requests' })}
+            />
+          ) : null}
+          {timeoutsCount > 0 ? (
+            <RailItem
+              label="Timeouts"
+              count={timeoutsCount}
+              countTone="bad"
+              active={scope.kind === 'timeouts'}
+              onClick={() => onSelectScope({ kind: 'timeouts' })}
+            />
+          ) : null}
+        </section>
+      ) : null}
 
       <section className="room-rail__section" aria-label="Rooms">
         <div className="room-rail__heading">
@@ -142,8 +152,16 @@ export function RoomRail({
           />
         ))}
 
-        {archivedRooms.length > 0 ? (
-          <Disclosure summary={`Archived (${archivedRooms.length})`}>
+        {totalArchived > 0 ? (
+          <Disclosure
+            summary={`Archived (${totalArchived})`}
+            onToggle={(isOpen) => {
+              if (isOpen && !archivedExpanded) {
+                setArchivedExpanded(true);
+                onExpandArchived?.();
+              }
+            }}
+          >
             {archivedRooms.map((room) => (
               <RailItem
                 key={room.name}

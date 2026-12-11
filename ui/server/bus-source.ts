@@ -35,9 +35,14 @@ interface PendingRpc {
 }
 
 const TOOL_TO_CLI: Readonly<Record<string, (args: Record<string, unknown>) => string[]>> = {
-  status: () => ['status'],
+  status: (a) => (a['no_register'] ? ['status', '--no-register'] : ['status']),
   identity_list: () => ['identity', 'list'],
-  room_list: () => ['room', 'list', '--all'],
+  room_list: (a) => [
+    'room',
+    'list',
+    ...(a['state'] === 'archived' ? ['--state', 'archived'] : ['--all']),
+    ...(a['no_register'] ? ['--no-register'] : []),
+  ],
   room_members: (a) => ['room', 'members', String(a['name'] ?? a['room'] ?? '')],
   inbox: (a) => {
     const out = ['inbox'];
@@ -58,7 +63,7 @@ const TOOL_TO_CLI: Readonly<Record<string, (args: Record<string, unknown>) => st
   enroll_pending: () => ['enroll', 'pending'],
   enroll_auto_status: () => ['enroll', 'auto-status'],
   doctor: (a) => (a['offline'] ? ['doctor', '--offline'] : ['doctor']),
-  config_explain: () => ['config', 'explain'],
+  config_explain: (a) => (a['no_register'] ? ['config', 'explain', '--no-register'] : ['config', 'explain']),
   service_status: () => ['service', 'status'],
   update_status: () => ['update', 'status'],
 };

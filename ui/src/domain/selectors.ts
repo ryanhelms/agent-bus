@@ -232,24 +232,27 @@ export function middleTruncate(value: string, max = 18): string {
   return `${value.slice(0, keep)}…${value.slice(value.length - keep)}`;
 }
 
-export function formatRoomPresence(room: RoomRecord): string {
-  const members = room.members.length;
-  const memberWord = members === 1 ? 'member' : 'members';
+export function formatRoomPresence(room: RoomRecord): string | null {
   const opViewers = room.viewers.filter((v) => v.actorKind === 'operator').length;
-  if (opViewers > 0) {
-    const opWord = opViewers === 1 ? 'operator' : 'operators';
-    return `${members} ${memberWord}, ${opViewers} ${opWord} viewing`;
-  }
   const allViewers = room.viewers.length;
-  if (allViewers > 0) {
-    const vWord = allViewers === 1 ? 'viewer' : 'viewers';
-    return `${members} ${memberWord}, ${allViewers} ${vWord}`;
+  let viewerPart = '';
+  if (opViewers > 0) {
+    viewerPart = `${opViewers} ${opViewers === 1 ? 'operator' : 'operators'} viewing`;
+  } else if (allViewers > 0) {
+    viewerPart = `${allViewers} ${allViewers === 1 ? 'viewer' : 'viewers'}`;
   }
-  return `${members} ${memberWord}`;
+
+  if (!room.membersKnown) {
+    return viewerPart || null;
+  }
+
+  const members = room.members.length;
+  const memberPart = `${members} ${members === 1 ? 'member' : 'members'}`;
+  return viewerPart ? `${memberPart}, ${viewerPart}` : memberPart;
 }
 
 export function activePausedAdapters(adapters: readonly AdapterState[]): readonly AdapterState[] {
-  return adapters.filter((a) => a.paused);
+  return adapters.filter((a) => a.paused && !a.pausedViaAll);
 }
 
 export function parseSelectionParam(raw: string | null | undefined): SelectionTarget | null {

@@ -5,6 +5,7 @@ import { Mono } from '../atoms/Mono';
 import { EmptyCell } from '../atoms/Primitives';
 import { Select } from '../atoms/Select';
 import { Time } from '../atoms/Time';
+import { buildActorDisplayMap } from '../domain/selectors';
 import type {
   AdapterState,
   ConfigExplainRow,
@@ -14,8 +15,8 @@ import type {
   NatsGrant,
   ThemePreference,
 } from '../domain/types';
+import { ActorName } from '../molecules/ActorName';
 import { AsyncRegion } from '../molecules/AsyncRegion';
-import { ConfirmButton } from '../molecules/ConfirmButton';
 import { DataTable, type TableColumn } from '../molecules/DataTable';
 import { Disclosure } from '../molecules/Disclosure';
 import { Field } from '../molecules/Field';
@@ -97,8 +98,27 @@ export function HealthPage() {
 
   const summary = snap?.status;
   const adapters = snap?.adapters ?? [];
+  const identities = snap?.identities ?? [];
   const service = snap?.service;
   const updates = snap?.updates;
+
+  // H2: Resolve paused_by addresses through G3 collision-aware ActorName
+  const idByAddr = new Map(identities.map((i) => [i.address, i]));
+  const pauseActorLabels = buildActorDisplayMap(
+    adapters
+      .filter((a) => !a.pausedViaAll && Boolean(a.pausedBy))
+      .map((a) => {
+        const addr = a.pausedBy!;
+        const id = idByAddr.get(addr);
+        return {
+          address: addr,
+          actorKind: id?.actorKind ?? 'agent',
+          operator: id?.operator ?? null,
+          alias: id?.alias ?? null,
+          agentName: id?.agentName ?? null,
+        };
+      }),
+  );
 
   const statusItems: KeyValueItem[] = [
     { term: 'Version', value: summary?.version, mono: true },
@@ -113,57 +133,69 @@ export function HealthPage() {
     {
       key: 'state',
       header: 'State',
-      render: (a) => (a.paused ? <Badge tone="bad">paused</Badge> : <span className="text-plain">active</span>),
+      render: (a) =>
+        a.pausedViaAll ? (
+          <span className="text-muted">paused via ALL</span>
+        ) : a.paused ? (
+          <Badge tone="bad">paused</Badge>
+        ) : (
+          <span className="text-plain">active</span>
+        ),
     },
     {
       key: 'since',
       header: 'Paused since',
-      render: (a) => <Time iso={a.pausedSince} emptyCell />,
-      hasValue: (a) => Boolean(a.pausedSince),
+      render: (a) => (a.pausedViaAll ? <EmptyCell /> : <Time iso={a.pausedSince} emptyCell />),
+      hasValue: (a) => !a.pausedViaAll && Boolean(a.pausedSince),
     },
     {
       key: 'by',
       header: 'Paused by',
-      render: (a) => (a.pausedBy ? <Mono value={a.pausedBy} ellipsis /> : <EmptyCell />),
-      hasValue: (a) => Boolean(a.pausedBy),
+      render: (a) => {
+        if (a.pausedViaAll || !a.pausedBy) return <EmptyCell />;
+        const id = idByAddr.get(a.pausedBy);
+        return (
+          <ActorName
+            displayName={pauseActorLabels.get(a.pausedBy) ?? a.pausedBy}
+            actorKind={id?.actorKind ?? 'agent'}
+            operator={id?.operator ?? null}
+            addressTitle={a.pausedBy}
+          />
+        );
+      },
+      hasValue: (a) => !a.pausedViaAll && Boolean(a.pausedBy),
+    },
+    {
+      key: 'reason',
+      header: 'Reason',
+      render: (a) => (!a.pausedViaAll && a.reason ? a.reason : <EmptyCell />),
+      hasValue: (a) => !a.pausedViaAll && Boolean(a.reason),
     },
     ...(mode === 'operator'
       ? [
           {
             key: 'action',
             header: 'Action',
+            // H1: When ALL is paused, the banner is the sole place for Resume ALL.
+            // Hide Action on ALL-paused and pausedViaAll rows; auto-hide column if no row has an action.
+            hasValue: (a: AdapterState) => !(a.pausedViaAll || (a.adapter === 'ALL' && a.paused)),
             render: (a: AdapterState) =>
-              a.paused ? (
-                a.adapter === 'ALL' ? (
-                  <ConfirmButton
-                    label="Resume"
-                    confirmPrompt="Resume all adapters?"
-                    confirmLabel="Resume all"
-                    variant="primary"
-                    size="sm"
-                    loading={busyAdapter === a.adapter}
-                    onConfirm={() => {
-                      setBusyAdapter(a.adapter);
-                      void runOperatorAction('adapter_resume', { adapter: a.adapter }).finally(() =>
-                        setBusyAdapter(null),
-                      );
-                    }}
-                  />
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={busyAdapter === a.adapter}
-                    onClick={() => {
-                      setBusyAdapter(a.adapter);
-                      void runOperatorAction('adapter_resume', { adapter: a.adapter }).finally(() =>
-                        setBusyAdapter(null),
-                      );
-                    }}
-                  >
-                    Resume
-                  </Button>
-                )
+              a.pausedViaAll || (a.adapter === 'ALL' && a.paused) ? (
+                <EmptyCell />
+              ) : a.paused ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={busyAdapter === a.adapter}
+                  onClick={() => {
+                    setBusyAdapter(a.adapter);
+                    void runOperatorAction('adapter_resume', { adapter: a.adapter }).finally(() =>
+                      setBusyAdapter(null),
+                    );
+                  }}
+                >
+                  Resume
+                </Button>
               ) : (
                 <Button
                   size="sm"
@@ -302,40 +334,44 @@ export function HealthPage() {
                   }}
                 />
 
-                <h3>NATS stream and buckets</h3>
-                <AsyncRegion
-                  status={topoState.status}
-                  data={topoState.data}
-                  isEmpty={(t) => t === null}
-                  error={topoState.error}
-                  onRetry={() => void loadConfigAndTopology()}
-                  empty={{
-                    title: 'NATS topology unavailable',
-                    description: 'Stream, buckets, and subject grants appear when using NATS.',
-                  }}
-                >
-                  {(topo) => (
-                    <div className="inspector__section">
-                      <KeyValueList items={[{ term: 'Stream', value: topo!.stream, mono: true }]} />
-                      <DataTable
-                        columns={BUCKET_COLUMNS}
-                        rows={topo!.buckets}
-                        getKey={(b) => b.name}
-                        empty={{ title: 'No KV buckets reported', description: 'JetStream buckets appear here when provisioned.' }}
-                      />
-                      <h3>Subject grants</h3>
-                      <DataTable
-                        columns={GRANT_COLUMNS}
-                        rows={topo!.grants}
-                        getKey={(g) => g.subject}
-                        empty={{
-                          title: 'No subject grants reported',
-                          description: 'Least-privilege subject permissions appear when MCP nats_grants is available.',
-                        }}
-                      />
-                    </div>
-                  )}
-                </AsyncRegion>
+                {summary?.busMode === 'nats' ? (
+                  <>
+                    <h3>NATS stream and buckets</h3>
+                    <AsyncRegion
+                      status={topoState.status}
+                      data={topoState.data}
+                      isEmpty={(t) => t === null}
+                      error={topoState.error}
+                      onRetry={() => void loadConfigAndTopology()}
+                      empty={{
+                        title: 'NATS topology unavailable',
+                        description: 'Stream, buckets, and subject grants appear when using NATS.',
+                      }}
+                    >
+                      {(topo) => (
+                        <div className="inspector__section">
+                          <KeyValueList items={[{ term: 'Stream', value: topo!.stream, mono: true }]} />
+                          <DataTable
+                            columns={BUCKET_COLUMNS}
+                            rows={topo!.buckets}
+                            getKey={(b) => b.name}
+                            empty={{ title: 'No KV buckets reported', description: 'JetStream buckets appear here when provisioned.' }}
+                          />
+                          <h3>Subject grants</h3>
+                          <DataTable
+                            columns={GRANT_COLUMNS}
+                            rows={topo!.grants}
+                            getKey={(g) => g.subject}
+                            empty={{
+                              title: 'No subject grants reported',
+                              description: 'Least-privilege subject permissions appear when MCP nats_grants is available.',
+                            }}
+                          />
+                        </div>
+                      )}
+                    </AsyncRegion>
+                  </>
+                ) : null}
               </div>
             </Disclosure>
           </section>

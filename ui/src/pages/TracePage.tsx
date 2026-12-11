@@ -22,6 +22,7 @@ import { RoomRail } from '../organisms/RoomRail';
 import {
   actingOperatorSignal,
   actionErrorSignal,
+  loadArchivedRooms,
   loadErrorSignal,
   loadStatusSignal,
   modeSignal,
@@ -53,6 +54,8 @@ export function TracePage() {
   const openRequestIds = snap?.openRequestIds ?? [];
   const timeoutIds = snap?.timeoutIds ?? [];
   const selfIdentity = snap?.status.identity ?? null;
+  const hasIdentity = Boolean(selfIdentity);
+  const wiretapConfigured = snap?.wiretapConfigured ?? false;
 
   const idByAddr = new Map(identities.map((i) => [i.address, i]));
   const scope = route.trace;
@@ -173,15 +176,18 @@ export function TracePage() {
       rail={
         <RoomRail
           open={railOpen}
+          hasIdentity={hasIdentity}
           scope={scope}
           inboxUnread={unreadPriorityCount(envelopes)}
           openRequestsCount={openRequestIds.length}
           timeoutsCount={timeoutIds.length}
           rooms={rooms}
+          archivedCount={snap?.archivedRoomsCount ?? 0}
           roomUnread={roomUnread}
           directPeers={directList}
           mode={mode}
           onSelectScope={navigateTrace}
+          onExpandArchived={() => void loadArchivedRooms()}
           onCreateRoom={(name, purpose) => runOperatorAction('room_create', { name, purpose })}
         />
       }
@@ -206,16 +212,30 @@ export function TracePage() {
           status={status}
           error={loadError}
           onRetry={() => void refreshSnapshot()}
-          empty={{
-            title: 'No envelopes in this view',
-            description: 'Envelopes appear on the bus datum as agents and operators communicate.',
-            command: 'agent-bus send <peer> PROGRESS "Subject" "Body"',
-            action: (
-              <span className="field__hint">
-                Press <Kbd>⌘K</Kbd> to jump to a room, view, or envelope id.
-              </span>
-            ),
-          }}
+          empty={
+            !hasIdentity && !wiretapConfigured && scope.kind === 'room'
+              ? {
+                  title: 'Room traffic is not visible',
+                  description: 'This bridge has no wiretap source.',
+                  command: "AGENT_BUS_UI_WIRETAP=<path to the wiretap extension's NDJSON sink>",
+                }
+              : !hasIdentity && !wiretapConfigured
+                ? {
+                    title: 'No rooms on this bus',
+                    description: 'This passive bridge has no mailbox identity and no wiretap source.',
+                    command: "AGENT_BUS_UI_WIRETAP=<path to the wiretap extension's NDJSON sink>",
+                  }
+                : {
+                    title: 'No envelopes in this view',
+                    description: 'Envelopes appear on the bus datum as agents and operators communicate.',
+                    command: 'agent-bus send <peer> PROGRESS "Subject" "Body"',
+                    action: (
+                      <span className="field__hint">
+                        Press <Kbd>⌘K</Kbd> to jump to a room, view, or envelope id.
+                      </span>
+                    ),
+                  }
+          }
           renderRow={(env) => {
             const parent = env.replyTo ? envById.get(env.replyTo) : undefined;
             return (

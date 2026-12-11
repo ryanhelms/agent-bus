@@ -61,3 +61,20 @@ jobs:
             }
           '
           claude plugin validate --strict plugins/agent-bus
+
+  ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies
+        run: npm ci
+      - name: Typecheck, test, and build portable Web UI
+        run: npm run typecheck && npm test && npm run build

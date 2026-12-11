@@ -11,12 +11,15 @@ import {
   priorityOf,
 } from '../src/domain/selectors';
 import type { EnvelopeRecord, RoomRecord } from '../src/domain/types';
+import { ActorName } from '../src/molecules/ActorName';
 import { DataTable, type TableColumn } from '../src/molecules/DataTable';
 import { EnvelopeRow } from '../src/molecules/EnvelopeRow';
 import { KeyValueList } from '../src/molecules/KeyValueList';
 import { StatusBadge } from '../src/molecules/StatusBadge';
 import { EnvelopeDetail } from '../src/organisms/EnvelopeDetail';
+import { Inspector } from '../src/organisms/Inspector';
 import { KillSwitchBanner } from '../src/organisms/KillSwitchBanner';
+import { RoomRail } from '../src/organisms/RoomRail';
 
 describe('domain selectors', () => {
   it('classifies envelope priority accurately', () => {
@@ -47,6 +50,7 @@ describe('domain selectors', () => {
       state: 'open',
       archivedAt: null,
       refs: [],
+      membersKnown: true,
       members: [
         { address: 'a', actorKind: 'agent', status: 'member', at: null },
         { address: 'b', actorKind: 'operator', status: 'member', at: null },
@@ -63,6 +67,10 @@ describe('domain selectors', () => {
       ],
     };
     expect(formatRoomPresence(room)).toBe('2 members, 1 operator viewing');
+    // H3: absent members omits member count; explicit empty members array shows "0 members"
+    expect(formatRoomPresence({ ...room, membersKnown: false, members: [], viewers: [] })).toBeNull();
+    expect(formatRoomPresence({ ...room, membersKnown: false, members: [] })).toBe('1 operator viewing');
+    expect(formatRoomPresence({ ...room, membersKnown: true, members: [], viewers: [] })).toBe('0 members');
     expect(isLagging(1, 2)).toBe(true);
     expect(isLagging(2, 2)).toBe(false);
     expect(middleTruncate('abcdefghijklmnopqrstuvwxyz', 10)).toBe('abcd…wxyz');
@@ -255,21 +263,138 @@ describe('EnvelopeRow, EnvelopeDetail, KeyValueList, StatusBadge & KillSwitchBan
     sb.unmount();
   });
 
-  it('requires two-step inline confirmation before resuming ALL adapters', () => {
+  it('requires two-step inline confirmation before resuming ALL adapters and renders reason', () => {
     const onResume = vi.fn();
-    const { getByRole } = render(
+    const { getByRole, container } = render(
       <KillSwitchBanner
         pausedAdapters={[
-          { adapter: 'ALL', paused: true, pausedSince: '2026-12-10T14:02:00Z', pausedBy: 'alice', reason: 'test' },
+          {
+            adapter: 'ALL',
+            paused: true,
+            pausedViaAll: false,
+            pausedSince: '2026-12-10T14:02:00Z',
+            pausedBy: 'alice',
+            reason: 'maintenance window',
+          },
         ]}
         mode="operator"
         busy={false}
         onResume={onResume}
       />,
     );
+    expect(container.textContent).toContain('maintenance window');
     fireEvent.click(getByRole('button', { name: 'Resume' }));
     expect(onResume).not.toHaveBeenCalled();
     fireEvent.click(getByRole('button', { name: 'Resume all' }));
     expect(onResume).toHaveBeenCalledWith('ALL');
+  });
+
+  it('applies DataTable fit mode only for <= 3 visible columns (R2)', () => {
+    interface Row {
+      readonly id: string;
+      readonly a: string;
+      readonly b: string;
+      readonly c: string;
+    }
+    const narrow = render(
+      <DataTable<Row>
+        columns={[
+          { key: 'id', header: 'Adapter', render: (r) => r.id },
+          { key: 'a', header: 'State', render: (r) => r.a },
+        ]}
+        rows={[{ id: 'nats', a: 'active', b: '', c: '' }]}
+        getKey={(r) => r.id}
+        empty={{ title: 'Empty', description: 'None' }}
+      />,
+    );
+    expect(narrow.container.querySelector('table')?.classList.contains('data-table--fit')).toBe(true);
+    narrow.unmount();
+
+    const wide = render(
+      <DataTable<Row>
+        columns={[
+          { key: 'id', header: 'Id', render: (r) => r.id },
+          { key: 'a', header: 'A', render: (r) => r.a },
+          { key: 'b', header: 'B', render: (r) => r.b },
+          { key: 'c', header: 'C', render: (r) => r.c },
+        ]}
+        rows={[{ id: '1', a: 'a', b: 'b', c: 'c' }]}
+        getKey={(r) => r.id}
+        empty={{ title: 'Empty', description: 'None' }}
+      />,
+    );
+    expect(wide.container.querySelector('table')?.classList.contains('data-table--fit')).toBe(false);
+    wide.unmount();
+  });
+
+  it('hides Mailbox in RoomRail when bridge has no identity and lazily triggers archived load (R1)', () => {
+    const onExpandArchived = vi.fn();
+    const view = render(
+      <RoomRail
+        open={true}
+        hasIdentity={false}
+        scope={{ kind: 'room', name: 'ops' }}
+        inboxUnread={0}
+        openRequestsCount={0}
+        timeoutsCount={0}
+        rooms={[
+          { name: 'ops', owner: 'a', purpose: null, isPrivate: false, state: 'open', archivedAt: null, refs: [], membersKnown: true, members: [], viewers: [] },
+        ]}
+        archivedCount={2}
+        roomUnread={{}}
+        directPeers={[]}
+        mode="readonly"
+        onSelectScope={() => {}}
+        onExpandArchived={onExpandArchived}
+      />,
+    );
+    expect(view.queryByText('Mailbox')).toBeNull();
+    expect(view.queryByText('Inbox')).toBeNull();
+    expect(view.getByText('#ops')).toBeTruthy();
+    const details = view.container.querySelector('details');
+    expect(details).toBeTruthy();
+    if (details) {
+      details.open = true;
+      fireEvent(details, new Event('toggle'));
+    }
+    expect(onExpandArchived).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
+  it('restores focus to the opening trigger when Inspector closes', () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Open row';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    const view = render(
+      <Inspector title="Detail" onClose={() => {}}>
+        <p>Body</p>
+      </Inspector>,
+    );
+    const closeBtn = view.getByRole('button', { name: 'Close inspector' });
+    closeBtn.focus();
+    expect(document.activeElement).toBe(closeBtn);
+
+    view.unmount();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
+  it('renders ActorName with display name, tone, and full address in title attribute (H2)', () => {
+    const view = render(
+      <ActorName
+        displayName="portable-ui-cli"
+        actorKind="agent"
+        operator={{ handle: 'ryan', name: 'Ryan Helms' }}
+        addressTitle="portable-ui-cli-513dec1e89"
+      />,
+    );
+    const el = view.container.querySelector('.actor-name');
+    expect(el?.getAttribute('title')).toBe('portable-ui-cli-513dec1e89');
+    expect(view.getByText('portable-ui-cli')).toBeTruthy();
+    expect(view.getByText('operator @ryan')).toBeTruthy();
+    view.unmount();
   });
 });

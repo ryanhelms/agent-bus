@@ -2,7 +2,7 @@ import type { UiConfig } from './config.js';
 import type { BusSource } from './bus-source.js';
 import { createActionError, resolveAction } from './actions.js';
 import { SseEventHub, type SseSink } from './event-hub.js';
-import { scrubText, scrubValue, stripEndpointCredentials } from './scrub.js';
+import { scrubFilePath, scrubText, scrubValue, stripEndpointCredentials } from './scrub.js';
 import { WiretapTailer } from './wiretap.js';
 import type {
   AdapterState,
@@ -85,6 +85,9 @@ export class BusBridgeFacade {
     identity: null,
   };
   private adapters: AdapterState[] = [];
+  private busNamespace = 'bus';
+  private busStream: string | null = null;
+  private archivedRoomsCount = 0;
   private readonly localPauseOverlay = new Map<string, { since: string; by: string | null; reason: string | null }>();
   private service: ServiceStatus = { state: 'unknown', uptime: null, healthy: false };
   private updates: UpdateStatus = { currentVersion: null, latestVersion: null, updateAvailable: false };
@@ -222,6 +225,8 @@ export class BusBridgeFacade {
       .sort((a, b) => a.ts.localeCompare(b.ts) || a.seq - b.seq)
       .slice(-500);
 
+    const archivedInMap = rooms.filter((r) => r.state === 'archived').length;
+
     return {
       ts: new Date().toISOString(),
       ready: this.ready,
@@ -231,6 +236,8 @@ export class BusBridgeFacade {
       mode: this.config.mode,
       actingOperator: this.config.mode === 'operator' ? actingOperator : null,
       sourceKind: this.source.kind,
+      wiretapConfigured: Boolean(this.config.wiretapPath),
+      archivedRoomsCount: Math.max(this.archivedRoomsCount, archivedInMap),
       status: this.statusSummary,
       adapters: this.adapters,
       service: this.service,
@@ -266,11 +273,12 @@ export class BusBridgeFacade {
   }
 
   private async doRefreshAll(): Promise<void> {
+    const passiveArgs = this.config.mode === 'readonly' ? { no_register: true } : {};
     // Strictly read-only tools — never calls identity_ensure or mutating commands.
     const results = await Promise.allSettled([
-      this.source.callTool<unknown>('status'),
+      this.source.callTool<unknown>('status', passiveArgs),
       this.source.callTool<unknown>('identity_list'),
-      this.source.callTool<unknown>('room_list'),
+      this.source.callTool<unknown>('room_list', passiveArgs),
       this.source.callTool<unknown>('inbox', { all: true, peek: true, limit: 250 }),
       this.source.callTool<unknown>('requests'),
       this.source.callTool<unknown>('timeouts'),
@@ -366,10 +374,11 @@ export class BusBridgeFacade {
         const room = roomsNeedingMembers[i];
         const res = memberResults[i];
         if (room && res?.status === 'fulfilled') {
-          const parsedMembers = this.normalizeRoomMembers(res.value);
-          if (parsedMembers.length > 0) {
+          const hasExplicitList = Array.isArray(res.value) || Array.isArray(asObj(res.value)?.['members']);
+          if (hasExplicitList) {
+            const parsedMembers = this.normalizeRoomMembers(res.value);
             const latest = this.roomsMap.get(room.name) ?? room;
-            this.roomsMap.set(room.name, { ...latest, members: parsedMembers });
+            this.roomsMap.set(room.name, { ...latest, membersKnown: true, members: parsedMembers });
           }
         }
       }
@@ -408,15 +417,36 @@ export class BusBridgeFacade {
     }
   }
 
+  async getArchivedRooms(): Promise<readonly RoomRecord[]> {
+    const args: Record<string, unknown> = { state: 'archived' };
+    if (this.config.mode === 'readonly') args['no_register'] = true;
+    const raw = await this.source.callTool<unknown>('room_list', args);
+    this.mergeRooms(raw);
+    const archived = [...this.roomsMap.values()]
+      .filter((r) => r.state === 'archived')
+      .sort((a, b) => a.name.localeCompare(b.name));
+    this.archivedRoomsCount = Math.max(this.archivedRoomsCount, archived.length);
+    this.hub.emit('snapshot', this.getSnapshot());
+    return archived;
+  }
+
   async getConfigExplain(): Promise<readonly ConfigExplainRow[]> {
-    const raw = await this.source.callTool<unknown>('config_explain');
+    const args = this.config.mode === 'readonly' ? { no_register: true } : {};
+    const raw = await this.source.callTool<unknown>('config_explain', args);
     return this.normalizeConfigExplain(raw);
   }
 
   async getNatsTopology(): Promise<NatsTopology> {
+    if (this.statusSummary.busMode !== 'nats') {
+      return { stream: null, buckets: [], grants: [] };
+    }
     let grantsRaw: unknown = null;
     try {
-      grantsRaw = await this.source.callTool<unknown>('nats_grants');
+      grantsRaw = await this.source.callTool<unknown>('nats_grants', {
+        role: 'extension',
+        namespace: this.busNamespace,
+        bridge: this.config.mode === 'operator',
+      });
     } catch {
       grantsRaw = null;
     }
@@ -545,6 +575,7 @@ export class BusBridgeFacade {
               state: 'open',
               archivedAt: null,
               refs: [],
+              membersKnown: false,
               members: [{ address: env.from, actorKind: env.actorKind, status: 'member', at: env.ts }],
               viewers: [],
             });
@@ -564,6 +595,7 @@ export class BusBridgeFacade {
             state: evt.room['state'] === 'archived' ? 'archived' : 'open',
             archivedAt: asStr(evt.room['archived_at']) ?? existing?.archivedAt ?? null,
             refs: asArr(evt.room['refs']).filter((r): r is string => typeof r === 'string'),
+            membersKnown: Array.isArray(evt.room['members']) || Boolean(existing?.membersKnown),
             members: existing?.members ?? (owner ? [{ address: owner, actorKind: 'agent', status: 'member', at: evt.ts }] : []),
             viewers: existing?.viewers ?? [],
           });
@@ -578,6 +610,7 @@ export class BusBridgeFacade {
           state: 'open' as const,
           archivedAt: null,
           refs: [],
+          membersKnown: true,
           members: [],
           viewers: [],
         };
@@ -591,7 +624,7 @@ export class BusBridgeFacade {
             at: evt.ts,
           });
         }
-        this.roomsMap.set(evt.roomName, { ...existing, members: [...memberMap.values()] });
+        this.roomsMap.set(evt.roomName, { ...existing, membersKnown: true, members: [...memberMap.values()] });
         changed = true;
       } else if (evt.kind === 'archive') {
         const existing = this.roomsMap.get(evt.roomName);
@@ -669,6 +702,14 @@ export class BusBridgeFacade {
   private normalizeStatus(raw: unknown): { summary: StatusSummary; adapters: AdapterState[] } {
     const obj = asObj(raw) ?? {};
     const backbone = asObj(obj['backbone']);
+    const ns = asStr(backbone?.['namespace']);
+    if (ns) this.busNamespace = ns;
+    const stream = asStr(backbone?.['stream']);
+    if (stream) this.busStream = stream;
+    const roomsObj = asObj(obj['rooms']);
+    if (roomsObj && typeof roomsObj['archived'] === 'number' && Number.isFinite(roomsObj['archived'])) {
+      this.archivedRoomsCount = Math.max(0, roomsObj['archived']);
+    }
     const servers = asArr(backbone?.['servers']).filter((s): s is string => typeof s === 'string');
     const endpointHost = servers[0] ? stripEndpointCredentials(servers[0]) : null;
     const routes = asArr(backbone?.['primary_routes'] ?? obj['routes']).filter((r): r is string => typeof r === 'string');
@@ -712,29 +753,53 @@ export class BusBridgeFacade {
     }
 
     const adapters: AdapterState[] = [];
-    const allInfo = pausedMap.get('ALL') ?? this.localPauseOverlay.get('ALL');
+    const hasNativePausedAll = typeof obj['paused_all'] === 'boolean';
+    const nativeAllPaused = obj['paused_all'] === true || pausedMap.has('ALL');
+    if (hasNativePausedAll && !nativeAllPaused) {
+      this.localPauseOverlay.delete('ALL');
+    }
+    const allInfo = pausedMap.get('ALL') ?? (hasNativePausedAll ? undefined : this.localPauseOverlay.get('ALL'));
+    const allPaused = nativeAllPaused || Boolean(allInfo);
     adapters.push({
       adapter: 'ALL',
-      paused: Boolean(allInfo),
-      pausedSince: allInfo?.since ?? null,
-      pausedBy: allInfo?.by ?? null,
-      reason: allInfo?.reason ?? null,
+      paused: allPaused,
+      pausedViaAll: false,
+      pausedSince: allPaused ? (allInfo?.since ?? null) : null,
+      pausedBy: allPaused ? (allInfo?.by ?? null) : null,
+      reason: allPaused ? (allInfo?.reason ?? null) : null,
     });
 
     const adaptersObj = asObj(obj['adapters']) ?? {};
     for (const [name, rawVal] of Object.entries(adaptersObj)) {
       if (name === 'ALL') continue;
       const aObj = asObj(rawVal);
-      const pInfo = pausedMap.get(name) ?? this.localPauseOverlay.get(name);
-      const isPaused = Boolean(aObj?.['paused']) || Boolean(pInfo);
-      if (!isPaused) this.localPauseOverlay.delete(name);
-      adapters.push({
-        adapter: name,
-        paused: isPaused,
-        pausedSince: pInfo?.since ?? asStr(aObj?.['paused_at']),
-        pausedBy: pInfo?.by ?? asStr(aObj?.['paused_by']),
-        reason: pInfo?.reason ?? asStr(aObj?.['pause_reason'] ?? aObj?.['reason']),
-      });
+      const directInfo = pausedMap.get(name) ?? this.localPauseOverlay.get(name);
+      const pausedByAllFlag = aObj?.['paused_by_all'] === true;
+      const rawAdapterPaused = Boolean(aObj?.['paused']);
+      const pausedDirectly = Boolean(directInfo) || (rawAdapterPaused && !pausedByAllFlag);
+      const pausedViaAll = !pausedDirectly && (pausedByAllFlag || allPaused);
+      if (!pausedDirectly) this.localPauseOverlay.delete(name);
+
+      // Ruling #11 C (no-echo rule): adapters paused only via ALL carry no duplicated since/by/reason.
+      if (pausedViaAll) {
+        adapters.push({
+          adapter: name,
+          paused: true,
+          pausedViaAll: true,
+          pausedSince: null,
+          pausedBy: null,
+          reason: null,
+        });
+      } else {
+        adapters.push({
+          adapter: name,
+          paused: pausedDirectly,
+          pausedViaAll: false,
+          pausedSince: pausedDirectly ? (directInfo?.since ?? asStr(aObj?.['paused_at'])) : null,
+          pausedBy: pausedDirectly ? (directInfo?.by ?? asStr(aObj?.['paused_by'])) : null,
+          reason: pausedDirectly ? (directInfo?.reason ?? asStr(aObj?.['pause_reason'] ?? aObj?.['reason'])) : null,
+        });
+      }
     }
 
     const summary: StatusSummary = {
@@ -756,9 +821,12 @@ export class BusBridgeFacade {
       const name = asStr(obj['name']) ?? asStr(obj['room']);
       if (!name) continue;
       const existing = this.roomsMap.get(name);
-      const rawMembers = asArr(obj['members']);
-      const members: readonly RoomMember[] =
-        rawMembers.length > 0 ? this.normalizeRoomMembers(rawMembers) : (existing?.members ?? []);
+      const hasExplicitMembers = Array.isArray(obj['members']);
+      const rawMembers = hasExplicitMembers ? (obj['members'] as unknown[]) : [];
+      const members: readonly RoomMember[] = hasExplicitMembers
+        ? this.normalizeRoomMembers(rawMembers)
+        : (existing?.members ?? []);
+      const membersKnown = hasExplicitMembers || Boolean(existing?.membersKnown);
 
       this.roomsMap.set(name, {
         name,
@@ -770,6 +838,7 @@ export class BusBridgeFacade {
         refs: Array.isArray(obj['refs'])
           ? obj['refs'].filter((r): r is string => typeof r === 'string')
           : (existing?.refs ?? []),
+        membersKnown,
         members,
         viewers: existing?.viewers ?? [],
       });
@@ -1122,8 +1191,20 @@ export class BusBridgeFacade {
   private normalizeConfigExplain(raw: unknown): ConfigExplainRow[] {
     const obj = asObj(raw) ?? {};
     const effective = asObj(obj['effective']) ?? obj;
-    const sources = asObj(obj['sources']) ?? {};
+    const provenance = asObj(obj['provenance']) ?? asObj(obj['sources']) ?? {};
     const rows: ConfigExplainRow[] = [];
+
+    const resolveSource = (key: string): string => {
+      let cur = key;
+      while (cur) {
+        const hit = asStr(provenance[cur]);
+        if (hit) return scrubFilePath(hit);
+        const dot = cur.lastIndexOf('.');
+        if (dot <= 0) break;
+        cur = cur.slice(0, dot);
+      }
+      return 'built-in';
+    };
 
     const walk = (prefix: string, val: unknown): void => {
       if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
@@ -1134,10 +1215,14 @@ export class BusBridgeFacade {
         return;
       }
       const scrubbed = scrubValue(val, prefix);
+      const formatted =
+        typeof scrubbed === 'string'
+          ? scrubFilePath(scrubbed)
+          : JSON.stringify(scrubbed);
       rows.push({
         key: prefix,
-        value: typeof scrubbed === 'string' ? scrubbed : JSON.stringify(scrubbed),
-        source: asStr(sources[prefix]) ?? 'effective',
+        value: formatted,
+        source: resolveSource(prefix),
       });
     };
 
@@ -1147,8 +1232,9 @@ export class BusBridgeFacade {
 
   private normalizeNatsTopology(raw: unknown): NatsTopology {
     const obj = asObj(raw) ?? {};
-    const stream = asStr(obj['stream']) ?? (this.statusSummary.busMode === 'nats' ? 'ABUS_bus' : null);
-    const buckets: NatsBucket[] = asArr(obj['buckets'])
+    const ns = asStr(obj['namespace']) ?? this.busNamespace;
+    const stream = asStr(obj['stream']) ?? this.busStream ?? (this.statusSummary.busMode === 'nats' ? `ABUS_${ns}` : null);
+    let buckets: NatsBucket[] = asArr(obj['buckets'])
       .map((b): NatsBucket | null => {
         if (typeof b === 'string') return { name: b, kind: 'kv' };
         const bo = asObj(b);
@@ -1158,9 +1244,21 @@ export class BusBridgeFacade {
       })
       .filter((b): b is NatsBucket => b !== null);
 
+    if (buckets.length === 0 && this.statusSummary.busMode === 'nats') {
+      buckets = [
+        { name: `ABDIR_${ns}`, kind: 'directory' },
+        { name: `ABPROTO_${ns}`, kind: 'protocol' },
+        { name: `ABROOM_${ns}`, kind: 'rooms' },
+        { name: `ABREC_${ns}`, kind: 'records' },
+        { name: `ABNONCE_${ns}`, kind: 'nonces' },
+      ];
+    }
+
     const grants: NatsGrant[] = [];
-    const pub = asArr(obj['publish'] ?? asObj(obj['permissions'])?.['publish']);
-    const sub = asArr(obj['subscribe'] ?? asObj(obj['permissions'])?.['subscribe']);
+    const extractAllow = (v: unknown): unknown[] =>
+      Array.isArray(v) ? v : asArr(asObj(v)?.['allow']);
+    const pub = extractAllow(obj['publish'] ?? asObj(obj['permissions'])?.['publish']);
+    const sub = extractAllow(obj['subscribe'] ?? asObj(obj['permissions'])?.['subscribe']);
     const bySubj = new Map<string, { publish: boolean; subscribe: boolean }>();
 
     for (const s of pub) {
