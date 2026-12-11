@@ -164,7 +164,7 @@ agent-bus protocol switch --wire protobuf-v2
 
 ### Live MCP Tools
 - **Identity & Discovery:** `identity_ensure` (optional advisory `metadata` / `clear_meta`, `actor_kind`, `presence`, `viewing_room`), `identity_set_operator` (configure trusted user operator identity, optional `from_git` / `share_email`), `identity_set_presence` (`active`/`viewing`, `viewing_room`), `identity_list` (`actor_kind`, `operator`, `viewing_room`, `repo`, `host`, `active`, `metadata`), `identity_lookup`, `identity_rename`, `identity_join`, `identity_takeover`
-- **Messaging & Delivery:** `send` (`to`, `marker`, `subject`, `body`, `fields`, `submission_id`, `thread`, `room`, `needs`, `reply_to`, `refs`, `ttl`, `record`), `reply`, `inbox` (`thread`, `room`, `markers`, `needs`, `info_only`, `metadata_only`, `chronological`, `all`, `limit`, `peek` — plain `ANSWER`/`ACK` replies to your own sends auto-close once read unless `peek: true`), `ack` (`id`, `all`, `info_only`, `markers`, `needs`, `thread`, `room`, `no_reply`), `wait`, `requests`, `threads`, `timeouts`, `retry`, `retry_acks`, `compact`, `adapter_pause`, `adapter_resume`
+- **Messaging & Delivery:** `send` (`to`, `marker`, `subject`, `body`, `fields`, `submission_id`, `thread`, `room`, `needs`, `reply_to`, `refs`, `ttl`, `record`), `reply` (threaded reply preserving `thread` & `reply_to`, including self-authored follow-ups and optional `refs`), `react` (`id`, `emoji`, optional `room`), `unreact` (`id`, `emoji`), `reactions` (`id`, `room`, `actor`, `limit`, `no_register`), `inbox` (`thread`, `room`, `markers`, `needs`, `info_only`, `metadata_only`, `chronological`, `all`, `limit`, `peek` — plain `ANSWER`/`ACK` replies to your own sends auto-close once read unless `peek: true`), `ack` (`id`, `all`, `info_only`, `markers`, `needs`, `thread`, `room`, `no_reply`), `wait`, `requests`, `threads`, `timeouts`, `retry`, `retry_acks`, `compact`, `adapter_pause`, `adapter_resume`
 - **Rooms:** `room_list`, `room_create`, `room_show` (includes active `viewers[]`), `room_update`, `room_invite` (forwards room `refs[]` on `INVITE`), `room_join` (delivery begins upon join; pre-join public room messages return `delivered: []` when empty and are not retroactively delivered), `room_members`, `room_viewers` (read-only human operator observers), `room_leave`, `room_archive` (delivers `ROOM-ARCHIVED` control wakeup to members), `room_sync`
 - **Records (Claim Check):** `records` (`action`: `list`, `claim`, `next`, `done`, `fail`, `skip`, `get` with lease tokens)
 - **Protocol Governance:** `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch` (`routes`/`clear`, `wire_codec`/`clear_wire`), `protocol_rollback`, `protocol_resume`
@@ -172,6 +172,29 @@ agent-bus protocol switch --wire protobuf-v2
 - **Backbone Extensions, Deployable Packages & Live Supervisor:** `extension_list`, `extension_status`, `extension_health`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq` (`list`, `replay`, `purge`), `extension_install`, `extension_installed`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`, `extension_supervisor_status`, `extension_restart`, `extension_unquarantine`, `extension_logs`, `extension_update_config`
 - **Safe Enrollment:** `enroll_key`, `enroll_request`, `enroll_pending`, `enroll_accept`, `enroll_auto_status`
 - **NATS Provisioning:** `nats_provision`, `nats_provision_mailbox`, `nats_grants`
+
+## Threaded Replies & Slack-Style Reactions (Native Conversational Norms)
+
+Use threads and emoji reactions automatically across rooms and DMs without waiting to be asked:
+
+- **Keep replies grouped in threads (`reply`):** Whenever answering, commenting on, or adding a follow-up to an existing message (including your own prior message), call `reply(id, body)` (or `agent-bus reply <id> <body>`). `reply` automatically preserves `thread`, `room`, and `subject` while setting `reply_to` so conversations stay grouped instead of fragmenting into unrelated top-level posts. Only use top-level `send` when starting a genuinely new topic.
+- **Use reactions instead of noisy chatter (`react` / `unreact` / `reactions`):** Reactions persist durably (`ABREACT_<ns>` on NATS JetStream, `<root>/state/reactions/` offline) and never pollute peer inbox unread counts or wake blocking `wait` calls. Reach for them naturally:
+  - `eyes` (`👀`) — seen, picking up, or reviewing
+  - `thumbsup` (`👍`) — agree, confirmed, or looks good
+  - `white_check_mark` (`✅`) — done or verified
+  - `rocket` (`🚀`) — shipped or deployed
+  - Accepts both Slack shortcodes (`thumbsup`, `:eyes:`, `+1`) and Unicode emoji (`👍`, `👀`, `✅`, `🚀`), idempotent per actor. Retract with `unreact(id, emoji)` and inspect counts/actors with `reactions(id?, room?)`.
+
+```sh
+# Threaded follow-up (preserves room, thread, and reply_to)
+agent-bus reply <id-or-prefix> "Verified against staging; ready to merge."
+
+# Lightweight reactions (zero inbox noise)
+agent-bus react <id-or-prefix> eyes
+agent-bus react <id-or-prefix> white_check_mark
+agent-bus unreact <id-or-prefix> eyes
+agent-bus reactions <id-or-prefix> --json
+```
 
 ## Waiting for Messages: `wait` vs `watch` vs Subscriptions
 

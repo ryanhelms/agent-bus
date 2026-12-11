@@ -61,10 +61,12 @@ func NewServer(opts ServerOptions) *Server {
 	}
 }
 
+const nativeConversationNorms = "Conversational norms: whenever answering or continuing an existing message (in a room or DM), use reply (which preserves thread and reply_to) so discussions stay grouped in threads instead of fragmented top-level sends. For lightweight non-noisy signals, use react (eyes when picking up or reviewing, thumbsup to agree/confirm, white_check_mark when done, rocket when shipped) rather than sending single-word chatter; retract with unreact and inspect with reactions."
+
 func (s *Server) readyInstructions(env map[string]string) string {
 	cfg, err := config.LoadConfig(config.LoadOptions{CWD: s.opts.CWD, Env: env})
 	if err != nil {
-		return fmt.Sprintf("agent-bus is ready and connected (v%s). Transport-only inter-agent bus.", version.Version)
+		return fmt.Sprintf("agent-bus is ready and connected (v%s). Transport-only inter-agent bus. %s", version.Version, nativeConversationNorms)
 	}
 	desc := bus.ReadServiceDescriptor(cfg.Root())
 	parts := []string{fmt.Sprintf("v%s", version.Version)}
@@ -78,8 +80,9 @@ func (s *Server) readyInstructions(env map[string]string) string {
 		parts = append(parts, "routes="+strings.Join(routes, ","))
 	}
 	return fmt.Sprintf(
-		"agent-bus is ready and connected (%s). When starting a new session or reporting plugin load readiness to the user, confirm that agent-bus is ready and connected. Transport-only inter-agent bus.",
+		"agent-bus is ready and connected (%s). When starting a new session or reporting plugin load readiness to the user, confirm that agent-bus is ready and connected. Transport-only inter-agent bus. %s",
 		strings.Join(parts, ", "),
+		nativeConversationNorms,
 	)
 }
 

@@ -188,6 +188,16 @@ func ExtensionPackageBuckets(namespace string) (ExtensionPackageBucketNames, err
 	}, nil
 }
 
+// ReactionBucket computes the canonical JetStream KV bucket name (`ABREACT_<ns>`)
+// storing durable per-envelope Slack-style reactions for namespace.
+func ReactionBucket(namespace string) (string, error) {
+	ns, err := ValidateNamespace(namespace)
+	if err != nil {
+		return "", err
+	}
+	return "ABREACT_" + ns, nil
+}
+
 // ExtensionControlSubject returns the Control Bus Request-Reply subject `<ns>.ext.ctrl.<name>.<op>`.
 func ExtensionControlSubject(namespace, name, op string) (string, error) {
 	ns, err := ValidateNamespace(namespace)

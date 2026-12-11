@@ -15,6 +15,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/reactions"
 	"github.com/ryanhelms/agent-bus/internal/router"
 )
 
@@ -272,6 +273,7 @@ func cmdReply(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags
 		Needs:        flags.Str("needs"),
 		Keep:         flags.Bool("keep"),
 		SubmissionID: flags.Str("submission-id"),
+		Refs:         flags.Strs("ref"),
 	})
 	if err != nil {
 		return buserr.Classify(err).CLIExit, err
@@ -284,6 +286,103 @@ func cmdReply(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags
 	}
 	rt.print(flags, res, fmt.Sprintf("replied to %s", id))
 	return code, nil
+}
+
+func cmdReact(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags, add bool) error {
+	id := flags.Str("id")
+	emoji := flags.Str("emoji")
+	args := rest
+	if id == "" && len(args) > 0 {
+		id = args[0]
+		args = args[1:]
+	}
+	if emoji == "" && len(args) > 0 {
+		emoji = args[0]
+	}
+	verb := "react"
+	if !add {
+		verb = "unreact"
+	}
+	if id == "" || emoji == "" {
+		return buserr.New("usage", fmt.Sprintf("usage: agent-bus %s <message-id> <emoji> [--room ROOM]", verb))
+	}
+	bc, err := rt.openBus(ctx, flags, false, false, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = bc.Close() }()
+	opts := bus.ReactOptions{
+		TargetID: id,
+		Emoji:    emoji,
+		Room:     flags.Str("room"),
+	}
+	var res map[string]any
+	if add {
+		res, err = bc.React(ctx, opts)
+	} else {
+		res, err = bc.Unreact(ctx, opts)
+	}
+	if err != nil {
+		return err
+	}
+	em, _ := res["emoji"].(string)
+	tid, _ := res["target_id"].(string)
+	if len(tid) > 12 {
+		tid = tid[:12]
+	}
+	rt.print(flags, res, fmt.Sprintf("%s %s on %s", verb, em, tid))
+	return nil
+}
+
+func cmdReactions(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) error {
+	id := flags.Str("id")
+	if id == "" && len(rest) > 0 {
+		id = rest[0]
+	}
+	limit := 0
+	if flags.Has("limit") {
+		n, err := flags.PositiveInt("limit")
+		if err != nil {
+			return err
+		}
+		limit = n
+	}
+	bc, err := rt.openBus(ctx, flags, true, false, flags.Bool("no-register"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = bc.Close() }()
+	res, err := bc.Reactions(ctx, bus.ReactionsListOptions{
+		TargetID: id,
+		Room:     flags.Str("room"),
+		Actor:    flags.Str("actor"),
+		Limit:    limit,
+	})
+	if err != nil {
+		return err
+	}
+	human := "no reactions"
+	if list, ok := res["reactions"].([]reactions.ReactionSummary); ok && len(list) > 0 {
+		lines := make([]string, 0, len(list))
+		for _, item := range list {
+			parts := make([]string, 0, len(item.Groups))
+			for _, g := range item.Groups {
+				label := g.Emoji
+				if g.Unicode != "" {
+					label = g.Unicode + " " + g.Emoji
+				}
+				parts = append(parts, fmt.Sprintf("%s (%d)", label, g.Count))
+			}
+			tid := item.TargetID
+			if len(tid) > 12 {
+				tid = tid[:12]
+			}
+			lines = append(lines, fmt.Sprintf("%s  %s", tid, strings.Join(parts, ", ")))
+		}
+		human = strings.Join(lines, "\n")
+	}
+	rt.print(flags, res, human)
+	return nil
 }
 
 func formatInboxLines(rows []map[string]any) string {

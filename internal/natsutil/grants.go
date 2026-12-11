@@ -318,6 +318,42 @@ func ExtensionGrants(opts ExtensionGrantsOptions) PermissionSet {
 	}
 }
 
+// ReactionGrantsOptions configures JetStream KV permissions for `ABREACT_<ns>`.
+type ReactionGrantsOptions struct {
+	Namespace string
+	Write     *bool
+	Inbox     string
+}
+
+// ReactionGrants returns least-privilege read or read/write KV grants for `ABREACT_<ns>`.
+func ReactionGrants(opts ReactionGrantsOptions) PermissionSet {
+	ns := opts.Namespace
+	if ns == "" {
+		ns = DefaultNamespace
+	}
+	bucket := "ABREACT_" + ns
+	write := true
+	if opts.Write != nil {
+		write = *opts.Write
+	}
+	pub := []string{
+		"$JS.API.STREAM.INFO.KV_" + bucket,
+		"$JS.API.STREAM.MSG.GET.KV_" + bucket,
+		"$JS.API.DIRECT.GET.KV_" + bucket + ".>",
+	}
+	if write {
+		pub = append(pub, "$KV."+bucket+".>")
+	}
+	inbox := opts.Inbox
+	if inbox == "" {
+		inbox = "_INBOX"
+	}
+	return PermissionSet{
+		Publish:   AllowList{Allow: pub},
+		Subscribe: AllowList{Allow: []string{inbox + ".>", "$KV." + bucket + ".>"}},
+	}
+}
+
 // MergeGrants combines multiple PermissionSets in order while preserving uniqueness.
 func MergeGrants(sets ...PermissionSet) PermissionSet {
 	var pub, sub []string

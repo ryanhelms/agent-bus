@@ -23,7 +23,7 @@ Usage:
   agent-bus [--profile NAME] [--json] <command> [args...]
 
 Core Messaging:
-  send | retry | reply | inbox | wait | watch | threads | ack | requests | retry-acks | timeouts
+  send | retry | reply | react | unreact | reactions | inbox | wait | watch | threads | ack | requests | retry-acks | timeouts
 
 Rooms, Records & Identity:
   room <list|show|create|update|invite|join|leave|members|viewers|archive|sync>
@@ -103,6 +103,12 @@ func Run(ctx context.Context, argv []string, rt Runtime) int {
 		code, err = cmdRetry(ctx, &rt, rest, flags)
 	case "reply":
 		code, err = cmdReply(ctx, &rt, rest, flags)
+	case "react":
+		err = cmdReact(ctx, &rt, rest, flags, true)
+	case "unreact":
+		err = cmdReact(ctx, &rt, rest, flags, false)
+	case "reactions":
+		err = cmdReactions(ctx, &rt, rest, flags)
 	case "inbox":
 		err = cmdInbox(ctx, &rt, flags)
 	case "wait":

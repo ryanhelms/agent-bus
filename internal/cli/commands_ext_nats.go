@@ -574,12 +574,17 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 		if err != nil {
 			return err
 		}
+		reactBucket, err := js.ProvisionReactionBucket(cc.Namespace)
+		if err != nil {
+			return err
+		}
 		out := map[string]any{
 			"namespace":                   cc.Namespace,
 			"event_stream":                evStream,
 			"nonce_stream":                nonceStream,
 			"identity_bucket":             idBucket,
 			"protocol_bucket":             protoBucket,
+			"reaction_bucket":             reactBucket,
 			"extension_registry_bucket":   extBuckets.Registry,
 			"extension_blobs_bucket":      extBuckets.Blobs,
 			"extension_state_bucket":      extBuckets.State,
@@ -707,6 +712,9 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 			if cc.Provision {
 				if _, pErr := js.ProvisionExtensionBuckets(cc.Namespace); pErr != nil {
 					_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: extension bucket provisioning skipped: %s\n", secrets.ScrubText(pErr.Error()))
+				}
+				if _, rErr := js.ProvisionReactionBucket(cc.Namespace); rErr != nil {
+					_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: reaction bucket provisioning skipped: %s\n", secrets.ScrubText(rErr.Error()))
 				}
 			}
 			eh, failedExts, eErr := bus.CreateStaticExtensionHostFaultIsolated(runCtx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool)

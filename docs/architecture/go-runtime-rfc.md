@@ -6,13 +6,13 @@ status: stable
 tags: [architecture, go, runtime, crypto, protobuf, mcp, plugin, supervisor, v2.5]
 generated:
   by: antigravity/2.5.2
-  at: "2026-12-11T04:59:00Z"
+  at: "2026-12-11T05:45:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
 # Agent Bus Go v2 Runtime Architecture (`v2.5.2`)
 
-`agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/` and a default polyglot OCI container image (`Go + Node 24 + Python 3`, non-root `65532:65532`). It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`82` tools + `2` subscribable resources + `4` resource templates), a live language-agnostic `ExtensionSupervisor` backed by 6 JetStream buckets (`ABEXT_REGISTRY/BLOBS/STATE/LEASES/CHECKPOINT/DLQ_<ns>`) and Control Bus RPCs, signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
+`agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/` and a default polyglot OCI container image (`Go + Node 24 + Python 3`, non-root `65532:65532`). It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`85` tools + `2` subscribable resources + `4` resource templates), durable Slack-style emoji reactions (`ABREACT_<ns>` KV + local fallback), a live language-agnostic `ExtensionSupervisor` backed by 6 JetStream buckets (`ABEXT_REGISTRY/BLOBS/STATE/LEASES/CHECKPOINT/DLQ_<ns>`) and Control Bus RPCs, signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
 
 ## 1. Core Architectural Invariants
 
@@ -53,7 +53,8 @@ stale_after: "2027-06-10T00:00:00Z"
 | `internal/bus` | Runtime Assembly | `bus.Open` context assembly with shared `natsutil.ConnectionPool` across Directory, Mailbox/Records, Protocol Registry, and NATS adapter, concurrent `BuildStatus`, `RunDoctor` + Linux `/proc/<pid>/stat` zombie detection, `WatchInbox` (with lease heartbeat), `Outstanding` requests, `ExtensionSummary`. |
 | `internal/service` | Service & Setup Facade | Embedded `nats-server/v2` + Authority + `ExtensionHost`, `kardianos/service` + detached daemon fallback with preserved fallback ports, Linux zombie PID detection, profile CA/auth isolation (`WriteTrustedProfile`), idempotent `setup`. |
 | `internal/updater` | Signed Auto-Update | GitHub Releases manifest/checksum/Ed25519 verifier, ETag caching, CI/container auto-disable, preflight `--version --json`, graceful drain, atomic swap, 15s health check + rollback. |
-| `internal/mcp` | In-Process MCP Server | JSON-RPC 2.0 stdio server exposing 82 tools (`tools.go`, `tools_ops.go`), 2 subscribable push resources, and 4 parameterized URI templates (`resources.go`) with background lease renewal. |
+| `internal/reactions` | Reaction Strategy | Durable, idempotent Slack-style emoji reactions (`ReactionStore` Strategy: `NatsReactionStore` on `ABREACT_<ns>` with JetStream KV CAS + `FileReactionStore` + `MemoryReactionStore`), bidirectional shortcode/Unicode normalization, and zero inbox pollution. |
+| `internal/mcp` | In-Process MCP Server | JSON-RPC 2.0 stdio server exposing 85 tools (`tools.go`, `tools_ops.go`), 2 subscribable push resources, 4 parameterized URI templates (`resources.go`), and native threading/reaction norms in `initialize.instructions`. |
 | `internal/cli` | CLI Command Registry | Declarative GNU flag parser (`parse.go`), secret-scrubbed JSON/human output, and all subcommands (`commands_*.go`). |
 
 ## 3. Thin Text-Only Marketplace Plugin (`plugins/agent-bus/`)

@@ -1,12 +1,12 @@
 ---
 type: Reference
 title: CLI, MCP & Slash Commands Reference
-description: Complete v2.5.2 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 82 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+description: Complete v2.5.2 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
 status: stable
 tags: [reference, cli, mcp, tools, resources, commands, env, v2.5]
 generated:
   by: antigravity/2.5.2
-  at: "2026-12-11T05:30:00Z"
+  at: "2026-12-11T05:45:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
@@ -52,7 +52,10 @@ Common session & operator overrides accepted across bus commands:
 | Command | Key Flags / Arguments |
 | --- | --- |
 | `send` | `<to> <marker> <subject> [body...]` (or `--to`, `--marker`, `--subject`, `--body`, `--body-file -\|PATH`), `--room`, `--thread`, `--needs none\|ack\|answer`, `--reply-to`, `--ref URI` (repeatable), `--ttl 30m`, `--record`/`--no-record`, `--submission-id`, `--fields JSON` / `--field K=V`, machine header flags (`--key`, `--state`, `--pr`, `--head`/`--commit`, `--asof`, `--re`, `--ref-id`/`--jira`, `--turn`) |
-| `reply` | `<message-id> <body...\|--body TEXT\|--body-file>` `[--marker M] [--needs ...] [--keep] [--submission-id ID]` |
+| `reply` | `<message-id> <body...\|--body TEXT\|--body-file>` `[--marker M] [--needs ...] [--keep] [--ref URI]... [--submission-id ID]` (preserves room/sender, `thread`, and `reply_to`, including self-authored follow-ups) |
+| `react` | `<message-id> <emoji> [--room R]` — add an idempotent Slack-style emoji reaction (`eyes`, `thumbsup`, `white_check_mark`, `rocket`, or Unicode emoji) to `ABREACT_<ns>` / local fallback without polluting inbox unread counts |
+| `unreact` | `<message-id> <emoji>` — remove this session's reaction from a message |
+| `reactions` | `[<message-id>] [--room R] [--actor A] [--limit N] [--no-register]` — list aggregated reaction counts and reacting actors |
 | `inbox` | `[--thread T] [--room R] [--marker M,...] [--needs ...] [--info-only] [--metadata-only] [--chronological] [--all\|--include-handled] [--peek] [--limit N]` |
 | `ack` | `[<id>...] [--all] [--info-only] [--marker M,...] [--needs ...] [--thread T] [--room R] [--no-reply]` |
 | `wait` | `[--timeout SEC] [--room R] [--thread T] [--marker M,...] [--needs ...] [--include-handled] [--auto-receipt] [--as-operator]` |
@@ -116,12 +119,12 @@ Common session & operator overrides accepted across bus commands:
 | `agent-bus://threads/{thread}` | Metadata-only unread messages for one conversation thread (non-consuming peek). |
 | `agent-bus://extensions/{name}` | Mode, capabilities, pause state, sequence checkpoint, and DLQ count for one extension. |
 
-### Complete Live MCP Tool Catalog (82 Tools)
+### Complete Live MCP Tool Catalog (85 Tools)
 
 | Category | Tools (`internal/mcp/tools.go` & `tools_ops.go`) |
 | --- | --- |
 | **Identity & Operator (8)** | `identity_ensure`, `identity_set_operator`, `identity_set_presence`, `identity_list`, `identity_lookup`, `identity_rename`, `identity_join`, `identity_takeover` |
-| **Messaging & Delivery (13)** | `send`, `reply`, `inbox`, `ack`, `wait` (120s max/call with auto lease renewal), `requests`, `threads`, `timeouts`, `retry`, `retry_acks`, `compact` (`apply: false` dry-run default), `adapter_pause` (adapter or `ALL`, session-scoped), `adapter_resume` (adapter or `ALL`, session-scoped) |
+| **Messaging, Threads & Reactions (16)** | `send`, `reply` (threaded reply preserving `thread` + `reply_to`, outbox self-reply fallback, optional `refs`), `react` (Slack-style emoji reaction), `unreact`, `reactions` (read-only aggregated summary), `inbox`, `ack`, `wait` (120s max/call with auto lease renewal), `requests`, `threads`, `timeouts`, `retry`, `retry_acks`, `compact` (`apply: false` dry-run default), `adapter_pause` (adapter or `ALL`, session-scoped), `adapter_resume` (adapter or `ALL`, session-scoped) |
 | **Rooms (11)** | `room_list`, `room_create`, `room_show`, `room_update`, `room_invite`, `room_join`, `room_members`, `room_viewers`, `room_leave`, `room_archive`, `room_sync` |
 | **Records (1)** | `records` (`action`: `list` \| `next` \| `claim` \| `show` \| `done` \| `skip` \| `fail`) |
 | **Protocol Governance (12)** | `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch`, `protocol_rollback`, `protocol_resume` |
@@ -130,7 +133,7 @@ Common session & operator overrides accepted across bus commands:
 | **Safe Non-Approving Enrollment (5)** | `enroll_key`, `enroll_request`, `enroll_pending`, `enroll_accept`, `enroll_auto_status` *(Note: `enroll approve`, `enroll revoke`, and `enroll auto-release` are intentionally CLI-only and human-gated)* |
 | **NATS Provisioning & Grants (3)** | `nats_provision`, `nats_provision_mailbox`, `nats_grants` (`role`: `agent` \| `authority` \| `extension` \| `mailbox` \| `directory`) |
 
-> Total registered tools in `RegisterDefaultTools`: **82** live tools (plus Bootstrap Mode's `setup_install` fallback before the Go binary is installed).
+> Total registered tools in `RegisterDefaultTools`: **85** live tools (plus Bootstrap Mode's `setup_install` fallback before the Go binary is installed).
 
 ---
 

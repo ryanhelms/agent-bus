@@ -65,4 +65,4 @@ agent-bus update check
   - [Go v2 Runtime Architecture](../architecture/go-runtime-rfc.md) — Single-binary Go module layout, pure-Go crypto/TLS, thin multi-harness plugin packaging, Bootstrap Mode, and CI verification gates.
   - [Extending Agent Bus](../architecture/extending.md) — Three-tier pluggability across Go and Node SDKs, `SubprocessExtension` JSON-RPC 2.0 wire spec, HMAC-signed webhooks, `InterceptorPipeline`, and custom adapters/sources.
 - **Reference:**
-  - [CLI, MCP & Slash Commands Reference](../reference/cli-and-mcp.md) — Complete `v2.5.2` CLI command and flag matrix, POSIX exit codes, all 82 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+  - [CLI, MCP & Slash Commands Reference](../reference/cli-and-mcp.md) — Complete `v2.5.2` CLI command and flag matrix, POSIX exit codes, all 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.

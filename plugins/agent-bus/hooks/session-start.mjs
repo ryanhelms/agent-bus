@@ -172,6 +172,9 @@ if (res.binPath) {
 const unreadSuffix = actionableCount > 0 ? ` | unread: ${actionableCount} actionable` : "";
 const finalLine = `[agent-bus] ${res.readyMessage}${unreadSuffix} — MCP tools and resources (agent-bus://protocol/active, agent-bus://inbox/unread) active.`;
 record(finalLine);
+record(
+  "[agent-bus] Norms: use reply (preserving thread & reply_to) when answering or continuing a message so conversations stay grouped; use react (eyes, thumbsup, white_check_mark, rocket) for lightweight signals instead of noisy single-word messages.",
+);
 if (updateNotice) {
   record(updateNotice);
 }

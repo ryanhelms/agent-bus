@@ -22,4 +22,4 @@ okf_version: "0.2"
 
 ## Reference
 
-- [CLI, MCP & Slash Commands Reference](reference/index.md) — Complete v2.5.2 CLI subcommands, exit codes, 82 in-process MCP tools, subscribable resources, URI templates, slash commands, and environment variables
+- [CLI, MCP & Slash Commands Reference](reference/index.md) — Complete v2.5.2 CLI subcommands, exit codes, 85 in-process MCP tools, subscribable resources, URI templates, slash commands, and environment variables
