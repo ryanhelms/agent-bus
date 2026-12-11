@@ -13,6 +13,7 @@ import {
   extensionMatchesFilter,
   formatAbsoluteTime,
   formatRoomPresence,
+  groupThreads,
   isLagging,
   isOwnMailboxEnvelope,
   middleTruncate,
@@ -20,6 +21,7 @@ import {
   priorityOf,
   resolveActors,
   sortRoomsByActivity,
+  type EnvelopeThreadGroup,
 } from '../src/domain/selectors';
 import type { EnvelopeRecord, ExtensionRecord, RoomRecord } from '../src/domain/types';
 import { ActorName } from '../src/molecules/ActorName';
@@ -28,6 +30,7 @@ import { EnvelopeRow } from '../src/molecules/EnvelopeRow';
 import { KeyValueList } from '../src/molecules/KeyValueList';
 import { StatusBadge } from '../src/molecules/StatusBadge';
 import { ViewHeader } from '../src/molecules/ViewHeader';
+import { BusTimeline } from '../src/organisms/BusTimeline';
 import { Composer } from '../src/organisms/Composer';
 import { EnvelopeDetail } from '../src/organisms/EnvelopeDetail';
 import { ExtensionDetail } from '../src/organisms/ExtensionDetail';
@@ -1313,5 +1316,317 @@ describe('EnvelopeRow, EnvelopeDetail, KeyValueList, StatusBadge & KillSwitchBan
       loadStatusSignal.value = prevStatus;
       routeSignal.value = prevRoute;
     }
+  });
+});
+
+describe('Cycle 8a nested replies (groupThreads, EnvelopeRow, BusTimeline)', () => {
+  const mkEnv = (overrides: Partial<EnvelopeRecord> & { id: string }): EnvelopeRecord => ({
+    id: overrides.id,
+    seq: overrides.seq ?? 1,
+    ts: overrides.ts ?? '2026-12-11T01:13:00Z',
+    from: overrides.from ?? 'workspace-claude',
+    fromAlias: overrides.fromAlias ?? overrides.from ?? 'workspace-claude',
+    actorKind: overrides.actorKind ?? 'agent',
+    operator: overrides.operator ?? null,
+    signatureState: overrides.signatureState ?? 'verified',
+    to: overrides.to ?? 'zero-downtime-schema-migrations',
+    room: overrides.room ?? 'zero-downtime-schema-migrations',
+    thread: overrides.thread ?? 'zero-downtime-schema-migrations',
+    marker: overrides.marker ?? 'PROGRESS',
+    subject: overrides.subject ?? 'zero-downtime-schema-migrations',
+    body: overrides.body ?? `Body for ${overrides.id}`,
+    needs: overrides.needs ?? 'none',
+    replyTo: overrides.replyTo ?? null,
+    refs: overrides.refs ?? [],
+    ttl: overrides.ttl ?? null,
+    expiresAt: overrides.expiresAt ?? null,
+    timedOut: overrides.timedOut ?? false,
+    handled: overrides.handled ?? false,
+    held: overrides.held ?? false,
+    via: overrides.via ?? [],
+    protocol: overrides.protocol ?? null,
+    fields: overrides.fields ?? {},
+  });
+
+  it('flattens a multi-hop reply chain under the visible root and preserves parentOf', () => {
+    const a = mkEnv({ id: 'env-1', marker: 'TRIAGE-PROPOSAL', ts: '2026-12-11T01:13:00Z' });
+    const b = mkEnv({ id: 'env-2', from: 'workspace-codex', marker: 'QUESTION', replyTo: 'env-1', ts: '2026-12-11T01:14:00Z' });
+    const c = mkEnv({ id: 'env-3', from: 'workspace-antigravity', marker: 'ANSWER', replyTo: 'env-2', ts: '2026-12-11T01:14:10Z' });
+    const d = mkEnv({ id: 'env-4', from: 'workspace-codex', marker: 'ANSWER', replyTo: 'env-3', ts: '2026-12-11T01:14:20Z' });
+
+    const groups = groupThreads([a, b, c, d]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.root.id).toBe('env-1');
+    expect(groups[0]!.replies.map((r) => r.id)).toEqual(['env-2', 'env-3', 'env-4']);
+    expect(groups[0]!.parentOf.get('env-2')).toBe('env-1');
+    expect(groups[0]!.parentOf.get('env-3')).toBe('env-2');
+    expect(groups[0]!.parentOf.get('env-4')).toBe('env-3');
+  });
+
+  it('groups thread-only messages under the earliest visible envelope of that thread', () => {
+    const proposal = mkEnv({ id: 'env-1', marker: 'TRIAGE-PROPOSAL', replyTo: null, thread: 'zero-downtime-schema-migrations' });
+    const q = mkEnv({ id: 'env-2', marker: 'QUESTION', replyTo: 'env-1', thread: 'zero-downtime-schema-migrations' });
+    const decision = mkEnv({ id: 'env-5', marker: 'TRIAGE-DECISION', replyTo: null, thread: 'zero-downtime-schema-migrations' });
+    const ack = mkEnv({ id: 'env-6', marker: 'ACK', replyTo: 'env-5', thread: 'zero-downtime-schema-migrations' });
+
+    const groups = groupThreads([proposal, q, decision, ack]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.root.id).toBe('env-1');
+    expect(groups[0]!.replies.map((r) => r.id)).toEqual(['env-2', 'env-5', 'env-6']);
+    expect(groups[0]!.parentOf.get('env-5')).toBe('env-1');
+    expect(groups[0]!.parentOf.get('env-6')).toBe('env-5');
+  });
+
+  it('keeps orphans whose replyTo parent is missing from the slice at top level with their jump link', () => {
+    const orphan = mkEnv({ id: 'env-orphan', replyTo: 'missing-parent-1234', thread: 'zero-downtime-schema-migrations' });
+    const root2 = mkEnv({ id: 'env-other', replyTo: null, thread: 'other-topic', subject: 'Other topic' });
+
+    const groups = groupThreads([root2, orphan]);
+    expect(groups.map((g) => g.root.id)).toEqual(['env-other', 'env-orphan']);
+    expect(groups[1]!.replies).toHaveLength(0);
+
+    const onJump = vi.fn();
+    const view = render(
+      <EnvelopeRow
+        envelope={orphan}
+        displayName="workspace-codex"
+        selected={false}
+        parentSubject="Original proposal"
+        onSelect={() => {}}
+        onJumpParent={onJump}
+      />,
+    );
+    const jumpBtn = view.getByRole('button', { name: 'reply to Original proposal' });
+    fireEvent.click(jumpBtn);
+    expect(onJump).toHaveBeenCalledWith('missing-parent-1234');
+  });
+
+  it('renders flat when ?thread= activeThread filter is set', () => {
+    const a = mkEnv({ id: 'env-1', replyTo: null });
+    const b = mkEnv({ id: 'env-2', replyTo: 'env-1' });
+    const c = mkEnv({ id: 'env-3', replyTo: 'env-2' });
+
+    const groups = groupThreads([a, b, c], { activeThread: 'zero-downtime-schema-migrations' });
+    expect(groups).toHaveLength(3);
+    expect(groups.every((g) => g.replies.length === 0)).toBe(true);
+  });
+
+  it('suppresses matching subject on nested rows and shows differing subjects', () => {
+    const sameSubjectReply = mkEnv({
+      id: 'env-2',
+      replyTo: 'env-1',
+      subject: '  ZERO-DOWNTIME-SCHEMA-MIGRATIONS  ',
+    });
+    const sameView = render(
+      <EnvelopeRow
+        envelope={sameSubjectReply}
+        displayName="workspace-codex"
+        selected={false}
+        nested
+        rootSubject="zero-downtime-schema-migrations"
+        onSelect={() => {}}
+      />,
+    );
+    expect(sameView.container.querySelector('.envelope-row__subject')).toBeNull();
+    sameView.unmount();
+
+    const diffSubjectReply = mkEnv({
+      id: 'env-3',
+      replyTo: 'env-1',
+      subject: 'Shadow-table cutover edge case',
+    });
+    const diffView = render(
+      <EnvelopeRow
+        envelope={diffSubjectReply}
+        displayName="workspace-antigravity"
+        selected={false}
+        nested
+        rootSubject="zero-downtime-schema-migrations"
+        onSelect={() => {}}
+      />,
+    );
+    expect(diffView.getByText('Shadow-table cutover edge case')).toBeTruthy();
+  });
+
+  it('shows reply-to ActorName cue only for non-root parents and omits it for direct replies to root', () => {
+    const directReply = mkEnv({ id: 'env-2', replyTo: 'env-1' });
+    const directView = render(
+      <EnvelopeRow
+        envelope={directReply}
+        displayName="workspace-codex"
+        selected={false}
+        nested
+        rootSubject="zero-downtime-schema-migrations"
+        parentActor={null}
+        onSelect={() => {}}
+      />,
+    );
+    expect(directView.queryByText(/reply to/i)).toBeNull();
+    directView.unmount();
+
+    const onJump = vi.fn();
+    const childReply = mkEnv({ id: 'env-3', replyTo: 'env-2' });
+    const childView = render(
+      <EnvelopeRow
+        envelope={childReply}
+        displayName="workspace-antigravity"
+        selected={false}
+        nested
+        rootSubject="zero-downtime-schema-migrations"
+        parentActor={{
+          id: 'env-2',
+          displayName: 'workspace-codex',
+          actorKind: 'agent',
+          operator: null,
+        }}
+        onSelect={() => {}}
+        onJumpParent={onJump}
+      />,
+    );
+    const cueBtn = childView.getByRole('button', { name: /reply to workspace-codex/i });
+    fireEvent.click(cueBtn);
+    expect(onJump).toHaveBeenCalledWith('env-2');
+  });
+
+  it('collapses threads with more than 3 replies to the 3 most recent plus Show N earlier replies', () => {
+    const root = mkEnv({ id: 'root-1', subject: 'Long debate', body: 'Root body' });
+    const replies = [1, 2, 3, 4, 5].map((n) =>
+      mkEnv({
+        id: `r-${n}`,
+        replyTo: 'root-1',
+        subject: 'Long debate',
+        body: `Reply number ${n}`,
+        ts: `2026-12-11T01:1${n}:00Z`,
+      }),
+    );
+    const groups = groupThreads([root, ...replies]);
+    const view = render(
+      <BusTimeline<EnvelopeThreadGroup, EnvelopeRecord>
+        items={groups}
+        getKey={(g) => g.root.id}
+        actorTone={(g) => g.root.actorKind}
+        priorityWeight={(g) => priorityOf(g.root)}
+        getChildren={(g) => g.replies}
+        getChildKey={(r) => r.id}
+        childActorTone={(r) => r.actorKind}
+        childPriorityWeight={(r) => priorityOf(r)}
+        status="ready"
+        error={null}
+        empty={{ title: 'Empty', description: 'None' }}
+        renderRow={(g) => (
+          <EnvelopeRow envelope={g.root} displayName={g.root.from} selected={false} onSelect={() => {}} />
+        )}
+        renderChild={(r, g) => (
+          <EnvelopeRow
+            envelope={r}
+            displayName={r.from}
+            selected={false}
+            nested
+            rootSubject={g.root.subject}
+            onSelect={() => {}}
+          />
+        )}
+      />,
+    );
+
+    expect(view.queryByText('Reply number 1')).toBeNull();
+    expect(view.queryByText('Reply number 2')).toBeNull();
+    expect(view.getByText('Reply number 3')).toBeTruthy();
+    expect(view.getByText('Reply number 4')).toBeTruthy();
+    expect(view.getByText('Reply number 5')).toBeTruthy();
+
+    const expandBtn = view.getByRole('button', { name: 'Show 2 earlier replies' });
+    fireEvent.click(expandBtn);
+
+    expect(view.queryByRole('button', { name: 'Show 2 earlier replies' })).toBeNull();
+    expect(view.getByText('Reply number 1')).toBeTruthy();
+    expect(view.getByText('Reply number 2')).toBeTruthy();
+  });
+
+  it('increments Latest pill without moving scroll on live off-screen thread arrival and jumps/expands to that arrival', () => {
+    const root1 = mkEnv({ id: 'thread-a', subject: 'Earlier thread', thread: 'thread-a', body: 'Thread A root' });
+    const aReplies = [1, 2, 3, 4].map((n) =>
+      mkEnv({
+        id: `a-r${n}`,
+        replyTo: 'thread-a',
+        thread: 'thread-a',
+        subject: 'Earlier thread',
+        body: `Thread A reply ${n}`,
+        ts: `2026-12-11T01:0${n}:00Z`,
+      }),
+    );
+    const root2 = mkEnv({ id: 'thread-b', subject: 'Latest bottom thread', thread: 'thread-b', body: 'Thread B root', ts: '2026-12-11T02:00:00Z' });
+
+    const onHighlight = vi.fn();
+    const renderTimeline = (envs: readonly EnvelopeRecord[]) => {
+      const groups = groupThreads(envs);
+      return (
+        <BusTimeline<EnvelopeThreadGroup, EnvelopeRecord>
+          items={groups}
+          getKey={(g) => g.root.id}
+          actorTone={(g) => g.root.actorKind}
+          priorityWeight={(g) => priorityOf(g.root)}
+          getChildren={(g) => g.replies}
+          getChildKey={(r) => r.id}
+          childActorTone={(r) => r.actorKind}
+          childPriorityWeight={(r) => priorityOf(r)}
+          scopeKey="room:ops:"
+          onHighlightKey={onHighlight}
+          status="ready"
+          error={null}
+          empty={{ title: 'Empty', description: 'None' }}
+          renderRow={(g) => (
+            <EnvelopeRow envelope={g.root} displayName={g.root.from} selected={false} onSelect={() => {}} />
+          )}
+          renderChild={(r, g) => (
+            <EnvelopeRow
+              envelope={r}
+              displayName={r.from}
+              selected={false}
+              nested
+              rootSubject={g.root.subject}
+              onSelect={() => {}}
+            />
+          )}
+        />
+      );
+    };
+
+    const view = render(renderTimeline([root1, ...aReplies, root2]));
+    const scrollEl = view.container.querySelector('.bus-timeline__scroll') as HTMLDivElement;
+    Object.defineProperty(scrollEl, 'scrollHeight', { value: 1200, configurable: true });
+    Object.defineProperty(scrollEl, 'clientHeight', { value: 400, configurable: true });
+    scrollEl.scrollTop = 800; // pinned at bottom (1200 - 800 - 400 = 0)
+    fireEvent.scroll(scrollEl);
+
+    // Live arrival lands in earlier thread-a ABOVE while reader is pinned at the bottom!
+    const newReply = mkEnv({
+      id: 'a-r5-live',
+      replyTo: 'thread-a',
+      thread: 'thread-a',
+      subject: 'Earlier thread',
+      body: 'Live off-screen reply in Thread A',
+      ts: '2026-12-11T02:05:00Z',
+    });
+
+    const scrolledIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      value: scrolledIntoView,
+      configurable: true,
+    });
+
+    view.rerender(renderTimeline([root1, ...aReplies, newReply, root2]));
+
+    // Scroll position MUST NOT jump!
+    expect(scrollEl.scrollTop).toBe(800);
+    // Pill MUST show even though reader is pinned at bottom!
+    const pill = view.getByRole('button', { name: 'Latest (1 new)' });
+    fireEvent.click(pill);
+
+    // Clicking the pill jumps directly to the newest arrival (expands thread if needed) and highlights it!
+    expect(scrolledIntoView).toHaveBeenCalled();
+    expect(onHighlight).toHaveBeenCalledWith('a-r5-live');
+    expect(view.queryByRole('button', { name: /^Latest \(/ })).toBeNull();
+    expect(view.getByText('Thread A reply 1')).toBeTruthy(); // thread expanded on jump!
   });
 });

@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { Button } from '../atoms/Button';
 import { Kbd } from '../atoms/Primitives';
 import {
@@ -7,14 +8,16 @@ import {
   filterEnvelopesByScope,
   formatPeerFacts,
   formatRoomPresence,
+  groupThreads,
   isOwnMailboxEnvelope,
   priorityOf,
   sortRoomsByActivity,
   unreadPriorityCount,
   unreadRoomCount,
+  type EnvelopeThreadGroup,
 } from '../domain/selectors';
 import type { EnvelopeRecord } from '../domain/types';
-import { EnvelopeRow } from '../molecules/EnvelopeRow';
+import { EnvelopeRow, type ParentActorCue } from '../molecules/EnvelopeRow';
 import { ViewHeader } from '../molecules/ViewHeader';
 import { BusTimeline } from '../organisms/BusTimeline';
 import { Composer, type ComposerSubmitPayload } from '../organisms/Composer';
@@ -70,7 +73,43 @@ export function TracePage() {
   const visibleEnvelopes = threadFilter
     ? scopedEnvelopes.filter((e) => e.thread === threadFilter)
     : scopedEnvelopes;
+  const threadGroups = groupThreads(visibleEnvelopes, { activeThread: threadFilter });
   const envById = new Map(envelopes.map((e) => [e.id, e]));
+
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [jumpState, setJumpState] = useState<{ readonly key: string | null; readonly nonce: number }>({
+    key: null,
+    nonce: 0,
+  });
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const flashHighlight = (id: string | null): void => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setHighlightedId(id);
+    if (id) {
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedId(null);
+        highlightTimerRef.current = null;
+      }, 2000);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerJumpToRow = (id: string): void => {
+    setJumpState((prev) => ({ key: id, nonce: prev.nonce + 1 }));
+  };
+
+  const scopeKey = `${scope.kind}:${scope.kind === 'room' ? scope.name : scope.kind === 'direct' ? scope.peer : ''}:${threadFilter}`;
 
   // G3: Build collision-aware display names for visible envelope senders
   const visibleActors = visibleEnvelopes.map((e) => {
@@ -222,11 +261,19 @@ export function TracePage() {
         />
       }
       timeline={
-        <BusTimeline<EnvelopeRecord>
-          items={visibleEnvelopes}
-          getKey={(env) => env.id}
-          actorTone={(env) => env.actorKind}
-          priorityWeight={priorityOf}
+        <BusTimeline<EnvelopeThreadGroup, EnvelopeRecord>
+          items={threadGroups}
+          getKey={(group) => group.root.id}
+          actorTone={(group) => group.root.actorKind}
+          priorityWeight={(group) => priorityOf(group.root)}
+          getChildren={(group) => group.replies}
+          getChildKey={(reply) => reply.id}
+          childActorTone={(reply) => reply.actorKind}
+          childPriorityWeight={(reply) => priorityOf(reply)}
+          scopeKey={scopeKey}
+          jumpTargetKey={jumpState.key}
+          jumpNonce={jumpState.nonce}
+          onHighlightKey={flashHighlight}
           status={status}
           error={loadError}
           onRetry={() => void refreshSnapshot()}
@@ -264,7 +311,8 @@ export function TracePage() {
                     ),
                   }
           }
-          renderRow={(env) => {
+          renderRow={(group) => {
+            const env = group.root;
             const parent = env.replyTo ? envById.get(env.replyTo) : undefined;
             const showHeld = env.held && !env.handled && isOwnMailboxEnvelope(env, mode, selfIdentity, operator);
             return (
@@ -272,10 +320,45 @@ export function TracePage() {
                 envelope={env}
                 displayName={actorLabels.get(env.from) ?? env.fromAlias}
                 selected={selectedEnv?.id === env.id}
+                highlighted={highlightedId === env.id}
                 showHeld={showHeld}
                 parentSubject={parent?.subject ?? null}
                 onSelect={(id) => selectItem({ kind: 'env', id })}
-                onJumpParent={(id) => selectItem({ kind: 'env', id })}
+                onJumpParent={(id) => {
+                  if (visibleEnvelopes.some((e) => e.id === id)) {
+                    triggerJumpToRow(id);
+                  } else {
+                    selectItem({ kind: 'env', id });
+                  }
+                }}
+              />
+            );
+          }}
+          renderChild={(reply, group) => {
+            const directParentId = group.parentOf.get(reply.id) ?? null;
+            const nonRootParent =
+              directParentId && directParentId !== group.root.id ? envById.get(directParentId) ?? null : null;
+            const parentActor: ParentActorCue | null = nonRootParent
+              ? {
+                  id: nonRootParent.id,
+                  displayName: actorLabels.get(nonRootParent.from) ?? nonRootParent.fromAlias,
+                  actorKind: nonRootParent.actorKind,
+                  operator: nonRootParent.operator,
+                }
+              : null;
+            const showHeld = reply.held && !reply.handled && isOwnMailboxEnvelope(reply, mode, selfIdentity, operator);
+            return (
+              <EnvelopeRow
+                envelope={reply}
+                displayName={actorLabels.get(reply.from) ?? reply.fromAlias}
+                selected={selectedEnv?.id === reply.id}
+                nested
+                highlighted={highlightedId === reply.id}
+                showHeld={showHeld}
+                rootSubject={group.root.subject}
+                parentActor={parentActor}
+                onSelect={(id) => selectItem({ kind: 'env', id })}
+                onJumpParent={triggerJumpToRow}
               />
             );
           }}
