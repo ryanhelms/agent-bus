@@ -14,6 +14,7 @@ import (
 
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
 )
 
 const (
@@ -87,6 +88,14 @@ func NormalizeEmoji(raw string) (canonical string, glyph string, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", "", buserr.New("invalid_reaction", "reaction emoji cannot be empty")
+	}
+	if hits := secrets.Scan(s); len(hits) > 0 {
+		return "", "", buserr.New("secret_detected", fmt.Sprintf("refused: reaction emoji looks like it contains a secret (%s). Nothing was updated.", hits[0]))
+	}
+	if strings.HasPrefix(s, ":") && strings.HasSuffix(s, ":") && len(s) > 2 {
+		if hits := secrets.Scan(s[1 : len(s)-1]); len(hits) > 0 {
+			return "", "", buserr.New("secret_detected", fmt.Sprintf("refused: reaction emoji looks like it contains a secret (%s). Nothing was updated.", hits[0]))
+		}
 	}
 	if len(s) > MaxEmojiBytes || ctrlCharRe.MatchString(s) || strings.ContainsAny(s, " \t\r\n") {
 		return "", "", buserr.New("invalid_reaction", fmt.Sprintf("invalid reaction emoji %q: expected a Slack shortcode (e.g. thumbsup, eyes) or single emoji", raw))

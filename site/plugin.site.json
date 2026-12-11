@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, Slack-style emoji reactions, protocol barriers, and 85 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.6.1",
+      "date": "2026-12-11",
+      "summary": "Enforce private-room ACLs across room members (Authority Protobuf v2 & JSON v1, LocalAdapter, FakeAdapter) and emoji reactions (react/unreact/reactions), reject reactions on archived rooms with room_archived while preserving historical member reads, block secret-shaped emoji/room reaction inputs without echoing secrets, fail closed on --no-register room-scoped NATS reaction queries, and align Reply/resolveReactionTarget outbox fallbacks to skip paused adapters and resolve AddressFor."
+    },
     {
       "version": "2.6.0",
       "date": "2026-12-11",

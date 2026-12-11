@@ -1,16 +1,16 @@
 ---
 type: Reference
 title: CLI, MCP & Slash Commands Reference
-description: Complete v2.6.0 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+description: Complete v2.6.1 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
 status: stable
 tags: [reference, cli, mcp, tools, resources, commands, env, v2.5]
 generated:
-  by: antigravity/2.6.0
+  by: antigravity/2.6.1
   at: "2026-12-11T05:58:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# CLI, MCP & Slash Commands Reference (`v2.6.0`)
+# CLI, MCP & Slash Commands Reference (`v2.6.1`)
 
 Every operation in `agent-bus` is implemented natively in the single Go binary (`cmd/agent-bus`) and exposed across the **CLI**, the **in-process stdio MCP server** (`agent-bus mcp`), and the **9 harness slash commands** shipped in `plugins/agent-bus/commands/`.
 
@@ -53,9 +53,9 @@ Common session & operator overrides accepted across bus commands:
 | --- | --- |
 | `send` | `<to> <marker> <subject> [body...]` (or `--to`, `--marker`, `--subject`, `--body`, `--body-file -\|PATH`), `--room`, `--thread`, `--needs none\|ack\|answer`, `--reply-to`, `--ref URI` (repeatable), `--ttl 30m`, `--record`/`--no-record`, `--submission-id`, `--fields JSON` / `--field K=V`, machine header flags (`--key`, `--state`, `--pr`, `--head`/`--commit`, `--asof`, `--re`, `--ref-id`/`--jira`, `--turn`) |
 | `reply` | `<message-id> <body...\|--body TEXT\|--body-file>` `[--marker M] [--needs ...] [--keep] [--ref URI]... [--submission-id ID]` (preserves room/sender, `thread`, and `reply_to`, including self-authored follow-ups) |
-| `react` | `<message-id> <emoji> [--room R]` — add an idempotent Slack-style emoji reaction (`eyes`, `thumbsup`, `white_check_mark`, `rocket`, or Unicode emoji) to `ABREACT_<ns>` / local fallback without polluting inbox unread counts |
-| `unreact` | `<message-id> <emoji>` — remove this session's reaction from a message |
-| `reactions` | `[<message-id>] [--room R] [--actor A] [--limit N] [--no-register]` — list aggregated reaction counts and reacting actors |
+| `react` | `<message-id> <emoji> [--room R]` — add an idempotent Slack-style emoji reaction (`eyes`, `thumbsup`, `white_check_mark`, `rocket`, or Unicode emoji) to `ABREACT_<ns>` / local fallback without polluting inbox unread counts (enforces private-room membership, `room_archived`, and secret scanning) |
+| `unreact` | `<message-id> <emoji>` — remove this session's reaction from a message (enforces private-room membership and `room_archived`) |
+| `reactions` | `[<message-id>] [--room R] [--actor A] [--limit N] [--no-register]` — list aggregated reaction counts and reacting actors scoped to visible rooms (`--no-register` fails closed on room-scoped NATS queries while allowing passive DM reads) |
 | `inbox` | `[--thread T] [--room R] [--marker M,...] [--needs ...] [--info-only] [--metadata-only] [--chronological] [--all\|--include-handled] [--peek] [--limit N]` |
 | `ack` | `[<id>...] [--all] [--info-only] [--marker M,...] [--needs ...] [--thread T] [--room R] [--no-reply]` |
 | `wait` | `[--timeout SEC] [--room R] [--thread T] [--marker M,...] [--needs ...] [--include-handled] [--auto-receipt] [--as-operator]` |

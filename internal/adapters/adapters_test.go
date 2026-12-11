@@ -84,9 +84,12 @@ func runAdapterRoomContract(t *testing.T, label string, makePair func() (Adapter
 		t.Fatalf("%s expected exactly 1 created=true in race, got %v", label, createdFlags)
 	}
 
-	// Non-member C cannot join private room directly
+	// Non-member C cannot join or inspect private room membership directly
 	if _, err := rc.Join(ctx, "work-room"); !buserr.HasCode(err, "not_invited") {
 		t.Fatalf("%s expected not_invited for C, got %v", label, err)
+	}
+	if _, err := rc.Members(ctx, "work-room"); !buserr.HasCode(err, "not_member") {
+		t.Fatalf("%s expected not_member for uninvited C Members(), got %v", label, err)
 	}
 
 	// Owner invites C -> C joins -> visible & can post

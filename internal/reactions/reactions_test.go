@@ -9,8 +9,10 @@ import (
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 
+	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
 )
 
 func TestNormalizeEmojiUnifiesShortcodesAndUnicode(t *testing.T) {
@@ -50,6 +52,42 @@ func TestNormalizeEmojiUnifiesShortcodesAndUnicode(t *testing.T) {
 			t.Fatalf("NormalizeEmoji(%q) expected error, got nil", bad)
 		}
 	}
+}
+
+func TestNormalizeEmojiBlocksSecretsWithoutEcho(t *testing.T) {
+	regSecret := "runtime_tok_" + "9988776655"
+	secrets.RegisterSecret(regSecret)
+	defer secrets.UnregisterSecret(regSecret)
+
+	cases := []string{
+		"xoxb" + "-1234567890-12345678",
+		":xoxb" + "-1234567890-12345678:",
+		"sk-" + "ant-abcdefghijklmnopqrst",
+		"ghp" + "_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+		regSecret,
+		":" + regSecret + ":",
+	}
+	for _, raw := range cases {
+		_, _, err := NormalizeEmoji(raw)
+		if !buserr.HasCode(err, "secret_detected") {
+			t.Fatalf("NormalizeEmoji secret input expected secret_detected, got %v", err)
+		}
+		if err != nil && (err.Error() == raw || len(raw) >= 12 && fmt.Sprintf("%v", err) != "" && (containsString(err.Error(), raw) || containsString(err.Error(), regSecret))) {
+			t.Fatalf("NormalizeEmoji error echoed secret material: %v", err)
+		}
+	}
+}
+
+func containsString(haystack, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return true
+		}
+	}
+	return false
 }
 
 func TestFileReactionStoreAddRemoveAndSummarize(t *testing.T) {

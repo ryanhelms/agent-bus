@@ -323,8 +323,17 @@ func (c *Context) Reply(ctx context.Context, opts ReplyOptions) (map[string]any,
 			if ad == nil || !ad.Capabilities().History {
 				continue
 			}
+			if c.State != nil {
+				if paused, _ := c.State.IsPaused(ctx, ad.Name()); paused {
+					continue
+				}
+			}
+			addr := c.AddressFor(c.Endpoint, ad)
+			if addr == "" {
+				addr = c.Router.Self
+			}
 			hist, hErr := ad.History(ctx, adapters.HistoryFilter{
-				Address: c.Router.Self,
+				Address: addr,
 				Box:     "outbox",
 				DryRun:  true,
 			})
@@ -359,7 +368,7 @@ func (c *Context) Reply(ctx context.Context, opts ReplyOptions) (map[string]any,
 	e := orig.Envelope
 	inRoom := e.Room != nil && (e.To == *e.Room || strings.TrimSpace(*e.Room) != "")
 	target := e.From
-	if fromOutbox && e.From == c.Router.Self && !inRoom {
+	if fromOutbox && (e.From == c.Router.Self || e.From == c.Endpoint) && !inRoom {
 		target = e.To
 	}
 	var roomPtr *string
@@ -742,7 +751,16 @@ func (c *Context) resolveReactionTarget(ctx context.Context, idOrPrefix, roomHin
 			if ad == nil || !ad.Capabilities().History {
 				continue
 			}
-			if hist, hErr := ad.History(ctx, adapters.HistoryFilter{Address: c.Router.Self, Box: "outbox", DryRun: true}); hErr == nil {
+			if c.State != nil {
+				if paused, _ := c.State.IsPaused(ctx, ad.Name()); paused {
+					continue
+				}
+			}
+			addr := c.AddressFor(c.Endpoint, ad)
+			if addr == "" {
+				addr = c.Router.Self
+			}
+			if hist, hErr := ad.History(ctx, adapters.HistoryFilter{Address: addr, Box: "outbox", DryRun: true}); hErr == nil {
 				for _, m := range hist {
 					addMatch(m.Envelope)
 				}
@@ -753,8 +771,12 @@ func (c *Context) resolveReactionTarget(ctx context.Context, idOrPrefix, roomHin
 		}
 		if len(matched) == 1 {
 			env := matched[0]
-			if room == "" && env.Room != nil {
-				room = *env.Room
+			if env.Room != nil && strings.TrimSpace(*env.Room) != "" {
+				envRoom := strings.TrimSpace(*env.Room)
+				if room != "" && room != envRoom {
+					return "", "", "", buserr.New("usage", fmt.Sprintf("message %s belongs to room %s, not %s", env.ID, envRoom, room))
+				}
+				room = envRoom
 			}
 			return env.ID, room, env.Thread, nil
 		}
@@ -763,6 +785,139 @@ func (c *Context) resolveReactionTarget(ctx context.Context, idOrPrefix, roomHin
 		return "", "", "", buserr.New("invalid_id", fmt.Sprintf("invalid target message id %q", q))
 	}
 	return q, room, "", nil
+}
+
+func (c *Context) roomCapableAdapters(ctx context.Context) []adapters.Adapter {
+	names := make([]string, 0, len(c.Adapters))
+	for name := range c.Adapters {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var out []adapters.Adapter
+	for _, name := range names {
+		ad := c.Adapters[name]
+		if ad == nil || !ad.Capabilities().Rooms {
+			continue
+		}
+		if _, ok := ad.(adapters.RoomCapable); !ok {
+			continue
+		}
+		if c.State != nil {
+			if paused, _ := c.State.IsPaused(ctx, ad.Name()); paused {
+				continue
+			}
+		}
+		out = append(out, ad)
+	}
+	return out
+}
+
+func (c *Context) canQueryAdapterRooms(ad adapters.Adapter) bool {
+	if ad == nil {
+		return false
+	}
+	if ad.Type() == "nats" {
+		return c.Identity != nil
+	}
+	return true
+}
+
+func (c *Context) callerAddresses(ad adapters.Adapter) map[string]struct{} {
+	addrs := map[string]struct{}{}
+	add := func(s string) {
+		if s != "" {
+			addrs[s] = struct{}{}
+		}
+	}
+	if ad != nil {
+		add(c.AddressFor(c.Endpoint, ad))
+		add(ad.Agent())
+	}
+	add(c.Endpoint)
+	if c.Router != nil {
+		add(c.Router.Self)
+	}
+	if c.Identity != nil {
+		add(c.Identity.Address)
+	}
+	return addrs
+}
+
+func (c *Context) checkReactionRoomAccess(ctx context.Context, roomName string, requirePrivateMember, rejectArchived bool) error {
+	roomName = strings.TrimSpace(roomName)
+	if roomName == "" {
+		return nil
+	}
+	ads := c.roomCapableAdapters(ctx)
+	if len(ads) == 0 {
+		return nil
+	}
+	queried := false
+	sawUnauthNats := false
+	for _, ad := range ads {
+		if !c.canQueryAdapterRooms(ad) {
+			sawUnauthNats = true
+			continue
+		}
+		queried = true
+		rc := ad.(adapters.RoomCapable)
+		rm, err := rc.VisibleRoom(ctx, roomName)
+		if err != nil {
+			return err
+		}
+		if rm == nil {
+			continue
+		}
+		if rejectArchived && rm.State == "archived" {
+			return buserr.New("room_archived", fmt.Sprintf("room %s is archived", roomName))
+		}
+		if requirePrivateMember && rm.Private {
+			members, mErr := rc.Members(ctx, roomName)
+			if mErr != nil {
+				return mErr
+			}
+			addrs := c.callerAddresses(ad)
+			joined := false
+			for _, m := range members {
+				if m.Status == "member" {
+					if _, ok := addrs[m.Address]; ok {
+						joined = true
+						break
+					}
+				}
+			}
+			if !joined {
+				return buserr.New("not_member", fmt.Sprintf("not a member of private room %s", roomName))
+			}
+		}
+		return nil
+	}
+	if !queried && sawUnauthNats {
+		return buserr.New("not_member", fmt.Sprintf("cannot verify access to room %s without an authenticated session", roomName))
+	}
+	return buserr.New("not_member", fmt.Sprintf("room %s is not accessible", roomName))
+}
+
+func (c *Context) visibleReactionRooms(ctx context.Context) (map[string]bool, bool, error) {
+	ads := c.roomCapableAdapters(ctx)
+	if len(ads) == 0 {
+		return nil, false, nil
+	}
+	visible := map[string]bool{}
+	for _, ad := range ads {
+		if !c.canQueryAdapterRooms(ad) {
+			continue
+		}
+		rc := ad.(adapters.RoomCapable)
+		rooms, err := rc.ListRooms(ctx)
+		if err != nil {
+			return nil, true, err
+		}
+		for _, r := range rooms {
+			visible[r.Name] = true
+		}
+	}
+	return visible, true, nil
 }
 
 func (c *Context) reactionActor() (actor, actorKind string, op *identity.OperatorInfo) {
@@ -789,6 +944,17 @@ func (c *Context) mutateReaction(ctx context.Context, opts ReactOptions, add boo
 			return nil, buserr.New("paused", "all adapters are paused; cannot update reactions")
 		}
 	}
+	if hits := secrets.ScanFields(map[string]any{"emoji": opts.Emoji, "room": opts.Room}); len(hits) > 0 {
+		if c.Events != nil {
+			_, _ = c.Events.Emit(events.CreateInput{
+				Type:   "reaction.secret_blocked",
+				Tier:   "warn",
+				Source: "reactions",
+				Data:   map[string]any{"field": hits[0].Field, "rule": hits[0].Rule},
+			})
+		}
+		return nil, buserr.New("secret_detected", fmt.Sprintf("refused: reaction %s looks like it contains a secret (%s). Nothing was updated.", hits[0].Field, hits[0].Rule))
+	}
 	targetID, room, thread, err := c.resolveReactionTarget(ctx, opts.TargetID, opts.Room)
 	if err != nil {
 		return nil, err
@@ -802,6 +968,25 @@ func (c *Context) mutateReaction(ctx context.Context, opts ReactOptions, add boo
 		return nil, err
 	}
 	defer closeStore()
+
+	existing, gErr := store.Get(ctx, targetID)
+	if gErr != nil {
+		return nil, gErr
+	}
+	if existing != nil && strings.TrimSpace(existing.Room) != "" {
+		existingRoom := strings.TrimSpace(existing.Room)
+		if err := c.checkReactionRoomAccess(ctx, existingRoom, true, true); err != nil {
+			return nil, err
+		}
+		if room != "" && room != existingRoom {
+			return nil, buserr.New("usage", fmt.Sprintf("message %s belongs to room %s, not %s", targetID, existingRoom, room))
+		}
+		room = existingRoom
+	} else if room != "" {
+		if err := c.checkReactionRoomAccess(ctx, room, true, true); err != nil {
+			return nil, err
+		}
+	}
 
 	in := reactions.MutateInput{
 		TargetID:  targetID,
@@ -878,7 +1063,7 @@ func (c *Context) Unreact(ctx context.Context, opts ReactOptions) (map[string]an
 	return c.mutateReaction(ctx, opts, false)
 }
 
-// Reactions lists aggregated reactions for one target message, a room, or all reacted messages.
+// Reactions lists aggregated reactions for one target message, a room, or all visible reacted messages.
 func (c *Context) Reactions(ctx context.Context, opts ReactionsListOptions) (map[string]any, error) {
 	store, closeStore, err := OpenReactionStore(ctx, c.Config, c.Env, c.Pool)
 	if err != nil {
@@ -886,15 +1071,32 @@ func (c *Context) Reactions(ctx context.Context, opts ReactionsListOptions) (map
 	}
 	defer closeStore()
 
+	reqRoom := strings.TrimSpace(opts.Room)
+	if reqRoom != "" {
+		if err := c.checkReactionRoomAccess(ctx, reqRoom, false, false); err != nil {
+			return nil, err
+		}
+	}
+
 	targetID := strings.TrimSpace(opts.TargetID)
 	if targetID != "" {
-		resolved, _, _, rErr := c.resolveReactionTarget(ctx, targetID, opts.Room)
+		resolved, resolvedRoom, _, rErr := c.resolveReactionTarget(ctx, targetID, reqRoom)
 		if rErr != nil {
 			return nil, rErr
+		}
+		if resolvedRoom != "" && resolvedRoom != reqRoom {
+			if err := c.checkReactionRoomAccess(ctx, resolvedRoom, false, false); err != nil {
+				return nil, err
+			}
 		}
 		sum, gErr := store.Get(ctx, resolved)
 		if gErr != nil {
 			return nil, gErr
+		}
+		if sum != nil && strings.TrimSpace(sum.Room) != "" {
+			if err := c.checkReactionRoomAccess(ctx, sum.Room, false, false); err != nil {
+				return nil, err
+			}
 		}
 		list := []reactions.ReactionSummary{}
 		if sum != nil && sum.Total > 0 {
@@ -909,13 +1111,39 @@ func (c *Context) Reactions(ctx context.Context, opts ReactionsListOptions) (map
 		}, nil
 	}
 
+	var visible map[string]bool
+	enforced := false
+	listLimit := opts.Limit
+	if reqRoom == "" {
+		visible, enforced, err = c.visibleReactionRooms(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if enforced {
+			listLimit = 0
+		}
+	}
+
 	items, err := store.List(ctx, reactions.ListFilter{
-		Room:  strings.TrimSpace(opts.Room),
+		Room:  reqRoom,
 		Actor: strings.TrimSpace(opts.Actor),
-		Limit: opts.Limit,
+		Limit: listLimit,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if enforced && reqRoom == "" {
+		filtered := make([]reactions.ReactionSummary, 0, len(items))
+		for _, item := range items {
+			if item.Room != "" && !visible[item.Room] {
+				continue
+			}
+			filtered = append(filtered, item)
+			if opts.Limit > 0 && len(filtered) >= opts.Limit {
+				break
+			}
+		}
+		items = filtered
 	}
 	if items == nil {
 		items = []reactions.ReactionSummary{}
@@ -923,7 +1151,7 @@ func (c *Context) Reactions(ctx context.Context, opts ReactionsListOptions) (map
 	return map[string]any{
 		"storage_backend": store.Backend(),
 		"bucket":          store.Bucket(),
-		"room":            strings.TrimSpace(opts.Room),
+		"room":            reqRoom,
 		"reactions":       items,
 	}, nil
 }
