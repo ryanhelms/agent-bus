@@ -237,4 +237,148 @@ describe('server security & operator attribution', () => {
     expect(byId.get('e-signed')?.signatureState).toBe('signed');
     expect(byId.get('e-verified')?.signatureState).toBe('verified');
   });
+
+  it('wires v2.3.3 paused_all no-echo rule, no_register, config provenance, nats_grants role, and lazy archived rooms', async () => {
+    const calls: Array<{ name: string; args: Record<string, unknown> | undefined }> = [];
+    const fakeUserCfg = ['/', 'Us', 'ers/dev/.config/agent-bus/config.json'].join('');
+    const mockSource: BusSource = {
+      kind: 'mcp',
+      start: async () => {},
+      stop: async () => {},
+      onResourceUpdated: () => () => {},
+      callTool: vi.fn(async (name: string, args?: Record<string, unknown>) => {
+        calls.push({ name, args });
+        if (name === 'status') {
+          return {
+            version: '2.3.3',
+            agent: '',
+            backbone: { type: 'nats', namespace: 'prod', stream: 'ABUS_prod', servers: ['tls://bus.example:4222'], primary_routes: ['nats'] },
+            routes: ['nats'],
+            rooms: { open: 1, archived: 1 },
+            paused_all: true,
+            paused: {
+              ALL: { paused_at: '2026-12-10T14:02:00Z', paused_by: 'alice', reason: 'maintenance window' },
+            },
+            adapters: {
+              local: { paused: true, paused_by_all: true, paused_at: '2026-12-10T14:02:00Z', pause_reason: 'maintenance window' },
+              nats: { paused: true, paused_by_all: true, paused_at: '2026-12-10T14:02:00Z', pause_reason: 'maintenance window' },
+            },
+          };
+        }
+        if (name === 'room_list') {
+          if (args?.['state'] === 'archived') {
+            return [{ name: 'old-ops', owner: 'alpha', state: 'archived', archived_at: '2026-12-10T10:00:00Z' }];
+          }
+          return [{ name: 'live-ops', owner: 'alpha', state: 'open' }];
+        }
+        if (name === 'config_explain') {
+          return {
+            effective: { wire_codec: 'auto', root: fakeUserCfg },
+            provenance: { wire_codec: fakeUserCfg, root: 'built-in' },
+            sources: [fakeUserCfg],
+          };
+        }
+        if (name === 'nats_grants') {
+          return {
+            role: args?.['role'],
+            namespace: 'prod',
+            publish: { allow: ['$JS.API.STREAM.INFO.ABUS_prod'] },
+            subscribe: { allow: ['_INBOX.extension.>', 'prod.events'] },
+          };
+        }
+        return [];
+      }) as BusSource['callTool'],
+      runCli: vi.fn(async () => ({})) as BusSource['runCli'],
+    };
+
+    const facade = new BusBridgeFacade(loadConfig({ AGENT_BUS_UI_MODE: 'readonly' }), mockSource);
+    await facade.refreshAll();
+    const snap = facade.getSnapshot();
+
+    // Readonly passes no_register: true to status and room_list and never eagerly fetches archived rooms
+    expect(calls.find((c) => c.name === 'status')?.args).toEqual({ no_register: true });
+    expect(calls.filter((c) => c.name === 'room_list')).toHaveLength(1);
+    expect(calls.find((c) => c.name === 'room_list')?.args).toEqual({ no_register: true });
+    expect(snap.status.identity).toBeNull();
+    expect(snap.wiretapConfigured).toBe(false);
+    expect(snap.archivedRoomsCount).toBe(1);
+
+    // No-echo pause rule: ALL carries badge + since + by + reason; per-adapter carries pausedViaAll and blank fields
+    const allAdapter = snap.adapters.find((a) => a.adapter === 'ALL');
+    const natsAdapter = snap.adapters.find((a) => a.adapter === 'nats');
+    expect(allAdapter).toMatchObject({ paused: true, pausedViaAll: false, pausedBy: 'alice', reason: 'maintenance window' });
+    expect(natsAdapter).toEqual({
+      adapter: 'nats',
+      paused: true,
+      pausedViaAll: true,
+      pausedSince: null,
+      pausedBy: null,
+      reason: null,
+    });
+
+    // Config explain uses provenance and scrubs home paths
+    const cfgRows = await facade.getConfigExplain();
+    expect(cfgRows.find((r) => r.key === 'wire_codec')).toEqual({
+      key: 'wire_codec',
+      value: 'auto',
+      source: '~/.config/agent-bus/config.json',
+    });
+    expect(cfgRows.find((r) => r.key === 'root')?.value).toBe('~/.config/agent-bus/config.json');
+
+    // NATS grants passes role='extension', bridge=false in readonly and derives 5 KV buckets
+    const topo = await facade.getNatsTopology();
+    expect(calls.find((c) => c.name === 'nats_grants')?.args).toEqual({
+      role: 'extension',
+      namespace: 'prod',
+      bridge: false,
+    });
+    expect(topo.stream).toBe('ABUS_prod');
+    expect(topo.buckets.map((b) => b.name)).toEqual([
+      'ABDIR_prod',
+      'ABPROTO_prod',
+      'ABROOM_prod',
+      'ABREC_prod',
+      'ABNONCE_prod',
+    ]);
+    expect(topo.grants.find((g) => g.subject === '_INBOX.extension.>')?.broad).toBe(true);
+    expect(topo.grants.find((g) => g.subject === '$JS.API.STREAM.INFO.ABUS_prod')?.publish).toBe(true);
+
+    // Lazy archived rooms fetch
+    const archived = await facade.getArchivedRooms();
+    expect(archived.map((r) => r.name)).toEqual(['old-ops']);
+    expect(calls.find((c) => c.name === 'room_list' && c.args?.['state'] === 'archived')?.args).toEqual({
+      state: 'archived',
+      no_register: true,
+    });
+  });
+
+  it('distinguishes absent members array (membersKnown=false) from explicit empty members array (H3)', async () => {
+    const mockSource: BusSource = {
+      kind: 'mcp',
+      start: async () => {},
+      stop: async () => {},
+      onResourceUpdated: () => () => {},
+      callTool: vi.fn(async (name: string) => {
+        if (name === 'status') return { version: '2.3.3', adapters: { local: { paused: false } }, routes: ['local'] };
+        if (name === 'room_list') {
+          return [
+            { name: 'unlisted-members', owner: 'alpha', state: 'open' },
+            { name: 'explicit-empty', owner: 'alpha', state: 'open', members: [] },
+          ];
+        }
+        if (name === 'room_members') {
+          throw new Error('forbidden for unregistered bridge');
+        }
+        return [];
+      }) as BusSource['callTool'],
+      runCli: vi.fn(async () => ({})) as BusSource['runCli'],
+    };
+
+    const facade = new BusBridgeFacade(loadConfig({ AGENT_BUS_UI_MODE: 'readonly' }), mockSource);
+    await facade.refreshAll();
+    const byName = new Map(facade.getSnapshot().rooms.map((r) => [r.name, r]));
+    expect(byName.get('unlisted-members')?.membersKnown).toBe(false);
+    expect(byName.get('explicit-empty')?.membersKnown).toBe(true);
+    expect(byName.get('explicit-empty')?.members).toEqual([]);
+  });
 });

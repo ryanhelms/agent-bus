@@ -78,7 +78,11 @@ export function RoomDetail({ room, mode, onInvite, onArchive }: RoomDetailProps)
           columns={MEMBER_COLUMNS}
           rows={room.members}
           getKey={(m) => m.address}
-          empty={{ title: 'No tracked members', description: 'Members appear when identities join this room.' }}
+          empty={
+            room.membersKnown
+              ? { title: 'No tracked members', description: 'Members appear when identities join this room.' }
+              : { title: 'Membership unavailable', description: 'This bridge was not shown the member list for this room.' }
+          }
         />
       </div>
 

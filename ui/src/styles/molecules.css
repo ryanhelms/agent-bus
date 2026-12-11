@@ -466,6 +466,11 @@
   font-size: var(--text-sm);
 }
 
+.data-table--fit {
+  width: auto;
+  min-width: min(100%, 40rem);
+}
+
 .data-table caption {
   text-align: left;
   padding: var(--space-sm) var(--space-lg) var(--space-xs);
@@ -538,11 +543,13 @@
   }
 
   .data-table,
+  .data-table--fit,
   .data-table tbody,
   .data-table tr,
   .data-table td {
     display: block;
     width: 100%;
+    min-width: 0;
     max-width: 100%;
   }
 

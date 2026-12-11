@@ -18,6 +18,7 @@ export function KillSwitchBanner({ pausedAdapters, mode, busy, onResume }: KillS
   const targetLabel = primary.adapter === 'ALL' ? 'all adapters' : primary.adapter;
   const since = primary.pausedSince ? ` since ${formatAbsoluteTime(primary.pausedSince)}` : '';
   const extraCount = !allEntry && pausedAdapters.length > 1 ? ` (+${pausedAdapters.length - 1} more)` : '';
+  const reasonSuffix = primary.reason ? `: ${primary.reason}` : '';
 
   return (
     <div className="kill-banner" role="alert">
@@ -25,6 +26,7 @@ export function KillSwitchBanner({ pausedAdapters, mode, busy, onResume }: KillS
         Outbound paused on {targetLabel}
         {since}
         {extraCount}
+        {reasonSuffix}
       </span>
       {mode === 'operator' ? (
         primary.adapter === 'ALL' ? (
