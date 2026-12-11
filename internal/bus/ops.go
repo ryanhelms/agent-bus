@@ -98,6 +98,10 @@ func FormatSendResult(res *router.SendResult, submissionID string) map[string]an
 	if failed == nil {
 		failed = []router.RouteFailure{}
 	}
+	notices := res.Notices
+	if notices == nil {
+		notices = []string{}
+	}
 	out := map[string]any{
 		"envelope":      res.Envelope,
 		"delivered":     deliv,
@@ -105,7 +109,7 @@ func FormatSendResult(res *router.SendResult, submissionID string) map[string]an
 		"failed":        failed,
 		"missing":       []any{},
 		"record":        res.Recorded,
-		"notices":       []any{},
+		"notices":       notices,
 		"auto_archived": []any{},
 	}
 	if submissionID != "" {

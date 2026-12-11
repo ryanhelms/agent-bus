@@ -42,12 +42,13 @@ type SendRequest struct {
 	MachineFields  *envelope.MachineLineFields
 }
 
-// SendResult captures the committed envelope, per-route receipts, failed routes, and optional record status.
+// SendResult captures the committed envelope, per-route receipts, failed routes, quiet notices, and optional record status.
 type SendResult struct {
 	Envelope *envelope.Envelope       `json:"envelope"`
 	Receipts []*adapters.SendReceipt  `json:"receipts"`
 	Failed   []RouteFailure           `json:"failed,omitempty"`
 	Recorded map[string]any           `json:"recorded,omitempty"`
+	Notices  []string                 `json:"notices,omitempty"`
 }
 
 // RouteFailure captures a single route delivery failure inside a multi-route send.
@@ -188,12 +189,60 @@ func (r *Router) resolveTarget(target string) string {
 	return target
 }
 
+func (r *Router) principalOf(agent string) string {
+	if agent == "" {
+		return ""
+	}
+	if r.Identity != nil {
+		if owner := r.Identity.OwnerOf(agent); owner != "" {
+			return owner
+		}
+		if agent == r.Self && r.Identity.Address != "" && r.Identity.Address != agent {
+			if owner := r.Identity.OwnerOf(r.Identity.Address); owner != "" {
+				return owner
+			}
+		}
+	}
+	return agent
+}
+
+func (r *Router) addressedToMe(env *envelope.Envelope) bool {
+	if env == nil {
+		return false
+	}
+	if env.Room != nil {
+		return true
+	}
+	if env.To == r.Self {
+		return true
+	}
+	resolved := r.resolveTarget(env.To)
+	if resolved != env.To {
+		if resolved == r.Self {
+			return true
+		}
+		if p := r.principalOf(r.Self); p != "" && p != r.Self && resolved == p {
+			return true
+		}
+	}
+	if r.Identity != nil && r.Identity.Mailbox != "" {
+		if found, err := r.Identity.Lookup(env.To); err == nil && found != nil && found.Mailbox == r.Identity.Mailbox {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Router) matchesAgentOrRoleList(agent string, list []string) bool {
 	if agent == "" || len(list) == 0 {
 		return false
 	}
+	principal := r.principalOf(agent)
 	for _, entry := range list {
 		if entry == "*" || entry == agent || r.resolveTarget(entry) == agent {
+			return true
+		}
+		if principal != "" && principal != agent && (entry == principal || r.resolveTarget(entry) == principal) {
 			return true
 		}
 	}
@@ -225,7 +274,11 @@ func (r *Router) maySend(agent, marker string) bool {
 	}
 	entry, ok := agents[agent].(map[string]any)
 	if !ok {
-		// Also accept fallback principal lookup when registry only has principal keys
+		if principal := r.principalOf(agent); principal != "" && principal != agent {
+			entry, ok = agents[principal].(map[string]any)
+		}
+	}
+	if !ok {
 		return false
 	}
 	ms := entry["may_send"]
@@ -245,6 +298,11 @@ func (r *Router) hoursFor(agent string) *HoursSpec {
 	}
 	agents, _ := reg["agents"].(map[string]any)
 	entry, _ := agents[agent].(map[string]any)
+	if entry == nil {
+		if principal := r.principalOf(agent); principal != "" && principal != agent {
+			entry, _ = agents[principal].(map[string]any)
+		}
+	}
 	if entry == nil {
 		return nil
 	}
@@ -319,7 +377,7 @@ func (r *Router) buildInboundPipeline() *interceptors.Pipeline {
 			if hits := secrets.ScanFields(map[string]any{"subject": msg.Envelope.Subject, "body": msg.Envelope.Body, "refs": msg.Envelope.Refs}); len(hits) > 0 {
 				return map[string]any{"rejected": true, "reason": "secret_detected"}, nil
 			}
-			if msg.Envelope.To != r.Self && msg.Envelope.Room == nil {
+			if !r.addressedToMe(msg.Envelope) {
 				return map[string]any{"rejected": true, "reason": "not_for_me"}, nil
 			}
 			intake := (msg.Envelope.Marker == "ENROLL-REQUEST" && r.IsApprover())
@@ -602,10 +660,26 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 	}
 
 	var recorded map[string]any
+	var notices []string
 	if !pureReplay {
 		recorded = r.maybeRecord(ctx, env, req.Record)
 		if r.State != nil && env.Room != nil {
 			_ = r.State.TouchRoom(ctx, *env.Room, r.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+		}
+		if len(receipts) > 0 && r.Notifications != nil {
+			seenNotice := map[string]struct{}{}
+			for _, recip := range recipients {
+				if recip == "" || recip == r.Self {
+					continue
+				}
+				if _, dup := seenNotice[recip]; dup {
+					continue
+				}
+				seenNotice[recip] = struct{}{}
+				if note := r.Notifications.QuietNotice(ctx, recip, env); note != "" {
+					notices = append(notices, note)
+				}
+			}
 		}
 		r.emit("message.sent", "router", map[string]any{"id": env.ID, "to": env.To, "marker": env.Marker})
 	}
@@ -615,6 +689,7 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		Receipts: receipts,
 		Failed:   failures,
 		Recorded: recorded,
+		Notices:  notices,
 	}, nil
 }
 
