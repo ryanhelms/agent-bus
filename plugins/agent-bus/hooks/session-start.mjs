@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
 import { promisify } from "node:util";
 import { ensureReady } from "../scripts/bootstrap.mjs";
+import { resolveVoiceDirectivesViaSpi } from "../scripts/spi-port.mjs";
 
 const execFileAsync = promisify(execFile);
 const PROBE_TIMEOUT_MS = 2000;
@@ -169,11 +170,20 @@ if (res.binPath) {
   ]);
 }
 
+const DEFAULT_VOICE_NORMS =
+  "Write every message in ISO 24495-1:2023 Plain English (enforced: main point first, sentences <=25 words, paragraphs <=75 words or '-' bullets, everyday active-voice words, no jargon or raw JSON dumps).";
+
+const voiceDirectives = resolveVoiceDirectivesViaSpi(
+  { env: process.env, workspaceRoot: workspaceCwd, audience: "agents", channel: "cli", task: "inter-agent bus messaging" },
+  () => ({ profileId: "iso-24495-plain-english", standard: "ISO-24495-1:2023", systemPrompt: DEFAULT_VOICE_NORMS }),
+);
+const voiceNormText = voiceDirectives.result?.systemPrompt || DEFAULT_VOICE_NORMS;
+
 const unreadSuffix = actionableCount > 0 ? ` | unread: ${actionableCount} actionable` : "";
 const finalLine = `[agent-bus] ${res.readyMessage}${unreadSuffix} — MCP tools and resources (agent-bus://protocol/active, agent-bus://inbox/unread) active.`;
 record(finalLine);
 record(
-  "[agent-bus] Norms: write every message in ISO 24495-1:2023 Plain English (enforced: main point first, sentences <=25 words, paragraphs <=75 words or '-' bullets, everyday active-voice words, no jargon or raw JSON dumps); use reply (preserving thread & reply_to) when answering or continuing a message; use react (eyes, thumbsup, white_check_mark, rocket) for lightweight signals.",
+  `[agent-bus] Norms: ${voiceNormText} Use reply (preserving thread & reply_to) when answering or continuing a message; use react (eyes, thumbsup, white_check_mark, rocket) for lightweight signals.`,
 );
 if (updateNotice) {
   record(updateNotice);

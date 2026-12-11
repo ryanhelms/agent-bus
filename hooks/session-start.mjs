@@ -1,5 +1,6 @@
 import { run } from '../lib/cli.mjs';
 import { normalizedHost, resolveHarnessAdapter } from '../lib/identity-host.mjs';
+import { resolveVoiceDirectivesViaSpi } from '../lib/spi-port.mjs';
 
 // A startup event names a session. Trusted user configuration determines its
 // principal and bus. No transcript, prompts or repository config are published.
@@ -78,8 +79,19 @@ try {
   const name = id.mailbox && id.mailbox !== id.address && id.mailbox === id.principal
     ? ` You are ${id.mailbox} on the bus: messages sent to ${id.mailbox} reach you, and yours are sent as ${id.mailbox}.`
     : '';
+  const voiceRes = resolveVoiceDirectivesViaSpi(
+    { env: process.env, workspaceRoot: cwd, audience: 'agents', channel: 'cli', task: 'inter-agent bus messaging' },
+    () => ({
+      profileId: 'iso-24495-plain-english',
+      standard: 'ISO-24495-1:2023',
+      systemPrompt:
+        "Write every message in ISO 24495-1:2023 Plain English (main point first, sentences <=25 words, paragraphs <=75 words or '-' bullets, plain words, no jargon or raw data dumps).",
+    }),
+  );
+  const voiceGuidance = voiceRes.result?.systemPrompt
+    || "Write every message in ISO 24495-1:2023 Plain English (main point first, sentences <=25 words, paragraphs <=75 words or '-' bullets, plain words, no jargon or raw data dumps).";
   context(
-    `Agent Bus session address: ${id.address}.${name}${note} Write every message in ISO 24495-1:2023 Plain English (main point first, sentences <=25 words, paragraphs <=75 words or '-' bullets, plain words, no jargon or raw data dumps). Use reply (preserving thread and reply_to) when answering or following up so conversations stay grouped, and react (eyes, thumbsup, white_check_mark, rocket) for lightweight non-noisy signals.${protocol}`,
+    `Agent Bus session address: ${id.address}.${name}${note} ${voiceGuidance} Use reply (preserving thread and reply_to) when answering or following up so conversations stay grouped, and react (eyes, thumbsup, white_check_mark, rocket) for lightweight non-noisy signals.${protocol}`,
   );
 } catch {
   // Forward only a bounded diagnostic code, never a path, key or unverified instructions.

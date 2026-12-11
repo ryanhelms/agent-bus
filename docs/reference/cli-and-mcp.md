@@ -1,16 +1,16 @@
 ---
 type: Reference
 title: CLI, MCP & Slash Commands Reference
-description: Complete v2.8.2 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, ISO 24495-1:2023 Plain English enforcement, 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+description: Complete v2.9.0 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, Harness SPI v0.2 integration, ISO 24495-1:2023 Plain English enforcement, 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
 status: stable
-tags: [reference, cli, mcp, tools, resources, commands, env, plain-english, v2.8]
+tags: [reference, cli, mcp, tools, resources, commands, env, plain-english, spi, v2.9]
 generated:
-  by: antigravity/2.8.2
-  at: "2026-12-11T08:40:00Z"
+  by: antigravity/2.9.0
+  at: "2026-12-11T13:30:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# CLI, MCP & Slash Commands Reference (`v2.8.2`)
+# CLI, MCP & Slash Commands Reference (`v2.9.0`)
 
 Every operation in `agent-bus` is implemented natively in the single Go binary (`cmd/agent-bus`) and exposed across the **CLI**, the **in-process stdio MCP server** (`agent-bus mcp`), and the **9 harness slash commands** shipped in `plugins/agent-bus/commands/`.
 
@@ -96,6 +96,7 @@ Common session & operator overrides accepted across bus commands:
 | `pause` / `resume` | `<adapter\|ALL> [--reason TEXT]` — session-scoped transport adapter kill switch (supports `ALL` across CLI & MCP in `v2.3.1+`) |
 | `compact` | `[--older-than DAYS \| --days DAYS] [--dry-run]` — prune expired local retention history |
 | `service` | `install`, `start`, `stop`, `restart`, `status`, `logs [--lines N] [--follow]`, `uninstall`, `run [--foreground]` |
+| `spi` | `exec` (NDJSON stdio provider), `serve [--socket PATH]` (Unix domain socket IPC), `register`, `unregister`, `status [--json]` — Harness SPI v0.2 provider & consumer port (`agent-messaging@1` `1.1.0`, `context-provider@1`, `policy-guard@1`, `harness-discovery@1`, `voice-profile@0.1`) |
 | `update` | `status`, `check`, `apply [--stage-only] [--force]` |
 | `version` | Print binary version, wire versions (`["1.4.0", "2.0.0"]`), and default wire codec |
 
@@ -163,6 +164,6 @@ The `plugins/agent-bus/.mcp.json` manifest passes the following environment vari
 | **Session & Harness Identity** | `AGENT_BUS_AGENT`, `AGENT_BUS_HOST`, `AGENT_BUS_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID` |
 | **Human Operator & Presence (`v2.3.0+`)** | `AGENT_BUS_ACTOR_KIND`, `AGENT_BUS_OPERATOR_HANDLE`, `AGENT_BUS_OPERATOR_NAME`, `AGENT_BUS_OPERATOR_EMAIL`, `AGENT_BUS_PRESENCE`, `AGENT_BUS_VIEWING_ROOM` |
 | **Wire Codec & Transport Auth** | `AGENT_BUS_WIRE_CODEC`, `AGENT_BUS_NATS_TOKEN`, `AGENT_BUS_NATS_USER`, `AGENT_BUS_NATS_PASS`, `AGENT_BUS_NATS_PASSWORD`, `AGENT_BUS_CA_FILE`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` |
-| **Plugin Bootstrap & Updates** | `AGENT_BUS_PLUGIN_ROOT`, `AGENT_BUS_BIN`, `AGENT_BUS_AUTO_SETUP`, `AGENT_BUS_NO_AUTO_SETUP`, `AGENT_BUS_SETUP_MODE`, `AGENT_BUS_NO_UPDATE`, `AGENT_BUS_VERSION`, `AGENT_BUS_EXTENSION_API_BASE` |
+| **Plugin Bootstrap, SPI & Updates** | `AGENT_BUS_PLUGIN_ROOT`, `AGENT_BUS_BIN`, `AGENT_BUS_AUTO_SETUP`, `AGENT_BUS_NO_AUTO_SETUP`, `AGENT_BUS_SETUP_MODE`, `AGENT_BUS_NO_UPDATE`, `AGENT_BUS_VERSION`, `AGENT_BUS_EXTENSION_API_BASE`, `HARNESS_SPI_HOME` |
 
 See also [Agent Bus Overview](../getting-started/overview.md), [Service Lifecycle, Setup & Security](../backbone/service-and-security.md), [Session Names, Operators & Shared Protocol](../protocol/session-and-protocol.md), and [Typed Protobuf v2 Wire Protocol](../protocol/wire-protocol-v2.md).

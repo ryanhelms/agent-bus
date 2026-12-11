@@ -16,6 +16,7 @@ import {
 import { dirname, join, basename } from "node:path";
 import { gunzipSync, inflateRawSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
+import { registerAgentBusSpiProviders } from "./spi-port.mjs";
 import {
   EXPECTED_WIRE_VERSION,
   MIN_BINARY_VERSION,
@@ -554,6 +555,15 @@ async function runGoSetup(
  * (binary install, OS service + TLS + profile setup, connectivity verification),
  * emitting transparent progress lines and returning the final ready-and-connected summary.
  */
+function ensureSpiRegistered(env, version) {
+  try {
+    const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+    registerAgentBusSpiProviders({ env, pluginRoot, version: version || MIN_BINARY_VERSION });
+  } catch {
+    // fail-open: SPI registration never blocks bootstrap readiness
+  }
+}
+
 export async function ensureReady({
   mode = "",
   externalNats = "",
@@ -571,6 +581,7 @@ export async function ensureReady({
 } = {}) {
   const initial = detectState({ env, cwd, profile });
   if (initial.ready && !force) {
+    ensureSpiRegistered(env, initial.binary.version);
     const st = skipStatusQuery ? null : await queryRuntimeStatus(initial.binary.binPath, env);
     const readyMode = resolveReadyMode(initial);
     const activeNatsUrl = resolveActiveNatsUrl(initial);
@@ -759,6 +770,7 @@ export async function ensureReady({
         identity: setupRes?.identity,
       });
       emit(`[agent-bus] ${readyMessage}`);
+      ensureSpiRegistered(env, setupRes?.version || binVersion);
 
       return {
         ok: true,

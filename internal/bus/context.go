@@ -497,6 +497,7 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 		Protocol:  protoRT,
 		Events:    evBus,
 		Version:   verTag,
+		Env:       env,
 		Now:       nowFn,
 	})
 

@@ -742,6 +742,9 @@ func Setup(ctx context.Context, opts SetupOptions, progressOut io.Writer) (*Setu
 	if err := writeJSONAtomic(onboardPath, rec, 0o600); err != nil {
 		return nil, err
 	}
+	if _, spiErr := bus.RegisterDefaultSPIProviders(opts.Service.Env, "", nil, ""); spiErr == nil {
+		// Best-effort registration; guarded against test environments without HARNESS_SPI_HOME.
+	}
 
 	summary := fmt.Sprintf("agent-bus is ready and connected (v%s, mode=%s", version.Version, effectiveMode)
 	if natsURL != "" {

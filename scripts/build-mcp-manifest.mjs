@@ -61,6 +61,7 @@ const envVars = [...new Set([
   'AGENT_BUS_NO_PROJECT_CONFIG',
   'AGENT_BUS_VERSION',
   'AGENT_BUS_PLUGIN_ROOT',
+  'HARNESS_SPI_HOME',
   ...harnessPluginRootVars,
   'PLUGIN_ROOT',
   'SLACK_BOT_TOKEN',

@@ -8,6 +8,7 @@
 package plainenglish
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/markers"
+	"github.com/ryanhelms/agent-bus/internal/spi"
 )
 
 const (
@@ -168,6 +170,126 @@ func (r Result) FormatError() string {
 
 // GuidanceInstruction returns the canonical ISO 24495-1:2023 instruction baked into MCP, hooks, and skills.
 const GuidanceInstruction = "ISO 24495-1:2023 Plain English (enforced on all agent messages): write every subject and body in clear, plain English. Put your main point or decision first. Keep sentences short (max 25 words; aim for 15-20). Keep paragraphs short (max 75 words) or use '-' bullet points for lists. Use active voice and everyday words (avoid jargon like utilize, facilitate, aforementioned, pursuant to, prior to, subsequent to, in order to, or due to the fact that). Do not dump raw JSON, XML, or stack traces in the body; put structured data in refs[] or protocol_fields. End with a clear next step or question."
+
+// ResolveGuidance consults voice-profile@0.1 SPI render-directives first, falling back fail-open to GuidanceInstruction.
+func ResolveGuidance(ctx context.Context, env map[string]string) string {
+	consumer := spi.NewVoiceProfileConsumer(spi.NewContainer(spi.ContainerOptions{
+		Env:    env,
+		Caller: "agent-bus/voice",
+	}))
+	res, _, _ := consumer.RenderDirectives(ctx, spi.VoiceRenderDirectivesParams{
+		Audience: "agents",
+		Channel:  "cli",
+		Task:     "inter-agent bus messaging",
+	}, func() spi.VoiceDirectivesResult {
+		return spi.VoiceDirectivesResult{
+			ProfileID:    "iso-24495-plain-english",
+			Standard:     Standard,
+			SystemPrompt: GuidanceInstruction,
+		}
+	})
+	if strings.TrimSpace(res.SystemPrompt) != "" {
+		return res.SystemPrompt
+	}
+	return GuidanceInstruction
+}
+
+// ResolvePolicy consults voice-profile@0.1 SPI get-profile first, overlaying active voice thresholds onto base.
+func ResolvePolicy(ctx context.Context, env map[string]string, base Policy) Policy {
+	if base.Standard == "" {
+		base = DefaultPolicy()
+	}
+	consumer := spi.NewVoiceProfileConsumer(spi.NewContainer(spi.ContainerOptions{
+		Env:    env,
+		Caller: "agent-bus/voice",
+	}))
+	spec, tier, _ := consumer.GetProfile(ctx, func() spi.VoiceProfileSpec {
+		return spi.VoiceProfileSpec{
+			ProfileID:        "iso-24495-plain-english",
+			Standard:         base.Standard,
+			MaxSentenceWords: base.MaxSentenceWords,
+		}
+	})
+	if tier != spi.TierFallback {
+		if strings.TrimSpace(spec.Standard) != "" {
+			base.Standard = spec.Standard
+		}
+		if spec.MaxSentenceWords > 0 {
+			base.MaxSentenceWords = spec.MaxSentenceWords
+		}
+	}
+	return base
+}
+
+// CheckWithSPI consults voice-profile@0.1 SPI (get-profile and optional audit-text) first,
+// failing open to the built-in ISO 24495-1:2023 Check when no provider exists or lacks audit-text.
+func CheckWithSPI(ctx context.Context, env map[string]string, subject, body string, policy Policy) Result {
+	if policy.Mode == ModeOff {
+		return Result{OK: true, Standard: policy.Standard, Violations: []Violation{}}
+	}
+	consumer := spi.NewVoiceProfileConsumer(spi.NewContainer(spi.ContainerOptions{
+		Env:    env,
+		Caller: "agent-bus/voice",
+	}))
+	resolvedPolicy := ResolvePolicy(ctx, env, policy)
+	localRes := Check(subject, body, resolvedPolicy)
+
+	bodyNorm := strings.ReplaceAll(body, "\r\n", "\n")
+	if envelope.ParseLine(bodyNorm) != nil {
+		if _, after, ok := strings.Cut(bodyNorm, "\n"); ok {
+			bodyNorm = after
+		} else {
+			bodyNorm = ""
+		}
+	}
+	bodyTrim := strings.TrimSpace(bodyNorm)
+	if bodyTrim == "" {
+		return localRes
+	}
+	auditRes, tier, _, ok := consumer.AuditText(ctx, spi.VoiceAuditTextParams{
+		Text:        bodyTrim,
+		ContentType: "general",
+	})
+	if !ok || tier == spi.TierFallback {
+		return localRes
+	}
+	if !localRes.OK {
+		return localRes
+	}
+	if !auditRes.Passed {
+		out := Result{
+			OK:         false,
+			Standard:   auditRes.Standard,
+			Violations: make([]Violation, 0, len(auditRes.Violations)),
+			Stats: Stats{
+				SubjectWords:     localRes.Stats.SubjectWords,
+				MaxSentenceWords: auditRes.Metrics.MaxSentenceWordsFound,
+				SentenceCount:    auditRes.Metrics.SentenceCount,
+			},
+		}
+		for _, v := range auditRes.Violations {
+			out.Violations = append(out.Violations, Violation{
+				Rule:      v.RuleID,
+				Principle: "Understandable",
+				Field:     "body",
+				Detail:    v.Message,
+			})
+		}
+		if len(out.Violations) == 0 {
+			out.Violations = append(out.Violations, Violation{
+				Rule:      "voice_profile_violation",
+				Principle: "Understandable",
+				Field:     "body",
+				Detail:    fmt.Sprintf("Message scored %.0f under voice profile %s.", auditRes.Score, auditRes.Standard),
+			})
+		}
+		return out
+	}
+	if strings.TrimSpace(auditRes.Standard) != "" {
+		localRes.Standard = auditRes.Standard
+	}
+	return localRes
+}
 
 // ShouldEnforce returns true when an envelope should be checked and formatted under ISO 24495-1:2023.
 // Control, enrollment, system, and human operator messages are exempt.

@@ -4,12 +4,15 @@
 package identity
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/ryanhelms/agent-bus/internal/spi"
 )
 
 // ConfigDirSpec describes where a harness stores plugin/session configuration on disk.
@@ -149,6 +152,115 @@ func NormalizedHost(raw string) string {
 func ResolveHarnessAdapter(raw string) *HarnessAdapter {
 	id := NormalizedHost(raw)
 	return HarnessAdapters[id]
+}
+
+// DetectHarnessesWithSPI queries harness-discovery@1 SPI first (honoring bindings.json, HARNESS_SPI_HOME, ^1.0.0)
+// and falls back fail-open to built-in HarnessAdapters when zero providers exist.
+func DetectHarnessesWithSPI(ctx context.Context, env map[string]string, scope, repoRoot string) spi.DiscoveryDetectResult {
+	if env == nil {
+		env = envFromOS()
+	}
+	var rootPtr *string
+	if strings.TrimSpace(repoRoot) != "" {
+		r := repoRoot
+		rootPtr = &r
+	}
+	consumer := spi.NewDiscoveryConsumer(spi.NewContainer(spi.ContainerOptions{
+		Env:           env,
+		WorkspaceRoot: repoRoot,
+		Caller:        "agent-bus/identity",
+	}))
+	res, _, _ := consumer.Detect(ctx, scope, rootPtr, func() spi.DiscoveryDetectResult {
+		return builtinDiscoveryFallback(env)
+	})
+	return res
+}
+
+func builtinDiscoveryFallback(env map[string]string) spi.DiscoveryDetectResult {
+	home := env["HOME"]
+	if home == "" {
+		home = env["USERPROFILE"]
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	out := spi.DiscoveryDetectResult{
+		DetectedIDs: []string{},
+		Harnesses:   make(map[string]spi.DiscoveredHarness),
+	}
+	for id, ad := range HarnessAdapters {
+		var dir string
+		for _, spec := range ad.ConfigDirs {
+			if spec.HomeEnv != "" && env[spec.HomeEnv] != "" {
+				dir = filepath.Clean(env[spec.HomeEnv])
+				break
+			}
+			if home != "" && len(spec.DefaultParts) > 0 {
+				parts := append([]string{home}, spec.DefaultParts...)
+				cand := filepath.Join(parts...)
+				if st, err := os.Stat(cand); err == nil && st.IsDir() {
+					dir = cand
+					break
+				}
+			}
+		}
+		if dir != "" {
+			if st, err := os.Stat(dir); err == nil && st.IsDir() {
+				out.DetectedIDs = append(out.DetectedIDs, id)
+				d := dir
+				adName := id
+				out.Harnesses[id] = spi.DiscoveredHarness{
+					ID:        id,
+					ConfigDir: &d,
+					Adapter:   &adName,
+					Detected:  true,
+				}
+			}
+		}
+	}
+	slices.Sort(out.DetectedIDs)
+	return out
+}
+
+// ResolveHarnessAdaptersWithSPI overlays harnesses discovered via harness-discovery@1 SPI
+// onto the built-in HarnessAdapters fallback map.
+func ResolveHarnessAdaptersWithSPI(ctx context.Context, env map[string]string) map[string]*HarnessAdapter {
+	merged := make(map[string]*HarnessAdapter, len(HarnessAdapters))
+	for id, ad := range HarnessAdapters {
+		merged[id] = ad
+	}
+	res := DetectHarnessesWithSPI(ctx, env, "global", "")
+	for id, dh := range res.Harnesses {
+		norm := strings.ToLower(strings.TrimSpace(id))
+		if norm == "" {
+			continue
+		}
+		if _, exists := merged[norm]; exists {
+			continue
+		}
+		var cfgDirs []ConfigDirSpec
+		if dh.ConfigDir != nil && strings.TrimSpace(*dh.ConfigDir) != "" {
+			cfgDirs = []ConfigDirSpec{{DefaultParts: []string{*dh.ConfigDir}, Layouts: []string{"direct"}}}
+		}
+		merged[norm] = &HarnessAdapter{
+			ID:         norm,
+			ConfigDirs: cfgDirs,
+		}
+	}
+	return merged
+}
+
+// ResolveHarnessAdapterWithSPI resolves a harness adapter using SPI-augmented descriptors with built-in fallback.
+func ResolveHarnessAdapterWithSPI(ctx context.Context, raw string, env map[string]string) *HarnessAdapter {
+	adapters := ResolveHarnessAdaptersWithSPI(ctx, env)
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return nil
+	}
+	if ad, ok := adapters[low]; ok {
+		return ad
+	}
+	return ResolveHarnessAdapter(raw)
 }
 
 // MCPHostEnvironment maps MCP clientInfo (`name`) into `AGENT_BUS_HOST` when unset.

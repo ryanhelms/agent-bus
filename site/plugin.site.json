@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.8.2",
+  "version": "2.9.0",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with baked-in ISO 24495-1:2023 Plain English formatting and enforcement, typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, Slack-style emoji reactions, protocol barriers, and 85 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.9.0",
+      "date": "2026-12-11",
+      "summary": "Adopted Harness SPI v0.2 across both the Go runtime and thin multi-harness plugin: registered agent-messaging@1 (1.1.0 with Unix domain socket IPC + exec fallback supporting status, send, inbox, rooms, peers, ack, webhook-verify, and spi.ping), context-provider@1, and policy-guard@1 providers via capabilities.json and agent-bus spi <exec|serve|register|unregister|status>; migrated all duplicate harness detectors (internal/identity/harness.go, internal/bus/doctor_diagnostics.go, plugins/agent-bus/scripts/detect-state.mjs, lib/identity-host.mjs) to consume harness-discovery@1 SPI first with fail-open built-in fallback; migrated ISO 24495-1 Plain English rules and SessionStart/MCP guidance (internal/plainenglish, hooks/session-start.mjs, plugins/agent-bus/hooks/session-start.mjs) to consult voice-profile@0.1 SPI first with fail-open built-in fallback; and wired dlp-sanitizer@0.1/policy-guard@1 SPI integration into outbound secret pipelines."
+    },
     {
       "version": "2.8.2",
       "date": "2026-12-11",

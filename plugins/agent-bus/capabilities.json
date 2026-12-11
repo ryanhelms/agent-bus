@@ -1,0 +1,70 @@
+{
+  "spiVersion": "0.2",
+  "plugin": "agent-bus",
+  "version": "2.9.0",
+  "provides": [
+    {
+      "contract": "agent-messaging@1",
+      "contractVersion": "1.1.0",
+      "id": "agent-bus",
+      "priority": 100,
+      "stage": "default",
+      "features": [
+        "status",
+        "send",
+        "inbox",
+        "rooms",
+        "peers",
+        "ack",
+        "webhook-verify"
+      ],
+      "transports": ["hybrid", "ipc", "exec"]
+    },
+    {
+      "contract": "context-provider@1",
+      "contractVersion": "1.0.0",
+      "id": "agent-bus",
+      "priority": 90,
+      "stage": "default",
+      "features": ["collect", "budget-aware"],
+      "transports": ["exec"]
+    },
+    {
+      "contract": "policy-guard@1",
+      "contractVersion": "1.0.0",
+      "id": "agent-bus-guard",
+      "priority": 90,
+      "stage": "dlp",
+      "features": ["evaluate-command"],
+      "transports": ["exec"]
+    }
+  ],
+  "consumes": [
+    {
+      "contract": "harness-discovery@1",
+      "contractRange": "^1.0.0",
+      "cardinality": "singleton",
+      "required": false,
+      "requiredFeatures": ["detect", "resolve-homes"],
+      "fallback": "builtin-harness-discovery"
+    },
+    {
+      "contract": "voice-profile@0.1",
+      "contractRange": "^0.1.0",
+      "cardinality": "singleton",
+      "required": false,
+      "requiredFeatures": ["get-profile", "render-directives"],
+      "optionalFeatures": ["audit-text"],
+      "fallback": "builtin-iso-24495-plain-english"
+    },
+    {
+      "contract": "policy-guard@1",
+      "contractRange": "^1.0.0",
+      "cardinality": "pipeline",
+      "required": false,
+      "requiredFeatures": ["evaluate-command"],
+      "fallback": "builtin-secret-scanner"
+    }
+  ],
+  "subscribes": []
+}

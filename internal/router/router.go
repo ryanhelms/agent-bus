@@ -18,6 +18,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/plainenglish"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/spi"
 	"github.com/ryanhelms/agent-bus/internal/state"
 )
 
@@ -99,6 +100,7 @@ type Options struct {
 	Protocol  *protocol.Runtime
 	Events    *events.BusEventBus
 	Version   string
+	Env       map[string]string
 	Now       func() time.Time
 }
 
@@ -114,6 +116,7 @@ type Router struct {
 	Protocol         *protocol.Runtime
 	Events           *events.BusEventBus
 	Version          string
+	Env              map[string]string
 	Now              func() time.Time
 	Rooms            *RoomManager
 	Notifications    *NotificationCoordinator
@@ -148,6 +151,7 @@ func New(opts Options) *Router {
 		Protocol:  opts.Protocol,
 		Events:    evBus,
 		Version:   opts.Version,
+		Env:       opts.Env,
 		Now:       nowFn,
 	}
 	if r.RawConfig == nil {
@@ -360,6 +364,15 @@ func (r *Router) buildOutboundPipeline() *interceptors.Pipeline {
 		},
 		"core_secret_scan": func(ctx context.Context, st map[string]any, next interceptors.Next) (map[string]any, error) {
 			env := st["envelope"].(*envelope.Envelope)
+			dlpConsumer := spi.NewPolicyGuardConsumer(spi.NewContainer(spi.ContainerOptions{Env: r.Env, Caller: "agent-bus/router"}))
+			if dlpRes, handled := dlpConsumer.ScanPayload(ctx, map[string]string{
+				"subject": env.Subject,
+				"body":    env.Body,
+				"refs":    strings.Join(env.Refs, " "),
+			}); handled && dlpRes.Blocked && len(dlpRes.Findings) > 0 {
+				r.emit("message.secret_blocked", "router", map[string]any{"rule": dlpRes.Findings[0].Rule, "id": env.ID})
+				return nil, errors.New("secret_detected", "message blocked: secret pattern "+dlpRes.Findings[0].Rule)
+			}
 			if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body, "refs": env.Refs}); len(hits) > 0 {
 				r.emit("message.secret_blocked", "router", map[string]any{"rule": hits[0].Rule, "id": env.ID})
 				return nil, errors.New("secret_detected", "message blocked: secret pattern "+hits[0].Rule)
@@ -367,7 +380,7 @@ func (r *Router) buildOutboundPipeline() *interceptors.Pipeline {
 			req, _ := st["req"].(SendRequest)
 			if plainenglish.ShouldEnforce(env.Marker, req.System, req.Enroll, r.isOperatorSender()) {
 				pol := r.plainLanguagePolicy()
-				if plRes := plainenglish.Check(env.Subject, env.Body, pol); !plRes.OK {
+				if plRes := plainenglish.CheckWithSPI(ctx, r.Env, env.Subject, env.Body, pol); !plRes.OK {
 					switch pol.Mode {
 					case plainenglish.ModeEnforce:
 						r.emit("message.plain_language_blocked", "router", map[string]any{

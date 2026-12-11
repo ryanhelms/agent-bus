@@ -39,6 +39,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/spi"
 	"github.com/ryanhelms/agent-bus/internal/tlsutil"
 	"github.com/ryanhelms/agent-bus/internal/version"
 )
@@ -1025,6 +1026,20 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		return err
 	}
 
+	spiCtx, spiCancel := context.WithCancel(ctx)
+	spiSockPath := spi.DefaultSocketPath(opts.Env)
+	if spiSockPath != "" && opts.Env["AGENT_BUS_DISABLE_SPI_IPC"] != "1" {
+		go func() {
+			if sErr := bus.ServeSPIUnixSocket(spiCtx, bus.SPIProviderOptions{
+				CWD:     opts.CWD,
+				Env:     opts.Env,
+				Profile: opts.Profile,
+			}, spiSockPath); sErr != nil && spiCtx.Err() == nil {
+				logLine("WARNING: SPI Unix IPC listener unavailable (%s): %v", spiSockPath, sErr)
+			}
+		}()
+	}
+
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- auth.Serve(ctx)
@@ -1050,6 +1065,7 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 			logLine("authority stopped: %v", sErr)
 		}
 	}
+	spiCancel()
 
 	if extSupervisor != nil {
 		_ = extSupervisor.Close(context.Background())

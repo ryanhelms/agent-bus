@@ -7,6 +7,7 @@ import {
   isWorkspaceOrUnsafePath,
   resolveTrustedBinary,
 } from "./locate-binary.mjs";
+import { discoverHarnessesViaSpi, expandTilde } from "./spi-port.mjs";
 
 export function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -149,10 +150,72 @@ function hasMcpServerEntry(doc, name = "agent-bus") {
 }
 
 /**
- * Inspect local harness config directories (read-only, offline, <5ms, zero writes)
- * to report which AI harnesses are installed and whether agent-bus is wired into them.
+ * Consult harness-discovery@1 SPI first (honoring bindings.json, HARNESS_SPI_HOME, ^1.0.0)
+ * and fail open to built-in directory inspection when zero SPI providers exist.
+ * Reports which AI harnesses are installed and whether agent-bus is wired into them.
  */
 export function detectHarnesses(env = process.env) {
+  const spi = discoverHarnessesViaSpi(
+    { env, scope: "global" },
+    () => null,
+  );
+  if (spi.fromSpi && spi.result && typeof spi.result === "object") {
+    return detectHarnessesFromSpi(env, spi.result);
+  }
+  return detectHarnessesBuiltin(env);
+}
+
+function detectHarnessesFromSpi(env, spiResult) {
+  const detectedIds = new Set(
+    Array.isArray(spiResult.detectedIds) ? spiResult.detectedIds.map((x) => String(x).toLowerCase()) : [],
+  );
+  const spiHarnesses = spiResult.harnesses && typeof spiResult.harnesses === "object" ? spiResult.harnesses : {};
+
+  // Build env overrides from SPI-discovered configDir values when present
+  const spiEnv = { ...env };
+  const dirOverrides = {
+    claude: "CLAUDE_CONFIG_DIR",
+    codex: "CODEX_HOME",
+    cursor: "CURSOR_CONFIG_DIR",
+    opencode: "OPENCODE_CONFIG_DIR",
+    antigravity: "GEMINI_CONFIG_DIR",
+  };
+  for (const [id, envKey] of Object.entries(dirOverrides)) {
+    const entry = spiHarnesses[id];
+    if (entry && typeof entry.configDir === "string" && entry.configDir.trim() && !spiEnv[envKey]) {
+      spiEnv[envKey] = expandTilde(entry.configDir.trim(), env);
+    }
+  }
+
+  const out = detectHarnessesBuiltin(spiEnv);
+  for (const [id, info] of Object.entries(out)) {
+    if (detectedIds.has(id) || spiHarnesses[id]?.detected === true) {
+      info.installed = true;
+      if (spiHarnesses[id]?.configDir) {
+        const exp = expandTilde(String(spiHarnesses[id].configDir), env);
+        if (!info.configPath) info.configPath = exp;
+      }
+    }
+  }
+
+  // Surface any additional harnesses contributed by a swapped/custom harness-discovery@1 provider
+  for (const id of new Set([...detectedIds, ...Object.keys(spiHarnesses)])) {
+    const norm = String(id).toLowerCase();
+    if (!norm || Object.prototype.hasOwnProperty.call(out, norm)) continue;
+    const entry = spiHarnesses[id] || spiHarnesses[norm] || {};
+    if (!detectedIds.has(norm) && entry.detected !== true) continue;
+    const cfgDir = typeof entry.configDir === "string" ? expandTilde(entry.configDir, env) : "";
+    const configured = cfgDir ? hasMcpServerEntry(readJSONSafe(join(cfgDir, "mcp.json")), "agent-bus") : false;
+    out[norm] = {
+      installed: true,
+      configured,
+      configPath: cfgDir,
+    };
+  }
+  return out;
+}
+
+export function detectHarnessesBuiltin(env = process.env) {
   const home = resolveHome(env);
 
   // Claude Code

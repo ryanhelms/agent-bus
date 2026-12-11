@@ -30,6 +30,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/plainenglish"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/spi"
 	"github.com/ryanhelms/agent-bus/internal/wire"
 )
 
@@ -1319,6 +1320,13 @@ func (a *Authority) execSend(ctx context.Context, actor string, env envelope.Env
 	if env.From != actor {
 		return adapters.SendReceipt{}, 0, "", errors.New("identity", fmt.Sprintf("connection is bound to %s, not %s", actor, env.From))
 	}
+	dlpConsumer := spi.NewPolicyGuardConsumer(spi.NewContainer(spi.ContainerOptions{Env: a.opts.Env, Caller: "agent-bus/authority"}))
+	if dlpRes, handled := dlpConsumer.ScanPayload(ctx, map[string]string{
+		"subject": env.Subject,
+		"body":    env.Body,
+	}); handled && dlpRes.Blocked && len(dlpRes.Findings) > 0 {
+		return adapters.SendReceipt{}, 0, "", errors.New("secret_detected", "message blocked: secret pattern "+dlpRes.Findings[0].Rule)
+	}
 	if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body}); len(hits) > 0 {
 		return adapters.SendReceipt{}, 0, "", errors.New("secret_detected", "message blocked: secret pattern "+hits[0].Rule)
 	}
@@ -1328,7 +1336,7 @@ func (a *Authority) execSend(ctx context.Context, actor string, env envelope.Env
 			isOperator = identity.IsOperatorSession(ctx, a.dir, env.SessionAuth.ID)
 		}
 		if plainenglish.ShouldEnforce(env.Marker, system, markers.IsEnroll(env.Marker), isOperator) {
-			if plRes := plainenglish.Check(env.Subject, env.Body, a.plainLang); !plRes.OK {
+			if plRes := plainenglish.CheckWithSPI(ctx, a.opts.Env, env.Subject, env.Body, a.plainLang); !plRes.OK {
 				return adapters.SendReceipt{}, 0, "", errors.New("plain_language_violation", plRes.FormatError())
 			}
 		}

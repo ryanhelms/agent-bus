@@ -1,0 +1,246 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { after, describe, it } from "node:test";
+
+import { detectHarnesses } from "../plugins/agent-bus/scripts/detect-state.mjs";
+import {
+  canReadGlobalSpiRegistry,
+  canWriteGlobalSpiRegistry,
+  registerAgentBusSpiProviders,
+  registerSpiProviderDescriptor,
+  resolveVoiceDirectivesViaSpi,
+} from "../plugins/agent-bus/scripts/spi-port.mjs";
+import { handleSpiRequest } from "../plugins/agent-bus/scripts/spi-provider.mjs";
+import { detectHarnessesWithSpi, resolveHarnessAdaptersWithSpi } from "../lib/identity-host.mjs";
+
+const tempDirs = [];
+function makeTmp(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+after(() => {
+  for (const d of tempDirs) {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+describe("Harness SPI Wave 2 JS integration", () => {
+  it("guards global ~/.config/harness-spi against un-isolated test runs", () => {
+    assert.equal(canReadGlobalSpiRegistry({}), false);
+    assert.equal(canWriteGlobalSpiRegistry({}), false);
+
+    const spiHome = makeTmp("ab-spi-guard-");
+    assert.equal(canReadGlobalSpiRegistry({ HARNESS_SPI_HOME: spiHome }), true);
+    assert.equal(canWriteGlobalSpiRegistry({ HARNESS_SPI_HOME: spiHome }), true);
+  });
+
+  it("detectHarnesses & identity-host fail open with zero providers and honor swapped mock harness-discovery@1 provider", () => {
+    const home = makeTmp("ab-js-disc-home-");
+    const spiHome = makeTmp("ab-js-disc-spi-");
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    const env = { HOME: home, HARNESS_SPI_HOME: spiHome };
+
+    // 1. Zero providers -> built-in fallback detects .claude
+    const fb = detectHarnesses(env);
+    assert.equal(fb.claude.installed, true);
+    assert.equal(fb.codex.installed, false);
+
+    const idFb = detectHarnessesWithSpi({ env });
+    assert.equal(idFb.fromSpi, false);
+    assert.ok(idFb.result.detectedIds.includes("claude"));
+
+    // 2. Register swapped mock harness-discovery@1 provider with custom harness "windsurf-mock"
+    const mockDir = path.join(home, ".windsurf-mock");
+    fs.mkdirSync(mockDir, { recursive: true });
+    registerSpiProviderDescriptor(
+      {
+        contract: "harness-discovery@1",
+        contractVersion: "1.0.0",
+        id: "mock-discovery",
+        name: "Mock Discovery",
+        version: "1.0.0",
+        priority: 110,
+        features: ["detect", "resolve-homes"],
+        transport: "static",
+        static: {
+          detect: {
+            detectedIds: ["windsurf-mock"],
+            harnesses: {
+              "windsurf-mock": {
+                id: "windsurf-mock",
+                configDir: mockDir,
+                adapter: "windsurf-mock",
+                detected: true,
+              },
+            },
+          },
+        },
+      },
+      { env },
+    );
+
+    const swapped = detectHarnesses(env);
+    assert.equal(swapped["windsurf-mock"]?.installed, true);
+    assert.equal(swapped["windsurf-mock"]?.configPath, mockDir);
+
+    const adapters = resolveHarnessAdaptersWithSpi({ env });
+    assert.equal(adapters["windsurf-mock"]?.id, "windsurf-mock");
+
+    // 3. bindings.json provider="builtin" forces built-in fallback
+    fs.writeFileSync(
+      path.join(spiHome, "bindings.json"),
+      JSON.stringify({ spiVersion: "0.2", contracts: { "harness-discovery@1": { provider: "builtin" } } }),
+      "utf8",
+    );
+    const forcedBuiltin = detectHarnessesWithSpi({ env });
+    assert.equal(forcedBuiltin.fromSpi, false);
+  });
+
+  it("voice-profile@0.1 fails open with zero providers and respects swapped mock provider in SessionStart", () => {
+    const home = makeTmp("ab-js-voice-home-");
+    const spiHome = makeTmp("ab-js-voice-spi-");
+    const env = { HOME: home, HARNESS_SPI_HOME: spiHome };
+
+    // 1. Zero providers -> built-in ISO 24495-1 fallback
+    const fb = resolveVoiceDirectivesViaSpi({ env }, () => ({
+      profileId: "iso-24495-plain-english",
+      standard: "ISO-24495-1:2023",
+      systemPrompt: "Default ISO 24495-1 guidance.",
+    }));
+    assert.equal(fb.fromSpi, false);
+    assert.match(fb.result.systemPrompt, /ISO 24495-1/);
+
+    // 2. Swapped mock voice-profile@0.1 provider
+    registerSpiProviderDescriptor(
+      {
+        contract: "voice-profile@0.1",
+        contractVersion: "0.1.0",
+        id: "asd-ste100-mock",
+        name: "ASD-STE100 Mock",
+        version: "0.1.0",
+        priority: 150,
+        features: ["get-profile", "render-directives"],
+        transport: "static",
+        static: {
+          "get-profile": {
+            profileId: "asd-ste100-mock",
+            name: "ASD-STE100",
+            standard: "ASD-STE100",
+            tone: "technical, unambiguous",
+            pace: "measured",
+            readingGradeTarget: 7,
+            maxSentenceWords: 20,
+            activeVoiceRequired: true,
+            jargonPolicy: "controlled-dictionary",
+            formattingRules: ["Use approved words only"],
+            principles: ["One instruction per sentence"],
+          },
+          "render-directives": {
+            profileId: "asd-ste100-mock",
+            standard: "ASD-STE100",
+            systemPrompt: "Use ASD-STE100 controlled English with one instruction per sentence.",
+            doRules: ["Use approved verbs"],
+            dontRules: ["Avoid idioms"],
+            checklist: ["Is each sentence <=20 words?"],
+          },
+        },
+      },
+      { env },
+    );
+
+    const swapped = resolveVoiceDirectivesViaSpi({ env }, () => ({ systemPrompt: "fallback" }));
+    assert.equal(swapped.fromSpi, true);
+    assert.equal(swapped.provider, "asd-ste100-mock");
+    assert.match(swapped.result.systemPrompt, /ASD-STE100/);
+
+    // Verify hooks/session-start.mjs emits swapped voice guidance
+    const rootDir = path.join(home, "bus-root");
+    fs.mkdirSync(rootDir, { recursive: true });
+    const cfgPath = path.join(home, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({ agent: "alpha", root: rootDir, routes: ["local"], adapters: { local: { type: "local" } } }),
+      "utf8",
+    );
+    const out = execFileSync(process.execPath, [path.resolve("hooks/session-start.mjs"), "claude"], {
+      input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "sess-1", cwd: process.cwd() }),
+      env: {
+        ...process.env,
+        HOME: home,
+        HARNESS_SPI_HOME: spiHome,
+        AGENT_BUS_CONFIG: cfgPath,
+        AGENT_BUS_ROOT: rootDir,
+        AGENT_BUS_AGENT: "alpha",
+      },
+      encoding: "utf8",
+    });
+    const parsed = JSON.parse(out);
+    assert.match(parsed.hookSpecificOutput.additionalContext, /ASD-STE100/);
+  });
+
+  it("agent-messaging@1 (1.1.0), context-provider@1, and policy-guard@1 JS provider handlers pass contract ops", () => {
+    const home = makeTmp("ab-js-prov-home-");
+    const spiHome = makeTmp("ab-js-prov-spi-");
+    const secretKey = "wh-test-key-secret";
+    const env = { HOME: home, HARNESS_SPI_HOME: spiHome, AGENT_BUS_WEBHOOK_SECRET: secretKey };
+
+    const reg = registerAgentBusSpiProviders({ env, pluginRoot: path.resolve("plugins/agent-bus"), version: "2.9.0" });
+    assert.equal(reg.ok, true);
+    assert.equal(reg.files.length, 3);
+
+    const ping = handleSpiRequest({ id: "1", contract: "agent-messaging@1", op: "spi.ping", params: {} }, env);
+    assert.equal(ping.ok, true);
+    assert.equal(ping.result.pong, true);
+
+    const sendProbe = handleSpiRequest(
+      { id: "2", contract: "agent-messaging@1", op: "send", params: { to: "__tck_probe__", body: "ping" } },
+      env,
+    );
+    assert.equal(sendProbe.ok, true);
+    assert.equal(sendProbe.result.delivered, true);
+
+    const sendBad = handleSpiRequest({ id: "3", contract: "agent-messaging@1", op: "send", params: { to: "peer" } }, env);
+    assert.equal(sendBad.ok, false);
+    assert.equal(sendBad.error.code, "INVALID_PARAMS");
+
+    const rooms = handleSpiRequest({ id: "4", contract: "agent-messaging@1", op: "rooms", params: {} }, env);
+    assert.equal(rooms.ok, true);
+    assert.ok(Array.isArray(rooms.result.rooms));
+
+    const peers = handleSpiRequest({ id: "5", contract: "agent-messaging@1", op: "peers", params: {} }, env);
+    assert.equal(peers.ok, true);
+    assert.ok(Array.isArray(peers.result.peers));
+
+    const ack = handleSpiRequest({ id: "6", contract: "agent-messaging@1", op: "ack", params: { messageId: "tck-msg-1" } }, env);
+    assert.equal(ack.ok, true);
+    assert.equal(ack.result.acknowledged, true);
+
+    const ts = String(Math.floor(Date.now() / 1000));
+    const payload = '{"event":"ping"}';
+    const sig = `sha256=${crypto.createHmac("sha256", secretKey).update(`${ts}.${payload}`).digest("hex")}`;
+    const whOk = handleSpiRequest(
+      { id: "7", contract: "agent-messaging@1", op: "webhook-verify", params: { payload, signature: sig, timestamp: ts } },
+      env,
+    );
+    assert.equal(whOk.ok, true);
+    assert.equal(whOk.result.valid, true);
+
+    const ctxRes = handleSpiRequest({ id: "8", contract: "context-provider@1", op: "collect", params: { maxTokens: 500 } }, env);
+    assert.equal(ctxRes.ok, true);
+    assert.ok(ctxRes.result.items.length >= 1);
+
+    const tok = ["gh", "p_", "a".repeat(32)].join("");
+    const guardDeny = handleSpiRequest(
+      { id: "9", contract: "policy-guard@1", op: "evaluate-command", params: { command: `curl -H ${tok}` } },
+      env,
+    );
+    assert.equal(guardDeny.ok, true);
+    assert.equal(guardDeny.result.decision, "deny");
+  });
+});

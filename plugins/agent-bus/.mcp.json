@@ -31,6 +31,7 @@
         "AGENT_BUS_BIN",
         "AGENT_BUS_AUTO_SETUP",
         "AGENT_BUS_SETUP_MODE",
+        "HARNESS_SPI_HOME",
         "SLACK_BOT_TOKEN",
         "SLACK_APP_TOKEN"
       ]

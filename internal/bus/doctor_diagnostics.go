@@ -22,6 +22,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/config"
 	"github.com/ryanhelms/agent-bus/internal/enroll"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
+	"github.com/ryanhelms/agent-bus/internal/spi"
 	"github.com/ryanhelms/agent-bus/internal/version"
 )
 
@@ -65,15 +66,33 @@ var (
 	semverCoreRe      = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$`)
 )
 
-// DetectInstalledHarnesses inspects trusted user home directories (respecting
-// env overrides such as HOME, CLAUDE_CONFIG_DIR, CODEX_HOME, GEMINI_CONFIG_DIR,
-// CURSOR_CONFIG_DIR, and OPENCODE_CONFIG_DIR) and reports each installed harness
-// along with its agent-bus configuration status.
+// DetectInstalledHarnesses consults harness-discovery@1 SPI first (honoring
+// bindings.json, HARNESS_SPI_HOME, ^1.0.0) with a fail-open built-in fallback
+// when zero SPI providers exist.
 func DetectInstalledHarnesses(env map[string]string) []HarnessInfo {
+	return DetectInstalledHarnessesWithContext(context.Background(), env)
+}
+
+// DetectInstalledHarnessesWithContext runs SPI-first harness detection using ctx.
+func DetectInstalledHarnessesWithContext(ctx context.Context, env map[string]string) []HarnessInfo {
 	if env == nil {
 		env = envFromOS()
 	}
 	home := resolveDiagnosticHome(env)
+	consumer := spi.NewDiscoveryConsumer(spi.NewContainer(spi.ContainerOptions{
+		Env:    env,
+		Caller: "agent-bus/doctor",
+	}))
+	spiRes, tier, provID := consumer.Detect(ctx, "global", nil, func() spi.DiscoveryDetectResult {
+		return spi.DiscoveryDetectResult{}
+	})
+	if tier != spi.TierFallback && (len(spiRes.DetectedIDs) > 0 || len(spiRes.Harnesses) > 0) {
+		return buildHarnessesFromSPI(env, home, spiRes, provID)
+	}
+	return detectInstalledHarnessesBuiltin(env, home)
+}
+
+func detectInstalledHarnessesBuiltin(env map[string]string, home string) []HarnessInfo {
 	detectors := []func(map[string]string, string) (HarnessInfo, bool){
 		detectClaudeHarness,
 		detectCodexHarness,
@@ -88,6 +107,104 @@ func DetectInstalledHarnesses(env map[string]string) []HarnessInfo {
 			info.Fix = secrets.ScrubText(info.Fix)
 			out = append(out, info)
 		}
+	}
+	return out
+}
+
+func buildHarnessesFromSPI(env map[string]string, home string, res spi.DiscoveryDetectResult, providerID string) []HarnessInfo {
+	idSet := make(map[string]bool)
+	var ids []string
+	addID := func(id string) {
+		norm := strings.ToLower(strings.TrimSpace(id))
+		if norm == "" || idSet[norm] {
+			return
+		}
+		idSet[norm] = true
+		ids = append(ids, norm)
+	}
+	for _, id := range res.DetectedIDs {
+		addID(id)
+	}
+	for id, h := range res.Harnesses {
+		if h.Detected || h.ConfigDir != nil || h.Adapter != nil {
+			addID(id)
+		}
+	}
+	sort.Strings(ids)
+
+	out := make([]HarnessInfo, 0, len(ids))
+	for _, id := range ids {
+		dh := res.Harnesses[id]
+		if dh.ConfigDir != nil && strings.TrimSpace(*dh.ConfigDir) != "" && !dh.Detected && !slices.Contains(res.DetectedIDs, id) {
+			continue
+		}
+		envCopy := cloneStringMap(env)
+		if dh.ConfigDir != nil && strings.TrimSpace(*dh.ConfigDir) != "" {
+			expanded := spi.ExpandTilde(*dh.ConfigDir, env)
+			switch id {
+			case "claude":
+				envCopy["CLAUDE_CONFIG_DIR"] = expanded
+			case "codex":
+				envCopy["CODEX_HOME"] = expanded
+			case "cursor":
+				envCopy["CURSOR_CONFIG_DIR"] = expanded
+			case "opencode":
+				envCopy["OPENCODE_CONFIG_DIR"] = expanded
+			case "antigravity":
+				envCopy["GEMINI_CONFIG_DIR"] = expanded
+			}
+		}
+		var info HarnessInfo
+		var matched bool
+		switch id {
+		case "claude":
+			info, matched = detectClaudeHarness(envCopy, home)
+		case "codex":
+			info, matched = detectCodexHarness(envCopy, home)
+		case "antigravity":
+			info, matched = detectAntigravityHarness(envCopy, home)
+		case "cursor":
+			info, matched = detectCursorHarness(envCopy, home)
+		case "opencode":
+			info, matched = detectOpenCodeHarness(envCopy, home)
+		}
+		if !matched {
+			cfgPath := ""
+			if dh.ConfigDir != nil {
+				cfgPath = spi.ExpandTilde(*dh.ConfigDir, env)
+			}
+			ver := ""
+			if dh.Version != nil && *dh.Version != "" {
+				ver = *dh.Version
+			} else if dh.BinaryVersion != nil && *dh.BinaryVersion != "" {
+				ver = *dh.BinaryVersion
+			}
+			info = HarnessInfo{
+				Name:             id,
+				Installed:        true,
+				Configured:       false,
+				ConfigPath:       cfgPath,
+				InstalledVersion: ver,
+				Details:          fmt.Sprintf("discovered via harness-discovery@1 (%s); no agent-bus wiring detected", providerID),
+			}
+		} else if info.InstalledVersion == "" {
+			if dh.Version != nil && *dh.Version != "" {
+				info.InstalledVersion = *dh.Version
+			} else if dh.BinaryVersion != nil && *dh.BinaryVersion != "" {
+				info.InstalledVersion = *dh.BinaryVersion
+			}
+		}
+		info.Details = secrets.ScrubText(info.Details)
+		info.Fix = secrets.ScrubText(info.Fix)
+		out = append(out, info)
+	}
+	return out
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
 	}
 	return out
 }
