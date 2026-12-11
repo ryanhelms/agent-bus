@@ -941,7 +941,17 @@ func (n *NatsAdapter) CreateRoom(ctx context.Context, in CreateRoomInput) (*Crea
 }
 
 func (n *NatsAdapter) UpdateRoom(ctx context.Context, in UpdateRoomInput) (*Room, error) {
-	raw, err := n.RPC(ctx, "update", in)
+	payload := map[string]any{"name": in.Name}
+	if in.Purpose != nil {
+		payload["purpose"] = *in.Purpose
+	}
+	if in.Subject != nil {
+		payload["subject"] = *in.Subject
+	}
+	if in.Refs != nil {
+		payload["refs"] = in.Refs
+	}
+	raw, err := n.RPC(ctx, "update", payload)
 	if err != nil {
 		return nil, err
 	}

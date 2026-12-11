@@ -1532,13 +1532,19 @@ func (a *Authority) opUpdateRoom(ctx context.Context, actor string, input map[st
 	}
 	var replaceRefs bool
 	var refs []string
-	if rRaw, has := input["refs"].([]any); has {
-		replaceRefs = true
-		refs = make([]string, 0, len(rRaw))
-		for _, r := range rRaw {
-			if rs, ok := r.(string); ok {
-				refs = append(refs, rs)
+	if rawVal, exists := input["refs"]; exists {
+		switch rRaw := rawVal.(type) {
+		case []any:
+			replaceRefs = true
+			refs = make([]string, 0, len(rRaw))
+			for _, r := range rRaw {
+				if rs, ok := r.(string); ok {
+					refs = append(refs, rs)
+				}
 			}
+		case []string:
+			replaceRefs = true
+			refs = slices.Clone(rRaw)
 		}
 	}
 	return a.execUpdateRoom(ctx, actor, name, purpose, clearSubject, subject, replaceRefs, refs)
