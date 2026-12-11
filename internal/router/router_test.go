@@ -825,3 +825,111 @@ func TestOutOfOrderMarkHandledAndFilteredReceivePreserveEarlierUnhandledMessages
 		t.Fatalf("expected empty inbox after all handled, got %+v err=%v", recEmpty, err)
 	}
 }
+
+func TestSendIdempotentSubmissionIDDeduplicatesAndRejectsConflicts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	for _, backend := range []string{"file", "kv"} {
+		t.Run(backend, func(t *testing.T) {
+			hub := adapters.NewFakeHub()
+			dir := t.TempDir()
+			adA := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: "agent-a", Hub: hub})
+			adB := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: "agent-b", Hub: hub})
+
+			var stA state.Store
+			if backend == "file" {
+				stA = state.NewFileState(filepath.Join(dir, "state-a"), clock)
+			} else {
+				stA = state.NewKVState(state.NewMemoryKVRows(), "agent-a", state.NewFileState(filepath.Join(dir, "fb-a"), clock), clock)
+			}
+			a := New(Options{
+				Adapters: map[string]adapters.Adapter{"fake": adA},
+				Routes:   []string{"fake"},
+				Self:     "agent-a",
+				State:    stA,
+				Sink:     state.NewRecordSink(filepath.Join(dir, "rec-a"), "", clock),
+				Now:      clock,
+			})
+			b := New(Options{
+				Adapters: map[string]adapters.Adapter{"fake": adB},
+				Routes:   []string{"fake"},
+				Self:     "agent-b",
+				State:    state.NewFileState(filepath.Join(dir, "state-b"), clock),
+				Sink:     state.NewRecordSink(filepath.Join(dir, "rec-b"), "", clock),
+				Now:      clock,
+			})
+
+			req := SendRequest{
+				To:           "agent-b",
+				Marker:       "PROGRESS",
+				Subject:      "idem-test",
+				Body:         "exactly once payload",
+				SubmissionID: "sub-idem-1",
+			}
+			first, err := a.Send(ctx, req)
+			if err != nil {
+				t.Fatalf("first Send: %v", err)
+			}
+			if first.Envelope == nil || first.Envelope.ID == "" || len(first.Receipts) != 1 {
+				t.Fatalf("unexpected first Send result: %+v", first)
+			}
+
+			// Second identical Send with same SubmissionID MUST return the original envelope ID,
+			// mark the receipt as Duplicate=true, and deliver ZERO extra messages.
+			second, err := a.Send(ctx, req)
+			if err != nil {
+				t.Fatalf("second identical Send: %v", err)
+			}
+			if second.Envelope == nil || second.Envelope.ID != first.Envelope.ID {
+				t.Fatalf("expected identical envelope ID %q on idempotent retry, got %q", first.Envelope.ID, second.Envelope.ID)
+			}
+			if len(second.Receipts) != 1 || !second.Receipts[0].Duplicate {
+				t.Fatalf("expected 1 duplicate receipt on idempotent retry, got %+v", second.Receipts)
+			}
+			if second.Receipts[0].ID != first.Receipts[0].ID {
+				t.Fatalf("expected preserved receipt ID %q on duplicate replay, got %q", first.Receipts[0].ID, second.Receipts[0].ID)
+			}
+
+			// Mutating the body or metadata (needs/refs) with the same SubmissionID MUST fail closed with submission_conflict.
+			mutated := req
+			mutated.Body = "mutated conflicting payload"
+			if _, err := a.Send(ctx, mutated); !buserr.HasCode(err, "submission_conflict") {
+				t.Fatalf("expected submission_conflict on mutated body retry, got %v", err)
+			}
+			mutatedNeeds := req
+			mutatedNeeds.Needs = "ack"
+			if _, err := a.Send(ctx, mutatedNeeds); !buserr.HasCode(err, "submission_conflict") {
+				t.Fatalf("expected submission_conflict on mutated needs retry, got %v", err)
+			}
+			mutatedRefs := req
+			mutatedRefs.Refs = []string{"doc:changed"}
+			if _, err := a.Send(ctx, mutatedRefs); !buserr.HasCode(err, "submission_conflict") {
+				t.Fatalf("expected submission_conflict on mutated refs retry, got %v", err)
+			}
+
+			// RetrySubmission on an already-delivered submission must return the original envelope
+			// with a Duplicate=true receipt and deliver zero extra messages.
+			retried, err := a.RetrySubmission(ctx, "sub-idem-1")
+			if err != nil {
+				t.Fatalf("RetrySubmission: %v", err)
+			}
+			if retried.Envelope == nil || retried.Envelope.ID != first.Envelope.ID {
+				t.Fatalf("RetrySubmission expected original envelope ID %q, got %+v", first.Envelope.ID, retried.Envelope)
+			}
+			if len(retried.Receipts) != 1 || !retried.Receipts[0].Duplicate {
+				t.Fatalf("RetrySubmission expected 1 duplicate receipt, got %+v", retried.Receipts)
+			}
+
+			// Recipient must have received ONLY the single original message.
+			inbox, err := b.Receive(ctx, ReceiveFilter{DryRun: true})
+			if err != nil {
+				t.Fatalf("Receive: %v", err)
+			}
+			if len(inbox.Messages) != 1 || inbox.Messages[0].Envelope.ID != first.Envelope.ID {
+				t.Fatalf("expected exactly 1 delivered message (%s), got %d", first.Envelope.ID, len(inbox.Messages))
+			}
+		})
+	}
+}
