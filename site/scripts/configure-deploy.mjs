@@ -226,7 +226,7 @@ export function renderLocalSyncDepsWorkflow({
   const dirsCsv = dirs.join(',');
 
   return `# Self-contained local workflow that automatically updates @ryanhelms/* org packages
-# (@ryanhelms/tokens, @ryanhelms/ui, etc.) when ryanhelms/marketplace-source publishes
+# (@ryanhelms/tokens, @ryanhelms/ui, etc.) when an @ryanhelms/* package repository publishes
 # a new version (repository_dispatch) or on daily schedule.
 name: sync-ryanhelms-deps
 
