@@ -1990,4 +1990,93 @@ rl.on("line", (line) => {
 	if rpcErr != nil || isErr || !strings.Contains(unqTxt, `"action":"unquarantine"`) {
 		t.Fatalf("unexpected extension_unquarantine output: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, unqTxt)
 	}
+
+	// 5. Remote client with empty state dir AND no node on PATH queries supervised extension health & JetStream DLQ!
+	buckets, _ := natsutil.ExtensionPackageBuckets("mcpsup")
+	kvStore, err := extensions.NewKVExtensionStore(ctx, extensions.KVStoreOptions{
+		Client:       js,
+		ClientConfig: cc,
+		Env:          env,
+		Bucket:       buckets.Checkpoint,
+		DLQBucket:    buckets.DLQ,
+		Prefix:       "ext",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = kvStore.Close() }()
+	seq7 := uint64(7)
+	rec1, err := extensions.NormalizeDeadLetter("mcp-sup-ext", &extensions.BackboneEvent{Seq: &seq7, Kind: "post", Source: "nats"}, buserr.New("network", "transient_sink_error"), 1, "dlq-sup-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kvStore.AddDeadLetter(ctx, "mcp-sup-ext", rec1); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteRoot := filepath.Join(tmp, "remote-empty-root")
+	remoteCfgPath := filepath.Join(tmp, "remote-config.json")
+	remoteRawCfg, _ := json.MarshalIndent(map[string]any{
+		"agent":  "agent-remote-ui",
+		"root":   remoteRoot,
+		"routes": []string{"nats"},
+		"adapters": map[string]any{
+			"nats": map[string]any{
+				"type":      "nats",
+				"servers":   []string{ns.ClientURL()},
+				"namespace": "mcpsup",
+				"provision": false,
+			},
+		},
+	}, "", "  ")
+	_ = os.WriteFile(remoteCfgPath, remoteRawCfg, 0o600)
+	remoteEnv := map[string]string{
+		"HOME":             filepath.Join(tmp, "remote-home"),
+		"XDG_CONFIG_HOME":  filepath.Join(tmp, "remote-home", ".config"),
+		"AGENT_BUS_CONFIG": remoteCfgPath,
+		"AGENT_BUS_ROOT":   remoteRoot,
+		"PATH":             "/nonexistent-no-node-dir",
+	}
+	remoteSrv := NewServer(ServerOptions{CWD: tmp, Env: remoteEnv})
+
+	// 5a. Remote extension_health MUST query the live ExtensionSupervisor Control Bus RPC (no local node needed!).
+	hTxt, isErr, rpcErr := callToolJSON(t, remoteSrv, remoteEnv, "extension_health", map[string]any{"name": "mcp-sup-ext"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("remote extension_health failed (must delegate to supervisor Control Bus RPC): isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, hTxt)
+	}
+	var hMap map[string]any
+	_ = json.Unmarshal([]byte(hTxt), &hMap)
+	if hMap["ok"] != true || hMap["source"] != "supervisor" || hMap["supervisor_id"] != "mcp-sup-1" {
+		t.Fatalf("expected remote extension_health ok=true source=supervisor supervisor_id=mcp-sup-1, got %s", hTxt)
+	}
+
+	// 5b. Remote extension_dlq list (with NO name filter) MUST return the JetStream ABEXT_DLQ entry!
+	dlqListTxt, isErr, rpcErr := callToolJSON(t, remoteSrv, remoteEnv, "extension_dlq", map[string]any{"action": "list"})
+	if rpcErr != nil || isErr || !strings.Contains(dlqListTxt, "dlq-sup-1") {
+		t.Fatalf("remote extension_dlq list missed JetStream ABEXT_DLQ entry: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, dlqListTxt)
+	}
+
+	// 5c. Remote extension_dlq replay MUST delegate via live supervisor Control Bus RPC (no local node needed!).
+	replayTxt, isErr, rpcErr := callToolJSON(t, remoteSrv, remoteEnv, "extension_dlq", map[string]any{"action": "replay", "name": "mcp-sup-ext", "id": "dlq-sup-1"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("remote extension_dlq replay failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, replayTxt)
+	}
+
+	// 5d. Seed another DLQ item and verify remote extension_dlq purge clears ABEXT_DLQ cleanly!
+	seq8 := uint64(8)
+	rec2, _ := extensions.NormalizeDeadLetter("mcp-sup-ext", &extensions.BackboneEvent{Seq: &seq8, Kind: "post", Source: "nats"}, buserr.New("network", "to_be_purged"), 1, "dlq-sup-2", "")
+	_, _ = kvStore.AddDeadLetter(ctx, "mcp-sup-ext", rec2)
+	purgeTxt, isErr, rpcErr := callToolJSON(t, remoteSrv, remoteEnv, "extension_dlq", map[string]any{"action": "purge", "name": "mcp-sup-ext"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("remote extension_dlq purge failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, purgeTxt)
+	}
+	var purgeMap map[string]any
+	_ = json.Unmarshal([]byte(purgeTxt), &purgeMap)
+	if n, _ := purgeMap["purged"].(float64); n < 1 {
+		t.Fatalf("expected remote extension_dlq purge >= 1, got %s", purgeTxt)
+	}
+	afterListTxt, _, _ := callToolJSON(t, remoteSrv, remoteEnv, "extension_dlq", map[string]any{"action": "list", "name": "mcp-sup-ext"})
+	if strings.Contains(afterListTxt, "dlq-sup-2") {
+		t.Fatalf("expected dlq-sup-2 purged from ABEXT_DLQ, still got %s", afterListTxt)
+	}
 }

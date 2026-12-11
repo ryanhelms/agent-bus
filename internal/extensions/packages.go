@@ -196,11 +196,18 @@ func ValidateExtensionManifest(m *ExtensionManifest) error {
 		return buserr.New("bad_package", fmt.Sprintf("unsupported runtime.ipc %q (expected stdio or uds)", m.Runtime.IPC))
 	}
 	if m.Supervision != nil {
-		if rp := m.Supervision.RestartPolicy; rp != "" && rp != "permanent" && rp != "transient" && rp != "never" {
-			return buserr.New("bad_package", fmt.Sprintf("invalid supervision.restart_policy %q", rp))
+		rp := strings.ToLower(strings.TrimSpace(m.Supervision.RestartPolicy))
+		if rp == "on-failure" {
+			rp = "transient"
 		}
-		if netMode := m.Supervision.Network; netMode != "" && netMode != "default" && netMode != "none" {
-			return buserr.New("bad_package", fmt.Sprintf("invalid supervision.network %q", netMode))
+		m.Supervision.RestartPolicy = rp
+		if rp != "" && rp != "permanent" && rp != "transient" && rp != "never" {
+			return buserr.New("bad_package", fmt.Sprintf("invalid supervision.restart_policy %q (expected permanent, transient, on-failure, or never)", rp))
+		}
+		netMode := strings.ToLower(strings.TrimSpace(m.Supervision.Network))
+		m.Supervision.Network = netMode
+		if netMode != "" && netMode != "default" && netMode != "none" {
+			return buserr.New("bad_package", fmt.Sprintf("invalid supervision.network %q (expected default or none)", netMode))
 		}
 	}
 	if m.DefaultMode == "" {

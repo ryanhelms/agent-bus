@@ -5,14 +5,14 @@ description: Three-tier pluggability model across the Go v2.3 runtime and Node S
 status: stable
 tags: [extending, plugins, supervisor, webhooks, subprocess, wiretap, interceptors, v2.5]
 generated:
-  by: antigravity/2.5.0
-  at: "2026-12-11T04:35:00Z"
+  by: antigravity/2.5.1
+  at: "2026-12-11T04:59:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
 # Extending `agent-bus`
 
-This guide covers every supported extension seam in `agent-bus` (`v2.5.0`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations, deployable GitHub Release extension packages orchestrated live by the language-agnostic `ExtensionSupervisor` over NATS JetStream, and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
+This guide covers every supported extension seam in `agent-bus` (`v2.5.1`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations, deployable GitHub Release extension packages orchestrated live by the language-agnostic `ExtensionSupervisor` over NATS JetStream, and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
 
 ---
 
@@ -339,7 +339,7 @@ Out-of-process `SubprocessExtension` packages can be distributed directly via **
 
 Each release publishes three assets:
 
-1. `extension.json` (`schema_version: 1` or `2`, `protocol_version: 1`, `name` matching `^[a-z0-9][a-z0-9-]{0,31}$`, `type: "subprocess"`, `default_mode`, `runtime` — with optional v2 `kind: "subprocess" | "wasm" | "oci"` and `ipc: "stdio-jsonrpc-v1"`, optional v2 `supervision: { restart_policy, max_restarts_per_minute, health_interval_seconds, memory_mb, network }`, `capabilities`, `default_filters`, `env_vars`, and `artifact`).
+1. `extension.json` (`schema_version: 1` or `2`, `protocol_version: 1`, `name` matching `^[a-z0-9][a-z0-9-]{0,31}$`, `type: "subprocess"`, `default_mode`, `runtime` — with optional v2 `kind: "subprocess" | "wasm" | "oci"` and `ipc: "stdio" | "uds"`, optional v2 `supervision: { restart_policy: "permanent" | "transient" | "on-failure" | "never", max_restarts_per_minute, health_interval_seconds, memory_mb, network: "default" | "none" }`, `capabilities`, `default_filters`, `env_vars`, and `artifact`).
 2. `<name>-v<version>.tar.gz` — flat relative-path archive (no leading `/`, no `..`, no symlinks/hardlinks/devices, no extra top-level wrapper folder) unpacking directly into `${EXTENSION_DIR}`.
 3. `checksums.txt` — standard `sha256sum` lines covering both `extension.json` and `<name>-v<version>.tar.gz`.
 

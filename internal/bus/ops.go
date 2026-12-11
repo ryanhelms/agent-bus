@@ -740,6 +740,304 @@ func SupervisorStatusSnapshot(ctx context.Context, cfg *config.Config, env map[s
 	}, nil
 }
 
+// CheckExtensionHealth queries active ExtensionSupervisor Control Bus health RPCs for supervised
+// NATS packages first (avoiding spawning duplicate local subprocesses on remote/UI clients),
+// merging with local static config.json extensions and falling back locally when no supervisor responds.
+func CheckExtensionHealth(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool, nameFilter string) (map[string]any, error) {
+	extCfg, _ := cfg.Raw["extensions"].(map[string]any)
+	isStatic := nameFilter != "" && extCfg != nil && extCfg[nameFilter] != nil
+
+	// 1. Named supervised extension -> query active ExtensionSupervisor Control Bus first!
+	if nameFilter != "" && !isStatic {
+		if js, cc, rel, err := OpenNatsJS(ctx, cfg, env, pool); err == nil {
+			defer rel()
+			if resp, rpcErr := extensions.ControlExtension(ctx, js, cc.Namespace, nameFilter, "health", nil); rpcErr == nil && resp != nil {
+				okVal, _ := resp["ok"].(bool)
+				extEntry := map[string]any{"ok": okVal}
+				if hm, _ := resp["health"].(map[string]any); hm != nil {
+					for k, v := range hm {
+						extEntry[k] = v
+					}
+				}
+				if d, _ := resp["detail"].(string); d != "" {
+					extEntry["detail"] = d
+				}
+				if e, _ := resp["error"].(string); e != "" {
+					extEntry["error"] = e
+				}
+				supID := ""
+				if st, _ := resp["state"].(map[string]any); st != nil {
+					if fs, _ := st["fsm_state"].(string); fs != "" {
+						extEntry["fsm_state"] = fs
+					}
+					if sid, _ := st["supervisor_id"].(string); sid != "" {
+						supID = sid
+						extEntry["supervisor_id"] = sid
+					}
+				} else if fs, _ := resp["fsm_state"].(string); fs != "" {
+					extEntry["fsm_state"] = fs
+				}
+				out := map[string]any{
+					"ok":         okVal,
+					"source":     "supervisor",
+					"extensions": map[string]any{nameFilter: extEntry},
+				}
+				if supID != "" {
+					out["supervisor_id"] = supID
+				}
+				return out, nil
+			}
+		}
+	}
+
+	// 2. Wildcard health on a NATS cluster with active supervisor -> check static locally + supervised via Control Bus!
+	if nameFilter == "" {
+		if js, cc, rel, err := OpenNatsJS(ctx, cfg, env, pool); err == nil {
+			nodes, states, sErr := extensions.ListSupervisorSnapshots(ctx, js, cc.Namespace)
+			if sErr == nil && (len(nodes) > 0 || len(states) > 0) {
+				defer rel()
+				allOK := true
+				merged := map[string]any{}
+				if len(extCfg) > 0 {
+					if sh, _, shErr := CreateStaticExtensionHostFaultIsolated(ctx, cfg, env, sess, proto, evBus, pool); shErr == nil {
+						if rep, hErr := sh.Health(ctx); hErr == nil {
+							if rOK, _ := rep["ok"].(bool); !rOK {
+								allOK = false
+							}
+							if em, _ := rep["extensions"].(map[string]any); em != nil {
+								for k, v := range em {
+									merged[k] = v
+								}
+							}
+						}
+						_ = sh.Close(ctx)
+					}
+				}
+				supNames := make([]string, 0, len(states))
+				for n := range states {
+					supNames = append(supNames, n)
+				}
+				sort.Strings(supNames)
+				for _, n := range supNames {
+					st := states[n]
+					if resp, rpcErr := extensions.ControlExtension(ctx, js, cc.Namespace, n, "health", nil); rpcErr == nil && resp != nil {
+						okVal, _ := resp["ok"].(bool)
+						if !okVal {
+							allOK = false
+						}
+						entry := map[string]any{"ok": okVal, "fsm_state": st.FSMState, "supervisor_id": st.SupervisorID}
+						if hm, _ := resp["health"].(map[string]any); hm != nil {
+							for k, v := range hm {
+								entry[k] = v
+							}
+						}
+						merged[n] = entry
+					} else {
+						okVal := st.FSMState == extensions.FSMReady || st.FSMState == extensions.FSMPaused || st.FSMState == extensions.FSMStopped
+						if !okVal {
+							allOK = false
+						}
+						entry := map[string]any{"ok": okVal, "fsm_state": st.FSMState, "supervisor_id": st.SupervisorID}
+						if st.LastError != "" {
+							entry["detail"] = st.LastError
+						}
+						merged[n] = entry
+					}
+				}
+				return map[string]any{
+					"ok":         allOK,
+					"source":     "supervisor",
+					"extensions": merged,
+				}, nil
+			}
+			rel()
+		}
+	}
+
+	// 3. Fallback: local static or offline ExtensionHost health probe.
+	host, err := CreateExtensionHostWithPool(ctx, cfg, env, sess, proto, evBus, pool, nameFilter)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = host.Close(ctx) }()
+	return host.Health(ctx)
+}
+
+func openNatsKVExtensionStore(ctx context.Context, cfg *config.Config, env map[string]string, pool *natsutil.ConnectionPool) (*extensions.KVExtensionStore, func(), error) {
+	js, cc, rel, err := OpenNatsJS(ctx, cfg, env, pool)
+	if err != nil {
+		return nil, nil, err
+	}
+	buckets, err := natsutil.ExtensionPackageBuckets(cc.Namespace)
+	if err != nil {
+		rel()
+		return nil, nil, err
+	}
+	kvStore, err := extensions.NewKVExtensionStore(ctx, extensions.KVStoreOptions{
+		Client:       js,
+		ClientConfig: cc,
+		Env:          env,
+		Bucket:       buckets.Checkpoint,
+		DLQBucket:    buckets.DLQ,
+		Prefix:       "ext",
+	})
+	if err != nil {
+		rel()
+		return nil, nil, err
+	}
+	return kvStore, func() {
+		_ = kvStore.Close()
+		rel()
+	}, nil
+}
+
+// ListExtensionDeadLetters merges local filesystem DLQ items with JetStream `ABEXT_DLQ_<ns>` items
+// across static config.json extensions and persisted installed extension packages.
+func ListExtensionDeadLetters(ctx context.Context, cfg *config.Config, env map[string]string, pool *natsutil.ConnectionPool, nameFilter string, limit int) ([]extensions.DeadLetterRecord, error) {
+	names := []string{}
+	seenNames := map[string]struct{}{}
+	if nameFilter != "" {
+		names = []string{nameFilter}
+	} else {
+		if extCfg, _ := cfg.Raw["extensions"].(map[string]any); extCfg != nil {
+			for n := range extCfg {
+				names = append(names, n)
+				seenNames[n] = struct{}{}
+			}
+		}
+		if pm, pmClose, pmErr := OpenPackageManager(ctx, cfg, env, pool); pmErr == nil && pm != nil {
+			if recs, lErr := pm.Store.ListRecords(ctx); lErr == nil {
+				for _, r := range recs {
+					if _, dup := seenNames[r.Name]; !dup {
+						names = append(names, r.Name)
+						seenNames[r.Name] = struct{}{}
+					}
+				}
+			}
+			pmClose()
+		}
+		sort.Strings(names)
+	}
+
+	items := []extensions.DeadLetterRecord{}
+	seenIDs := map[string]struct{}{}
+	addRows := func(list []extensions.DeadLetterRecord) {
+		for _, rec := range list {
+			key := rec.Extension + "\x00" + rec.ID
+			if _, dup := seenIDs[key]; dup {
+				continue
+			}
+			seenIDs[key] = struct{}{}
+			items = append(items, rec)
+		}
+	}
+
+	fileStore := extensions.NewFileExtensionStore(filepath.Join(cfg.Root(), "state"), true)
+	defer func() { _ = fileStore.Close() }()
+	for _, n := range names {
+		list, lErr := fileStore.ListDeadLetters(ctx, n, 0)
+		if lErr != nil && nameFilter != "" {
+			return nil, lErr
+		}
+		addRows(list)
+	}
+
+	if kvStore, kvClose, kvErr := openNatsKVExtensionStore(ctx, cfg, env, pool); kvErr == nil {
+		defer kvClose()
+		for _, n := range names {
+			if list, lErr := kvStore.ListDeadLetters(ctx, n, 0); lErr == nil {
+				addRows(list)
+			}
+		}
+	}
+
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	return items, nil
+}
+
+// PurgeExtensionDeadLetters clears DLQ items from both local filesystem state and JetStream `ABEXT_DLQ_<ns>`
+// (notifying the active ExtensionSupervisor via Control Bus `dlq_purge` when running).
+func PurgeExtensionDeadLetters(ctx context.Context, cfg *config.Config, env map[string]string, pool *natsutil.ConnectionPool, name string) (int, error) {
+	total := 0
+	fileStore := extensions.NewFileExtensionStore(filepath.Join(cfg.Root(), "state"), false)
+	defer func() { _ = fileStore.Close() }()
+	nFile, err := fileStore.ClearDeadLetters(ctx, name)
+	if err != nil {
+		return 0, err
+	}
+	total += nFile
+
+	if js, cc, rel, jErr := OpenNatsJS(ctx, cfg, env, pool); jErr == nil {
+		defer rel()
+		if resp, rpcErr := extensions.ControlExtension(ctx, js, cc.Namespace, name, "dlq_purge", nil); rpcErr == nil && resp != nil && resp["ok"] == true {
+			if np, ok := resp["purged"].(float64); ok {
+				total += int(np)
+			}
+			return total, nil
+		}
+		if buckets, bErr := natsutil.ExtensionPackageBuckets(cc.Namespace); bErr == nil {
+			if kvStore, kErr := extensions.NewKVExtensionStore(ctx, extensions.KVStoreOptions{
+				Client:       js,
+				ClientConfig: cc,
+				Env:          env,
+				Bucket:       buckets.Checkpoint,
+				DLQBucket:    buckets.DLQ,
+				Prefix:       "ext",
+			}); kErr == nil {
+				defer func() { _ = kvStore.Close() }()
+				if nKV, cErr := kvStore.ClearDeadLetters(ctx, name); cErr == nil {
+					total += nKV
+				}
+			}
+		}
+	}
+	return total, nil
+}
+
+// ReplayExtensionDeadLetters delegates DLQ replay to the active ExtensionSupervisor Control Bus RPC
+// (`dlq_replay`) when available, falling back to local ExtensionHost replay otherwise.
+func ReplayExtensionDeadLetters(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool, name, idFilter string, limit int) (map[string]any, error) {
+	extCfg, _ := cfg.Raw["extensions"].(map[string]any)
+	isStatic := extCfg != nil && extCfg[name] != nil
+
+	if !isStatic {
+		if js, cc, rel, jErr := OpenNatsJS(ctx, cfg, env, pool); jErr == nil {
+			defer rel()
+			params := map[string]any{}
+			if idFilter != "" {
+				params["id"] = idFilter
+			}
+			if limit > 0 {
+				params["limit"] = limit
+			}
+			if resp, rpcErr := extensions.ControlExtension(ctx, js, cc.Namespace, name, "dlq_replay", params); rpcErr == nil && resp != nil {
+				if resp["ok"] == true {
+					if rMap, ok := resp["result"].(map[string]any); ok && rMap != nil {
+						rMap["source"] = "supervisor"
+						return rMap, nil
+					}
+					return resp, nil
+				}
+				if errStr, _ := resp["error"].(string); errStr != "" {
+					return nil, buserr.New("bad_extension", errStr)
+				}
+			}
+		}
+	}
+
+	host, err := CreateExtensionHostWithPool(ctx, cfg, env, sess, proto, evBus, pool, name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = host.Close(ctx) }()
+	if err := host.Start(ctx); err != nil {
+		return nil, err
+	}
+	return host.ReplayDeadLetters(ctx, name, idFilter, limit)
+}
+
 // CreateExtensionHostWithPool builds ExtensionHost reusing an optional pooled NATS connection.
 func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool, nameFilter string) (*extensions.ExtensionHost, error) {
 	host, _, err := buildExtensionHost(ctx, cfg, env, sess, proto, evBus, pool, nameFilter, false, true)

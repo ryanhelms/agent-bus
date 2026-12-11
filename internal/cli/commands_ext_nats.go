@@ -228,12 +228,7 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 		if len(args) > 0 {
 			filter = args[0]
 		}
-		host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, filter)
-		if err != nil {
-			return ExitError, err
-		}
-		defer func() { _ = host.Close(ctx) }()
-		rep, err := host.Health(ctx)
+		rep, err := bus.CheckExtensionHealth(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, filter)
 		if err != nil {
 			return ExitError, err
 		}
@@ -390,8 +385,6 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 			return ExitError, err
 		}
 		defer func() { _ = bc.Close() }()
-		store := extensions.NewFileExtensionStore(filepath.Join(bc.Config.Root(), "state"), action == "list")
-		defer func() { _ = store.Close() }()
 
 		switch action {
 		case "list":
@@ -399,32 +392,9 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 			if len(args) > 1 {
 				nameArg = args[1]
 			}
-			extCfg, _ := bc.Config.Raw["extensions"].(map[string]any)
-			var names []string
-			seenNames := map[string]struct{}{}
-			if nameArg != "" {
-				names = []string{nameArg}
-			} else {
-				for n := range extCfg {
-					names = append(names, n)
-					seenNames[n] = struct{}{}
-				}
-				if pm, pmClose, pmErr := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool); pmErr == nil && pm != nil {
-					if recs, lErr := pm.Store.ListRecords(ctx); lErr == nil {
-						for _, r := range recs {
-							if _, dup := seenNames[r.Name]; !dup {
-								names = append(names, r.Name)
-								seenNames[r.Name] = struct{}{}
-							}
-						}
-					}
-					pmClose()
-				}
-			}
-			items := []extensions.DeadLetterRecord{}
-			for _, n := range names {
-				list, _ := store.ListDeadLetters(ctx, n, 0)
-				items = append(items, list...)
+			items, err := bus.ListExtensionDeadLetters(ctx, bc.Config, bc.Env, bc.Pool, nameArg, 0)
+			if err != nil {
+				return ExitError, err
 			}
 			rt.print(flags, items, fmt.Sprintf("%d dead-letter item(s)", len(items)))
 			return ExitOK, nil
@@ -433,7 +403,7 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 			if len(args) < 2 {
 				return ExitUsage, buserr.New("usage", "usage: agent-bus extension dlq purge <name>")
 			}
-			nPurged, err := store.ClearDeadLetters(ctx, args[1])
+			nPurged, err := bus.PurgeExtensionDeadLetters(ctx, bc.Config, bc.Env, bc.Pool, args[1])
 			if err != nil {
 				return ExitError, err
 			}
@@ -444,24 +414,18 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 			if len(args) < 2 {
 				return ExitUsage, buserr.New("usage", "usage: agent-bus extension dlq replay <name> [id]")
 			}
-			host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, args[1])
-			if err != nil {
-				return ExitError, err
-			}
-			defer func() { _ = host.Close(ctx) }()
-			if err := host.Start(ctx); err != nil {
-				return ExitError, err
-			}
 			idFilter := ""
 			if len(args) > 2 {
 				idFilter = args[2]
 			}
-			res, err := host.ReplayDeadLetters(ctx, args[1], idFilter, 0)
+			res, err := bus.ReplayExtensionDeadLetters(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, args[1], idFilter, 0)
 			if err != nil {
 				return ExitError, err
 			}
 			code := ExitOK
 			if failed, _ := res["failed"].(int); failed > 0 {
+				code = ExitPartial
+			} else if failedF, _ := res["failed"].(float64); failedF > 0 {
 				code = ExitPartial
 			}
 			rt.print(flags, res, fmt.Sprintf("%s replay: %+v", args[1], res))

@@ -1380,7 +1380,11 @@ func (s *ExtensionSupervisor) handleControlMessage(msg *nats.Msg) {
 			resp = map[string]any{"ok": false, "error": "extension is not running"}
 		} else {
 			idFilter, _ := params["id"].(string)
-			r, err := host.ReplayDeadLetters(ctx, name, idFilter, 0)
+			lim := 0
+			if v, ok := params["limit"].(float64); ok && int(v) > 0 {
+				lim = int(v)
+			}
+			r, err := host.ReplayDeadLetters(ctx, name, idFilter, lim)
 			if err != nil {
 				resp = map[string]any{"ok": false, "error": secrets.ScrubText(err.Error())}
 			} else {

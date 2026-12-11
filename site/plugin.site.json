@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, protocol barriers, and 82 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.5.1",
+      "date": "2026-12-11",
+      "summary": "Delegate CLI extension health and MCP extension_health to the live ExtensionSupervisor Control Bus RPC (<ns>.ext.ctrl.<name>.health) for supervised NATS packages (eliminating duplicate local subprocess spawns on remote/UI clients), wire CLI extension dlq and MCP extension_dlq (list/replay/purge) across both local state and JetStream ABEXT_DLQ_<ns> / Control Bus dlq_replay & dlq_purge RPCs (honoring replay limit and including installed packages on unfiltered list), normalize supervision.restart_policy on-failure to transient with clear allowed-value validation messages, and align runtime.ipc docs (stdio | uds)."
+    },
     {
       "version": "2.5.0",
       "date": "2026-12-11",
