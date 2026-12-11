@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.5",
+  "version": "2.3.6",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.6",
+      "date": "2026-12-11",
+      "summary": "Replace O(N) full-directory NATS KV scans with O(1) single-key reads for steady-state EnsureIdentity renewals, lease heartbeats, and VerifyEnvelope peer checks (with lazy full-directory loading on alias lookup), raise default NATS dial timeout to 10s, and raise PreCompact remote probe timeout to 8s."
+    },
     {
       "version": "2.3.5",
       "date": "2026-12-11",

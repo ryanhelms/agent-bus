@@ -2,6 +2,7 @@
 
 ## 2026-12-11
 
+- Replaced O(N) full-directory `AGENT_BUS_IDENTITIES` KV scans with O(1) single-key reads on steady-state `EnsureIdentity` renewals, 20-second `RenewLease` heartbeats, and `VerifyEnvelope` peer lookups (with on-demand lazy loading for alias resolution), raised default NATS dial timeout to 10s, and raised `pre-compact.mjs` probe timeout to 8s in `v2.3.6`.
 - Scoped NATS protocol anti-rewind anchors (`NatsProtocolStore.Location()`) to canonicalized, credential-stripped broker server endpoints + bucket so switching from local embedded NATS to a remote team broker never trips false-positive `protocol_rewind` sequence regressions while preserving full same-broker anti-rewind protection in `v2.3.5`.
 
 ## 2026-12-10
