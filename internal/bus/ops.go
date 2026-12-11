@@ -45,8 +45,8 @@ type SendOptions struct {
 	MachineFields  *envelope.MachineLineFields
 }
 
-// Send dispatches a message through Context.Router and formats a golden-compatible result map.
-func (c *Context) Send(ctx context.Context, opts SendOptions) (map[string]any, error) {
+// SendTyped dispatches a message through Context.Router and returns the typed router result.
+func (c *Context) SendTyped(ctx context.Context, opts SendOptions) (*router.SendResult, error) {
 	if c.Router == nil {
 		return nil, buserr.New("bad_config", "router not initialized")
 	}
@@ -65,7 +65,7 @@ func (c *Context) Send(ctx context.Context, opts SendOptions) (map[string]any, e
 		b := true
 		recPtr = &b
 	}
-	res, err := c.Router.Send(ctx, router.SendRequest{
+	return c.Router.Send(ctx, router.SendRequest{
 		To:             opts.To,
 		Room:           roomPtr,
 		Thread:         opts.Thread,
@@ -81,6 +81,11 @@ func (c *Context) Send(ctx context.Context, opts SendOptions) (map[string]any, e
 		ProtocolFields: opts.ProtocolFields,
 		MachineFields:  opts.MachineFields,
 	})
+}
+
+// Send dispatches a message through Context.Router and formats a golden-compatible result map.
+func (c *Context) Send(ctx context.Context, opts SendOptions) (map[string]any, error) {
+	res, err := c.SendTyped(ctx, opts)
 	if err != nil {
 		return nil, err
 	}

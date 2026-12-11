@@ -273,6 +273,27 @@ func (r *Registry) Scan(text string) []string {
 	return hits
 }
 
+func (r *Registry) appendFieldHits(out []FieldHit, field, text string) []FieldHit {
+	for _, rule := range r.Scan(text) {
+		out = append(out, FieldHit{Field: field, Rule: rule})
+	}
+	return out
+}
+
+// ScanStringFields checks a strongly typed string map and returns all secret hits.
+func (r *Registry) ScanStringFields(fields map[string]string) []FieldHit {
+	out := []FieldHit{}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, field := range keys {
+		out = r.appendFieldHits(out, field, fields[field])
+	}
+	return out
+}
+
 // ScanFields checks a map of field -> string or []string and returns all hits.
 func (r *Registry) ScanFields(fields map[string]any) []FieldHit {
 	out := []FieldHit{}
@@ -285,21 +306,15 @@ func (r *Registry) ScanFields(fields map[string]any) []FieldHit {
 		val := fields[field]
 		switch x := val.(type) {
 		case string:
-			for _, rule := range r.Scan(x) {
-				out = append(out, FieldHit{Field: field, Rule: rule})
-			}
+			out = r.appendFieldHits(out, field, x)
 		case []string:
 			for _, s := range x {
-				for _, rule := range r.Scan(s) {
-					out = append(out, FieldHit{Field: field, Rule: rule})
-				}
+				out = r.appendFieldHits(out, field, s)
 			}
 		case []any:
 			for _, item := range x {
 				if s, ok := item.(string); ok {
-					for _, rule := range r.Scan(s) {
-						out = append(out, FieldHit{Field: field, Rule: rule})
-					}
+					out = r.appendFieldHits(out, field, s)
 				}
 			}
 		}
@@ -634,6 +649,7 @@ func RegisterSecretBytes(b []byte)            { Default.RegisterSecretBytes(b) }
 func UnregisterSecret(v string)               { Default.UnregisterSecret(v) }
 func ForgetSecrets()                          { Default.ForgetSecrets() }
 func Scan(text string) []string               { return Default.Scan(text) }
-func ScanFields(f map[string]any) []FieldHit  { return Default.ScanFields(f) }
+func ScanFields(f map[string]any) []FieldHit        { return Default.ScanFields(f) }
+func ScanStringFields(f map[string]string) []FieldHit { return Default.ScanStringFields(f) }
 func ScrubText(text string, extra ...string) string { return Default.ScrubText(text, extra...) }
 func RedactDeep(v any) any                    { return Default.RedactDeep(v) }

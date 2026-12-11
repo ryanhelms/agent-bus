@@ -128,10 +128,11 @@ type StateTransportConfig struct {
 }
 
 // ProviderTransports defines transport configs for hybrid providers.
+// Field order ensures IPC is attempted before exec fallback when Object.keys() is used.
 type ProviderTransports struct {
 	State  *StateTransportConfig `json:"state,omitempty"`
-	Exec   *ExecTransportConfig  `json:"exec,omitempty"`
 	IPC    *IPCTransportConfig   `json:"ipc,omitempty"`
+	Exec   *ExecTransportConfig  `json:"exec,omitempty"`
 	Static json.RawMessage       `json:"static,omitempty"`
 }
 

@@ -13,6 +13,35 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/spi"
 )
 
+type spiRegisterOutput struct {
+	OK    bool     `json:"ok"`
+	Files []string `json:"files"`
+}
+
+type spiUnregisterOutput struct {
+	OK      bool     `json:"ok"`
+	Removed []string `json:"removed"`
+}
+
+type spiContractStatus struct {
+	Tier       spi.ResolutionTier   `json:"tier"`
+	Directive  string               `json:"directive"`
+	Candidates []spi.CandidateTrace `json:"candidates"`
+}
+
+type spiStatusOutput struct {
+	SPIHome   string                       `json:"spi_home"`
+	Contracts map[string]spiContractStatus `json:"contracts"`
+}
+
+func buildSPIContractStatus(plan spi.ResolutionPlan) spiContractStatus {
+	return spiContractStatus{
+		Tier:       plan.Tier,
+		Directive:  plan.Directive,
+		Candidates: plan.Candidates,
+	}
+}
+
 func cmdSPI(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) (int, error) {
 	if len(rest) == 0 {
 		return ExitUsage, buserr.New("usage", "usage: agent-bus spi <exec|serve|register|unregister|status>")
@@ -88,7 +117,7 @@ func cmdSPI(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) 
 		if err != nil {
 			return ExitError, err
 		}
-		rt.print(flags, map[string]any{"ok": true, "files": written}, fmt.Sprintf("registered %d SPI provider descriptor(s)", len(written)))
+		rt.print(flags, spiRegisterOutput{OK: true, Files: written}, fmt.Sprintf("registered %d SPI provider descriptor(s)", len(written)))
 		return ExitOK, nil
 
 	case "unregister":
@@ -106,7 +135,7 @@ func cmdSPI(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) 
 				removed = append(removed, pair.contract+"/"+pair.id)
 			}
 		}
-		rt.print(flags, map[string]any{"ok": true, "removed": removed}, fmt.Sprintf("unregistered %d SPI provider(s)", len(removed)))
+		rt.print(flags, spiUnregisterOutput{OK: true, Removed: removed}, fmt.Sprintf("unregistered %d SPI provider(s)", len(removed)))
 		return ExitOK, nil
 
 	case "status":
@@ -115,13 +144,13 @@ func cmdSPI(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) 
 		voice := container.ResolveCandidates(spi.ContractVoiceProfile, spi.ResolveOptions{ContractRange: spi.ContractVoiceProfileRange})
 		msg := container.ResolveCandidates(spi.ContractAgentMessaging, spi.ResolveOptions{ContractRange: "^1.0.0"})
 		guard := container.ResolveCandidates(spi.ContractPolicyGuard, spi.ResolveOptions{ContractRange: spi.ContractPolicyGuardRange})
-		out := map[string]any{
-			"spi_home": spi.ResolveSPIHome(runEnv),
-			"contracts": map[string]any{
-				spi.ContractHarnessDiscovery: map[string]any{"tier": disc.Tier, "directive": disc.Directive, "candidates": disc.Candidates},
-				spi.ContractVoiceProfile:     map[string]any{"tier": voice.Tier, "directive": voice.Directive, "candidates": voice.Candidates},
-				spi.ContractAgentMessaging:   map[string]any{"tier": msg.Tier, "directive": msg.Directive, "candidates": msg.Candidates},
-				spi.ContractPolicyGuard:      map[string]any{"tier": guard.Tier, "directive": guard.Directive, "candidates": guard.Candidates},
+		out := spiStatusOutput{
+			SPIHome: spi.ResolveSPIHome(runEnv),
+			Contracts: map[string]spiContractStatus{
+				spi.ContractHarnessDiscovery: buildSPIContractStatus(disc),
+				spi.ContractVoiceProfile:     buildSPIContractStatus(voice),
+				spi.ContractAgentMessaging:   buildSPIContractStatus(msg),
+				spi.ContractPolicyGuard:      buildSPIContractStatus(guard),
 			},
 		}
 		rt.print(flags, out, fmt.Sprintf("SPI home: %s", spi.ResolveSPIHome(runEnv)))

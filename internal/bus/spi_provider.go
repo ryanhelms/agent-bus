@@ -178,7 +178,7 @@ func (h *MultiContractSPIHandler) registerMessagingOps() {
 		if p.CorrelationID != nil {
 			subID = strings.TrimSpace(*p.CorrelationID)
 		}
-		res, sErr := bc.Send(ctx, SendOptions{
+		res, sErr := bc.SendTyped(ctx, SendOptions{
 			To:           to,
 			Room:         room,
 			Marker:       marker,
@@ -193,14 +193,9 @@ func (h *MultiContractSPIHandler) registerMessagingOps() {
 			}
 		}
 		var msgIDPtr *string
-		if envMap, ok := res["envelope"].(interface{ GetID() string }); ok {
-			id := envMap.GetID()
+		if res != nil && res.Envelope != nil && res.Envelope.ID != "" {
+			id := res.Envelope.ID
 			msgIDPtr = &id
-		}
-		if msgIDPtr == nil {
-			if rawID := extractEnvelopeID(res); rawID != "" {
-				msgIDPtr = &rawID
-			}
 		}
 		return spi.MessagingSendResult{Delivered: true, MessageID: msgIDPtr}, nil
 	})
@@ -548,11 +543,7 @@ func (h *MultiContractSPIHandler) registerGuardOps() {
 
 func (h *MultiContractSPIHandler) registerDLPOps() {
 	spi.RegisterOp(h.dlp, "scan-payload", func(_ context.Context, p spi.DLPScanPayloadParams, _ spi.WireRequestContext) (spi.DLPScanResult, *spi.WireError) {
-		rawFields := make(map[string]any, len(p.Fields))
-		for k, v := range p.Fields {
-			rawFields[k] = v
-		}
-		hits := secrets.ScanFields(rawFields)
+		hits := secrets.ScanStringFields(p.Fields)
 		findings := make([]spi.DLPScanFinding, 0, len(hits))
 		for _, fh := range hits {
 			findings = append(findings, spi.DLPScanFinding{
@@ -565,33 +556,6 @@ func (h *MultiContractSPIHandler) registerDLPOps() {
 			Findings: findings,
 		}, nil
 	})
-}
-
-func extractEnvelopeID(res map[string]any) string {
-	raw, ok := res["envelope"]
-	if !ok || raw == nil {
-		return ""
-	}
-	if m, ok := raw.(map[string]any); ok {
-		if id, ok := m["id"].(string); ok {
-			return id
-		}
-	}
-	type idGetter interface {
-		GetID() string
-	}
-	if g, ok := raw.(idGetter); ok {
-		return g.GetID()
-	}
-	// envelope.Envelope is a concrete struct; use fmt fallback only on typed structs if needed
-	s := fmt.Sprintf("%+v", raw)
-	if idx := strings.Index(s, "ID:"); idx >= 0 {
-		rest := s[idx+3:]
-		if end := strings.IndexAny(rest, " }"); end > 0 {
-			return strings.TrimSpace(rest[:end])
-		}
-	}
-	return ""
 }
 
 // RegisterDefaultSPIProviders writes agent-messaging@1, context-provider@1, and policy-guard@1

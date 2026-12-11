@@ -5,9 +5,69 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestHybridColdExecOrderAndUnsupportedOp(t *testing.T) {
+	if os.Getenv("GO_WANT_SPI_HELPER") == "1" {
+		_, _ = os.Stdout.WriteString(`{"spi":"0.2","id":"test","ok":false,"error":{"code":"UNSUPPORTED_OP","message":"unsupported test op"}}` + "\n")
+		os.Exit(0)
+	}
+
+	desc := BuildAgentMessagingDescriptor(AgentMessagingDescriptorOptions{
+		Version:    "2.9.0",
+		SocketPath: "/tmp/nonexistent-abspi-cold.sock",
+		Command:    "/usr/bin/true",
+	})
+	raw, err := json.Marshal(desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	ipcIdx := strings.Index(s, `"ipc":{`)
+	execIdx := strings.Index(s, `"exec":{`)
+	if ipcIdx < 0 || execIdx < 0 || ipcIdx > execIdx {
+		t.Fatalf("expected \"ipc\" before \"exec\" in serialized transports, got: %s", s)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spiHome := t.TempDir()
+	env := map[string]string{
+		"HARNESS_SPI_HOME":   spiHome,
+		"HOME":               t.TempDir(),
+		"GO_WANT_SPI_HELPER": "1",
+	}
+	missingSock := filepath.Join(t.TempDir(), "missing.sock")
+	coldDesc := BuildAgentMessagingDescriptor(AgentMessagingDescriptorOptions{
+		Version:    "2.9.0",
+		SocketPath: missingSock,
+		Command:    exe,
+		Args:       []string{"-test.run=^TestHybridColdExecOrderAndUnsupportedOp$"},
+		HealthPath: exe,
+	})
+	if _, err := RegisterProvider(coldDesc, env); err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewContainer(ContainerOptions{Env: env})
+	res, err := InvokeSingleton[PingParams, PingResult](
+		context.Background(), c, ContractAgentMessaging, "__tck_nonexistent_op__", PingParams{}, InvokeOptions{ContractRange: "^1.0.0"},
+	)
+	if err != nil {
+		t.Fatalf("unexpected container error: %v", err)
+	}
+	if res.OK || res.Error == nil {
+		t.Fatalf("expected error response, got %+v", res)
+	}
+	if res.Error.Code != ErrUnsupportedOp {
+		t.Fatalf("expected %s for unknown op on cold hybrid provider, got %s (%s)", ErrUnsupportedOp, res.Error.Code, res.Error.Message)
+	}
+}
 
 func TestSemverAndChannelMatching(t *testing.T) {
 	if !SatisfiesRange("1.1.0", "^1.0.0") {
