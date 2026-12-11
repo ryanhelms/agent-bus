@@ -367,6 +367,125 @@ export function directPeers(
     });
 }
 
+export interface EnvelopeThreadGroup {
+  readonly root: EnvelopeRecord;
+  readonly replies: readonly EnvelopeRecord[];
+  readonly parentOf: ReadonlyMap<string, string>;
+}
+
+export interface GroupThreadsOptions {
+  readonly activeThread?: string | null;
+}
+
+/**
+ * Group envelopes into 1-level flat branches anchored at each visible root:
+ * 1. When `activeThread` (?thread=) is active, render flat.
+ * 2. Precedence 1: follow `replyTo` up to the visible root ancestor. An envelope
+ *    whose `replyTo` is absent from the current slice is an orphan and stays
+ *    top-level so its jump link remains visible.
+ * 3. Precedence 2: when `replyTo` is empty and `thread` is non-empty, nest under
+ *    the earliest visible envelope of that `thread`.
+ * Chained replies (A -> B -> C -> D) flatten under the visible root while
+ * preserving each reply's direct parent id in `parentOf`.
+ */
+export function groupThreads(
+  envelopes: readonly EnvelopeRecord[],
+  options: GroupThreadsOptions = {},
+): readonly EnvelopeThreadGroup[] {
+  const activeThread = options.activeThread?.trim() ?? '';
+  if (activeThread) {
+    return envelopes.map((env) => ({
+      root: env,
+      replies: [],
+      parentOf: new Map<string, string>(),
+    }));
+  }
+
+  const byId = new Map<string, EnvelopeRecord>();
+  const earliestByThread = new Map<string, string>();
+  for (const env of envelopes) {
+    byId.set(env.id, env);
+    const thread = env.thread?.trim() ?? '';
+    if (thread && !earliestByThread.has(thread)) {
+      earliestByThread.set(thread, env.id);
+    }
+  }
+
+  const directParent = new Map<string, string>();
+  for (const env of envelopes) {
+    const replyTo = env.replyTo?.trim() ?? '';
+    if (replyTo) {
+      if (replyTo !== env.id && byId.has(replyTo)) {
+        directParent.set(env.id, replyTo);
+      }
+      continue;
+    }
+    const thread = env.thread?.trim() ?? '';
+    if (thread) {
+      const earliest = earliestByThread.get(thread);
+      if (earliest && earliest !== env.id) {
+        directParent.set(env.id, earliest);
+      }
+    }
+  }
+
+  const rootCache = new Map<string, string>();
+  const resolveRoot = (id: string): string => {
+    const cached = rootCache.get(id);
+    if (cached) return cached;
+    const path: string[] = [];
+    const seen = new Set<string>();
+    let cur = id;
+    while (true) {
+      seen.add(cur);
+      path.push(cur);
+      const next = directParent.get(cur);
+      if (!next || seen.has(next)) break;
+      const nextCached = rootCache.get(next);
+      if (nextCached) {
+        cur = nextCached;
+        break;
+      }
+      cur = next;
+    }
+    for (const node of path) {
+      rootCache.set(node, cur);
+    }
+    return cur;
+  };
+
+  const groupsByRoot = new Map<
+    string,
+    { root: EnvelopeRecord; replies: EnvelopeRecord[]; parentOf: Map<string, string> }
+  >();
+  const rootOrder: string[] = [];
+
+  for (const env of envelopes) {
+    if (resolveRoot(env.id) === env.id) {
+      groupsByRoot.set(env.id, {
+        root: env,
+        replies: [],
+        parentOf: new Map<string, string>(),
+      });
+      rootOrder.push(env.id);
+    }
+  }
+
+  for (const env of envelopes) {
+    const rootId = resolveRoot(env.id);
+    if (rootId === env.id) continue;
+    const group = groupsByRoot.get(rootId);
+    if (!group) continue;
+    group.replies.push(env);
+    const direct = directParent.get(env.id);
+    if (direct) {
+      group.parentOf.set(env.id, direct);
+    }
+  }
+
+  return rootOrder.map((id) => groupsByRoot.get(id)!);
+}
+
 export function filterEnvelopesByScope(
   envelopes: readonly EnvelopeRecord[],
   scope: TraceScope,

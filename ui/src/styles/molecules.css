@@ -418,8 +418,17 @@
   background: var(--bg-200);
 }
 
+.envelope-row--nested {
+  padding: var(--space-2xs) var(--space-md) var(--space-xs);
+}
+
 .envelope-row--selected {
   background: var(--bg-200);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.envelope-row--highlighted {
+  background: var(--accent-soft);
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
@@ -502,6 +511,24 @@
   content: "";
   position: absolute;
   inset: -6px 0;
+}
+
+.envelope-row__parent-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  color: var(--text-300);
+  text-decoration: none;
+  overflow: visible;
+}
+
+.envelope-row__parent-cue:hover .envelope-row__parent-prefix {
+  text-decoration: underline;
+  color: var(--text-200);
+}
+
+.envelope-row__parent-prefix {
+  color: var(--text-300);
 }
 
 /* Generic DataTable<T> */
