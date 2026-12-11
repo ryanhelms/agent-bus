@@ -175,6 +175,12 @@ All repositories and agents MUST follow this worktree convention and cleanup lif
   4. **Version parity**: when `.claude-plugin/plugin.json` is staged, verifies `site/plugin.site.json` `version` matches it.
 - **Never bypass pre-commit checks with `git commit --no-verify`.** Update the affected docs/metadata and re-stage; for pure internal refactors or test-only changes that genuinely have zero documentation impact, acknowledge explicitly via `DOCS_SYNC_OK=1 git commit ...`.
 
+# Agent Bus — Claude Code Project Instructions
+
+See [AGENTS.md](../AGENTS.md) for the authoritative repository standards covering the **Core Product Boundary (Transport Only)** invariant, Gitflow, SemVer/release procedures, architecture patterns (Gang of Four, Enterprise Integration Patterns, Atomic Design), zero-dependency constraints, hygiene invariants, and verification commands.
+
+Note: This file lives under `.claude/CLAUDE.md` (not the repository root) because `claude plugin validate --strict .` rejects a root-level `CLAUDE.md` in Claude Code plugins.
+
 ## Modular Rules Index
 
 For harnesses without native path or topic rule loading (such as Codex), read the relevant file in `.rules/` before working on matching paths or topics:
