@@ -537,7 +537,7 @@ func EnforceBundle(b *Bundle, env *envelope.Envelope) error {
 
 	rule, hasRule := b.Rules[env.Marker]
 	if !hasRule {
-		if !b.AllowOtherMarkers {
+		if !b.AllowOtherMarkers && !markers.IsControl(env.Marker) && !markers.IsEnroll(env.Marker) {
 			return errors.New("protocol_rule", fmt.Sprintf("%s is absent from the active protocol", env.Marker))
 		}
 		return nil

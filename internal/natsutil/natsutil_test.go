@@ -317,13 +317,32 @@ func TestReactionAndSupervisorGrants(t *testing.T) {
 	}
 
 	roSup := SupervisorGrants(SupervisorGrantsOptions{Namespace: "team", Write: boolPtr(false), Inbox: "_INBOX.ui"})
-	for _, forbidPub := range []string{"$KV.ABEXT_REGISTRY_team.>", "$KV.ABEXT_STATE_team.>", "$O.ABEXT_BLOBS_team.M.>"} {
+	for _, forbidPub := range []string{
+		"$KV.ABEXT_REGISTRY_team.>",
+		"$KV.ABEXT_STATE_team.>",
+		"$O.ABEXT_BLOBS_team.M.>",
+		"team.ext.ctrl.*.*",
+		"team.ext.ctrl.*.drain",
+		"team.ext.ctrl.*.restart",
+		"team.ext.ctrl.*.unquarantine",
+		"team.ext.ctrl.*.dlq_replay",
+		"team.ext.ctrl.*.dlq_purge",
+	} {
 		if containsStr(roSup.Publish.Allow, forbidPub) {
-			t.Fatalf("RO SupervisorGrants must not allow %q: %+v", forbidPub, roSup.Publish.Allow)
+			t.Fatalf("RO SupervisorGrants must not allow publish %q: %+v", forbidPub, roSup.Publish.Allow)
 		}
 	}
-	if !containsStr(roSup.Publish.Allow, "$JS.API.DIRECT.GET.KV_ABEXT_STATE_team.>") || !containsStr(roSup.Publish.Allow, "team.ext.ctrl.*.*") {
-		t.Fatalf("RO SupervisorGrants missing state read / control RPC publish: %+v", roSup.Publish.Allow)
+	if containsStr(roSup.Subscribe.Allow, "team.ext.ctrl.*.*") {
+		t.Fatalf("RO SupervisorGrants must not allow subscribe team.ext.ctrl.*.*: %+v", roSup.Subscribe.Allow)
+	}
+	for _, wantROPub := range []string{
+		"$JS.API.DIRECT.GET.KV_ABEXT_STATE_team.>",
+		"team.ext.ctrl.*.health",
+		"team.ext.ctrl.*.logs",
+	} {
+		if !containsStr(roSup.Publish.Allow, wantROPub) {
+			t.Fatalf("RO SupervisorGrants missing read-only publish %q: %+v", wantROPub, roSup.Publish.Allow)
+		}
 	}
 }
 

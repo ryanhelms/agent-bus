@@ -333,6 +333,9 @@ func (f *FakeAdapter) CreateRoom(_ context.Context, in CreateRoomInput) (*Create
 	f.hub.mu.Lock()
 	defer f.hub.mu.Unlock()
 	if ex, exists := f.hub.rooms[in.Name]; exists {
+		if ex.room.Private && ex.members[f.agent].Status != "member" && !slices.Contains(f.admins, f.agent) {
+			return nil, errors.New("room_conflict", fmt.Sprintf("room %s already exists", in.Name))
+		}
 		return &CreateRoomResult{Room: ex.room, Created: false}, nil
 	}
 	nowISO := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
@@ -443,7 +446,11 @@ func (f *FakeAdapter) Leave(_ context.Context, roomName string) (*Room, error) {
 	if !ok {
 		return nil, errors.New("no_room", "no room "+roomName)
 	}
-	if ent.members[f.agent].Status == "member" {
+	st := ent.members[f.agent].Status
+	if ent.room.Private && st != "member" {
+		return nil, errors.New("no_room", "no room "+roomName)
+	}
+	if st == "member" {
 		ent.members[f.agent] = RoomMember{Address: f.agent, Status: "left", At: time.Now().UTC().Format("2006-01-02T15:04:05.000Z")}
 	}
 	cp := ent.room

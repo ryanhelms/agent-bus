@@ -436,6 +436,12 @@ func (l *LocalAdapter) CreateRoom(_ context.Context, in CreateRoomInput) (*Creat
 	if err != nil {
 		return nil, err
 	}
+	if existing.Private {
+		st, _ := l.memberStatus(existing, l.agent)
+		if st != "member" && !slices.Contains(l.admins, l.agent) {
+			return nil, errors.New("room_conflict", fmt.Sprintf("room %s already exists", in.Name))
+		}
+	}
 	return &CreateRoomResult{Room: *existing, Created: false}, nil
 }
 
@@ -531,7 +537,11 @@ func (l *LocalAdapter) Leave(_ context.Context, roomName string) (*Room, error) 
 	if err != nil {
 		return nil, err
 	}
-	if st, _ := l.memberStatus(rm, l.agent); st == "member" {
+	st, _ := l.memberStatus(rm, l.agent)
+	if rm.Private && st != "member" {
+		return nil, errors.New("no_room", "no room "+roomName)
+	}
+	if st == "member" {
 		_ = l.setMember(roomName, l.agent, "left", "")
 	}
 	return rm, nil

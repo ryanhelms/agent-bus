@@ -107,6 +107,7 @@ type InstalledExtensionRecord struct {
 	Repository       string            `json:"repository"`
 	ReleaseTag       string            `json:"release_tag"`
 	BlobKey          string            `json:"blob_key"`
+	PreviousBlobKey  string            `json:"previous_blob_key,omitempty"`
 	TarballSHA256    string            `json:"tarball_sha256"`
 	EntrypointSHA256 string            `json:"entrypoint_sha256"`
 	Enabled          bool              `json:"enabled"`
@@ -161,6 +162,83 @@ func ValidateSafeRelPath(raw string) (string, error) {
 		return "", buserr.New("bad_package", fmt.Sprintf("path traversal %q is not allowed in extension package", raw))
 	}
 	return cleaned, nil
+}
+
+func validateBlobKey(blobKey string) error {
+	if blobKey == "" || blobKey == "." || blobKey == ".." || strings.ContainsAny(blobKey, `/\`) || strings.Contains(blobKey, "..") {
+		return buserr.New("bad_package", fmt.Sprintf("invalid extension blob key %q", blobKey))
+	}
+	for _, r := range blobKey {
+		if r < 0x20 || r == 0x7f {
+			return buserr.New("bad_package", fmt.Sprintf("control character in extension blob key %q", blobKey))
+		}
+	}
+	return nil
+}
+
+func ensurePathWithinDir(baseDir, targetPath string) error {
+	absBase, err := filepath.Abs(filepath.Clean(baseDir))
+	if err != nil {
+		return buserr.Wrap("bad_package", "resolve extension base directory", err)
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(targetPath))
+	if err != nil {
+		return buserr.Wrap("bad_package", "resolve extension target path", err)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return buserr.Wrap("bad_package", "compute relative extension path", err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return buserr.New("bad_package", fmt.Sprintf("extension path %q escapes base directory", targetPath))
+	}
+	return nil
+}
+
+func cloneManifestForValidation(m *ExtensionManifest) ExtensionManifest {
+	cp := *m
+	if m.Supervision != nil {
+		sup := *m.Supervision
+		cp.Supervision = &sup
+	}
+	return cp
+}
+
+func validateInstalledRecord(rec *InstalledExtensionRecord) error {
+	if rec == nil {
+		return buserr.New("bad_package", "extension record is nil")
+	}
+	if !extPackageNameRe.MatchString(rec.Name) {
+		return buserr.New("bad_package", fmt.Sprintf("invalid extension record name %q", rec.Name))
+	}
+	manCopy := cloneManifestForValidation(&rec.Manifest)
+	if err := ValidateExtensionManifest(&manCopy); err != nil {
+		return err
+	}
+	if rec.Name != manCopy.Name {
+		return buserr.New("bad_package", fmt.Sprintf("extension record name %q does not match manifest name %q", rec.Name, manCopy.Name))
+	}
+	if strings.TrimSpace(rec.Version) == "" || len(rec.Version) > 64 {
+		return buserr.New("bad_package", "extension record requires a non-empty version")
+	}
+	sha := strings.ToLower(strings.TrimSpace(rec.TarballSHA256))
+	if !sha256Hex64Re.MatchString(sha) {
+		return buserr.New("bad_package", "extension record tarball_sha256 must be 64 lowercase hex characters")
+	}
+	if err := validateBlobKey(rec.BlobKey); err != nil {
+		return err
+	}
+	if rec.PreviousBlobKey != "" {
+		if err := validateBlobKey(rec.PreviousBlobKey); err != nil {
+			return err
+		}
+	}
+	for _, k := range rec.EnvVars {
+		if !envVarNameRe.MatchString(k) {
+			return buserr.New("bad_package", fmt.Sprintf("invalid env_vars entry %q in extension record", k))
+		}
+	}
+	return nil
 }
 
 // ValidateExtensionManifest enforces the extension.json v1 contract fail-closed.
@@ -580,14 +658,18 @@ func PackageBlobKey(name, version, tarballSHA256 string) string {
 
 // VerifyUnpackedPackage verifies entrypoint_sha256 and all files_sha256 entries inside extDir fail-closed.
 func VerifyUnpackedPackage(extDir string, manifest *ExtensionManifest) error {
-	if err := ValidateExtensionManifest(manifest); err != nil {
+	if manifest == nil {
+		return buserr.New("bad_package", "extension manifest is nil")
+	}
+	manCopy := cloneManifestForValidation(manifest)
+	if err := ValidateExtensionManifest(&manCopy); err != nil {
 		return err
 	}
-	epPath := filepath.Join(extDir, filepath.FromSlash(manifest.Runtime.Entrypoint))
-	if err := verifySubprocessSHA256(epPath, manifest.Artifact.EntrypointSHA256); err != nil {
+	epPath := filepath.Join(extDir, filepath.FromSlash(manCopy.Runtime.Entrypoint))
+	if err := verifySubprocessSHA256(epPath, manCopy.Artifact.EntrypointSHA256); err != nil {
 		return err
 	}
-	for rel, wantHex := range manifest.Artifact.FilesSHA256 {
+	for rel, wantHex := range manCopy.Artifact.FilesSHA256 {
 		fp := filepath.Join(extDir, filepath.FromSlash(rel))
 		if err := verifySubprocessSHA256(fp, wantHex); err != nil {
 			return buserr.New("digest_mismatch", fmt.Sprintf("package file %q failed sha256 verification: %s", rel, err.Error()))
@@ -599,10 +681,14 @@ func VerifyUnpackedPackage(extDir string, manifest *ExtensionManifest) error {
 // ExtractAndVerifyPackage verifies tarball SHA-256, safely extracts regular files/dirs (blocking symlinks
 // and traversal), verifies entrypoint + files_sha256, and atomically installs into destDir.
 func ExtractAndVerifyPackage(tarGz []byte, manifest *ExtensionManifest, destDir string) error {
-	if err := ValidateExtensionManifest(manifest); err != nil {
+	if manifest == nil {
+		return buserr.New("bad_package", "extension manifest is nil")
+	}
+	manCopy := cloneManifestForValidation(manifest)
+	if err := ValidateExtensionManifest(&manCopy); err != nil {
 		return err
 	}
-	if err := verifyBytesSHA256(tarGz, manifest.Artifact.SHA256, manifest.Artifact.Filename); err != nil {
+	if err := verifyBytesSHA256(tarGz, manCopy.Artifact.SHA256, manCopy.Artifact.Filename); err != nil {
 		return err
 	}
 	parent := filepath.Dir(destDir)
@@ -699,9 +785,22 @@ func ExtractAndVerifyPackage(tarGz []byte, manifest *ExtensionManifest, destDir 
 		return err
 	}
 
-	_ = os.RemoveAll(destDir)
+	if err := os.Rename(tmpDir, destDir); err == nil {
+		cleanupTmp = false
+		return nil
+	}
+	// If destDir already exists and is cryptographically valid (e.g. concurrent hydrator won), keep it intact!
+	if VerifyUnpackedPackage(destDir, manifest) == nil {
+		return nil
+	}
+	// Move stale/tampered destDir aside atomically before swapping tmpDir into place.
+	var staleRnd [6]byte
+	_, _ = rand.Read(staleRnd[:])
+	staleDir := filepath.Join(parent, ".stale-"+filepath.Base(destDir)+"-"+hex.EncodeToString(staleRnd[:]))
+	if rErr := os.Rename(destDir, staleDir); rErr == nil {
+		defer func() { _ = os.RemoveAll(staleDir) }()
+	}
 	if err := os.Rename(tmpDir, destDir); err != nil {
-		// Handle concurrent hydration race cleanly if destDir already appeared valid.
 		if VerifyUnpackedPackage(destDir, manifest) == nil {
 			return nil
 		}
@@ -869,14 +968,17 @@ func VerifyRuntimeMinVersion(ctx context.Context, command, minVer string, env ..
 // BuildSubprocessOptionsFromRecord translates an installed package record + unpacked extDir into
 // SubprocessOptions with literal placeholder expansion and fail-closed SHA-256 pinning.
 func BuildSubprocessOptionsFromRecord(rec *InstalledExtensionRecord, stateDir string, env map[string]string) (SubprocessOptions, error) {
-	if rec == nil {
-		return SubprocessOptions{}, buserr.New("bad_package", "installed extension record is nil")
-	}
-	if err := ValidateExtensionManifest(&rec.Manifest); err != nil {
+	if err := validateInstalledRecord(rec); err != nil {
 		return SubprocessOptions{}, err
 	}
 	extDir := PackageInstallDir(stateDir, rec.Name, rec.Version, rec.TarballSHA256)
+	if err := ensurePathWithinDir(filepath.Join(stateDir, "extensions", "packages"), extDir); err != nil {
+		return SubprocessOptions{}, err
+	}
 	dataDir := PackageDataDir(stateDir, rec.Name)
+	if err := ensurePathWithinDir(filepath.Join(stateDir, "extensions", "data"), dataDir); err != nil {
+		return SubprocessOptions{}, err
+	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return SubprocessOptions{}, buserr.Wrap("io", "create extension data dir", err)
 	}

@@ -38,49 +38,7 @@ func readBodyArg(flags ParsedFlags, rt *Runtime) (string, error) {
 	return flags.Str("body"), nil
 }
 
-func parseMachineAndProtocolFields(flags ParsedFlags) (*envelope.MachineLineFields, map[string]any, error) {
-	var ml *envelope.MachineLineFields
-	if flags.Has("key") || flags.Has("state") || flags.Has("pr") || flags.Has("head") ||
-		flags.Has("commit") || flags.Has("url") || flags.Has("title") || flags.Has("status") ||
-		flags.Has("step") || flags.Has("pct") || flags.Has("action") ||
-		flags.Has("asof") || flags.Has("re") || flags.Has("ref-id") || flags.Has("jira") || flags.Has("turn") {
-		var prPtr *int
-		if flags.Has("pr") {
-			p, err := strconv.Atoi(flags.Str("pr"))
-			if err != nil {
-				return nil, nil, buserr.New("usage", "--pr must be an integer")
-			}
-			prPtr = &p
-		}
-		var headPtr *string
-		if h := flags.Str("head"); h != "" {
-			headPtr = &h
-		} else if c := flags.Str("commit"); c != "" {
-			headPtr = &c
-		}
-		extra := map[string]string{}
-		for _, k := range []string{"url", "title", "status", "step", "pct", "action", "asof", "re", "turn"} {
-			if flags.Has(k) {
-				extra[k] = flags.Str(k)
-			}
-		}
-		if flags.Has("ref-id") {
-			extra["ref_id"] = flags.Str("ref-id")
-		} else if flags.Has("jira") {
-			extra["ref_id"] = flags.Str("jira")
-		}
-		if len(extra) == 0 {
-			extra = nil
-		}
-		ml = &envelope.MachineLineFields{
-			Key:   flags.Str("key"),
-			PR:    prPtr,
-			Head:  headPtr,
-			State: flags.Str("state"),
-			Extra: extra,
-		}
-	}
-
+func parseProtocolFields(flags ParsedFlags) (map[string]any, error) {
 	var pf map[string]any
 	fj := flags.Str("fields-json")
 	if fj == "" {
@@ -88,7 +46,7 @@ func parseMachineAndProtocolFields(flags ParsedFlags) (*envelope.MachineLineFiel
 	}
 	if fj != "" {
 		if err := json.Unmarshal([]byte(fj), &pf); err != nil {
-			return nil, nil, buserr.New("usage", "--fields / --fields-json must be valid JSON object")
+			return nil, buserr.New("usage", "--fields / --fields-json must be valid JSON object")
 		}
 	}
 	if fkv := flags.Strs("field"); len(fkv) > 0 {
@@ -98,12 +56,48 @@ func parseMachineAndProtocolFields(flags ParsedFlags) (*envelope.MachineLineFiel
 		for _, item := range fkv {
 			k, v, ok := strings.Cut(item, "=")
 			if !ok || k == "" {
-				return nil, nil, buserr.New("usage", "--field expects KEY=VALUE")
+				return nil, buserr.New("usage", "--field expects KEY=VALUE")
 			}
 			pf[k] = parseTypedFieldValue(v)
 		}
 	}
-	return ml, pf, nil
+	return pf, nil
+}
+
+func parseMachineFields(flags ParsedFlags, ticketPattern string) (*envelope.MachineLineFields, error) {
+	mlInput := map[string]any{}
+	if flags.Has("key") {
+		mlInput["key"] = flags.Str("key")
+	}
+	if flags.Has("state") {
+		mlInput["state"] = flags.Str("state")
+	}
+	if flags.Has("pr") {
+		mlInput["pr"] = flags.Str("pr")
+	}
+	if flags.Has("head") {
+		mlInput["head"] = flags.Str("head")
+	} else if flags.Has("commit") {
+		mlInput["head"] = flags.Str("commit")
+	}
+	if flags.Has("asof") {
+		mlInput["asof"] = flags.Str("asof")
+	}
+	if flags.Has("re") {
+		mlInput["re"] = flags.Str("re")
+	}
+	if flags.Has("jira") {
+		mlInput["jira"] = flags.Str("jira")
+	} else if flags.Has("ref-id") {
+		mlInput["refId"] = flags.Str("ref-id")
+	}
+	if flags.Has("turn") {
+		mlInput["turn"] = flags.Str("turn")
+	}
+	if len(mlInput) == 0 {
+		return nil, nil
+	}
+	return envelope.MachineFields(mlInput, ticketPattern)
 }
 
 func parseTypedFieldValue(raw string) any {
@@ -155,7 +149,7 @@ func cmdSend(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 			body = posBody
 		}
 	}
-	ml, pf, err := parseMachineAndProtocolFields(flags)
+	pf, err := parseProtocolFields(flags)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -169,6 +163,19 @@ func cmdSend(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 		return ExitError, err
 	}
 	defer func() { _ = bc.Close() }()
+
+	ticketPat := ""
+	if bc.Config != nil {
+		if recCfg, _ := bc.Config.Raw["record"].(map[string]any); recCfg != nil {
+			if tp, ok := recCfg["ticket_pattern"].(string); ok && tp != "" {
+				ticketPat = tp
+			}
+		}
+	}
+	ml, err := parseMachineFields(flags, ticketPat)
+	if err != nil {
+		return buserr.Classify(err).CLIExit, err
+	}
 
 	res, err := bc.Send(ctx, bus.SendOptions{
 		To:             to,

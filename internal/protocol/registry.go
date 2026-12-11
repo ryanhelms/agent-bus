@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +33,8 @@ type ActivationRecord struct {
 	Namespace string   `json:"namespace,omitempty"`
 	Managed   bool     `json:"managed,omitempty"`
 	Fences    []string `json:"fences,omitempty"`
+	Attempt   int      `json:"attempt,omitempty"`
+	StageKey  string   `json:"stage_key,omitempty"`
 }
 
 // ReceiptData is the canonical signed receipt payload for session protocol alignment.
@@ -211,8 +215,8 @@ func BuiltinGenesis(builtin *Bundle) (*ActivationRecord, error) {
 	}, nil
 }
 
-// VerifyActivationRow verifies signature, sequence, previous linkage, digest, and bundle schema of a single raw activation entry.
-func VerifyActivationRow(raw map[string]any, prev *ActivationRecord, pubKey ed25519.PublicKey, validateFn func(any) (*Bundle, error)) (*ActivationRecord, error) {
+// VerifyActivationRow verifies signature, sequence, previous linkage, namespace binding, digest, and bundle schema of a single raw activation entry.
+func VerifyActivationRow(raw map[string]any, prev *ActivationRecord, pubKey ed25519.PublicKey, validateFn func(any) (*Bundle, error), expectedNamespace ...string) (*ActivationRecord, error) {
 	actMap, okAct := raw["activation"].(map[string]any)
 	sig, okSig := raw["signature"].(string)
 	if !okAct || !okSig || sig == "" {
@@ -223,6 +227,16 @@ func VerifyActivationRow(raw map[string]any, prev *ActivationRecord, pubKey ed25
 	}
 	if !crypto.VerifyDomain(ActivationSignDomain, actMap, sig, pubKey, "base64", false, true) {
 		return nil, errors.New("protocol_invalid", "Activation signature verification failed")
+	}
+
+	ns, _ := actMap["namespace"].(string)
+	if len(expectedNamespace) > 0 && expectedNamespace[0] != "" {
+		if ns != expectedNamespace[0] {
+			return nil, errors.New("protocol_invalid", fmt.Sprintf("Activation namespace %q does not match expected namespace %q", ns, expectedNamespace[0]))
+		}
+	}
+	if prev != nil && prev.Namespace != "" && ns != prev.Namespace {
+		return nil, errors.New("protocol_invalid", fmt.Sprintf("Activation namespace %q does not match previous namespace %q", ns, prev.Namespace))
 	}
 
 	seq64, okSeq := asSafeInt(actMap["sequence"])
@@ -269,11 +283,14 @@ func VerifyActivationRow(raw map[string]any, prev *ActivationRecord, pubKey ed25
 	if err != nil {
 		return nil, err
 	}
-	ns, _ := actMap["namespace"].(string)
 	action, _ := actMap["action"].(string)
 	actor, _ := actMap["actor"].(string)
 	at, _ := actMap["at"].(string)
 	managed, _ := actMap["managed"].(bool)
+	attempt := 0
+	if att64, okAtt := asSafeInt(actMap["attempt"]); okAtt && att64 > 0 {
+		attempt = int(att64)
+	}
 	var target *string
 	if ts, ok := actMap["target"].(string); ok && ts != "" {
 		target = &ts
@@ -312,6 +329,7 @@ func VerifyActivationRow(raw map[string]any, prev *ActivationRecord, pubKey ed25
 		Namespace: ns,
 		Managed:   managed,
 		Fences:    fences,
+		Attempt:   attempt,
 	}, nil
 }
 
@@ -357,6 +375,44 @@ func (r *Registry) readAnchor() *anchorState {
 	return &st
 }
 
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func (r *Registry) writeAnchor(head *ActivationRecord) {
 	if head == nil || head.Sequence == 0 {
 		return
@@ -389,8 +445,7 @@ func (r *Registry) writeAnchor(head *ActivationRecord) {
 		return
 	}
 	data = append(data, '\n')
-	_ = os.MkdirAll(filepath.Dir(p), 0o700)
-	_ = os.WriteFile(p, data, 0o600)
+	_ = writeFileAtomic(p, data, 0o600)
 }
 
 func (r *Registry) loadChain(ctx context.Context) ([]*ActivationRecord, error) {
@@ -401,6 +456,7 @@ func (r *Registry) loadChain(ctx context.Context) ([]*ActivationRecord, error) {
 	chain := []*ActivationRecord{genesis}
 	anchor := r.readAnchor()
 	pub, _ := r.resolveKeys()
+	expectedNS := r.store.Namespace()
 
 	prev := genesis
 	for seq := 1; ; seq++ {
@@ -411,7 +467,7 @@ func (r *Registry) loadChain(ctx context.Context) ([]*ActivationRecord, error) {
 		if raw == nil {
 			break
 		}
-		rec, err := VerifyActivationRow(raw, prev, pub, r.validateFn)
+		rec, err := VerifyActivationRow(raw, prev, pub, r.validateFn, expectedNS)
 		if err != nil {
 			return nil, err
 		}
@@ -426,7 +482,9 @@ func (r *Registry) loadChain(ctx context.Context) ([]*ActivationRecord, error) {
 	if anchor != nil && head.Sequence < anchor.Sequence {
 		return nil, errors.New("protocol_rewind", fmt.Sprintf("Protocol sequence regressed from %d to %d", anchor.Sequence, head.Sequence))
 	}
-	r.writeAnchor(head)
+	if head.Sequence > 0 && (anchor == nil || anchor.Sequence != head.Sequence || anchor.Revision != head.Revision) {
+		r.writeAnchor(head)
+	}
 	return chain, nil
 }
 
@@ -483,6 +541,62 @@ func (r *Registry) checkPublisherAuth(actor string) (ed25519.PrivateKey, error) 
 	return priv, nil
 }
 
+const maxStageAttempt = 9999
+
+type stageAttempt struct {
+	attempt  int
+	stageKey string
+	abortKey string
+	raw      map[string]any
+}
+
+type stageInspection struct {
+	active         *stageAttempt
+	maxAttemptSeen int
+	hasAborted     bool
+}
+
+func stageAttemptSuffix(seq, attempt int) string {
+	if attempt == 0 {
+		return SeqStr(seq)
+	}
+	return fmt.Sprintf("%s-%d", SeqStr(seq), attempt)
+}
+
+func stageKey(seq, attempt int) string { return "stages." + stageAttemptSuffix(seq, attempt) }
+func abortKey(seq, attempt int) string { return "aborts." + stageAttemptSuffix(seq, attempt) }
+
+func (r *Registry) inspectStages(ctx context.Context, seq int) (*stageInspection, error) {
+	res := &stageInspection{maxAttemptSeen: -1}
+	for attempt := 0; attempt <= maxStageAttempt; attempt++ {
+		sKey := stageKey(seq, attempt)
+		aKey := abortKey(seq, attempt)
+		stageRaw, err := r.store.Read(ctx, sKey)
+		if err != nil {
+			return nil, err
+		}
+		abortRaw, err := r.store.Read(ctx, aKey)
+		if err != nil {
+			return nil, err
+		}
+		if stageRaw == nil && abortRaw == nil {
+			break
+		}
+		res.maxAttemptSeen = attempt
+		if abortRaw != nil {
+			res.hasAborted = true
+			continue
+		}
+		res.active = &stageAttempt{
+			attempt:  attempt,
+			stageKey: sKey,
+			abortKey: aKey,
+			raw:      stageRaw,
+		}
+	}
+	return res, nil
+}
+
 // Staged returns the active un-promoted staged record (if any) when not aborted.
 func (r *Registry) Staged(ctx context.Context) (*ActivationRecord, error) {
 	r.mu.Lock()
@@ -492,17 +606,18 @@ func (r *Registry) Staged(ctx context.Context) (*ActivationRecord, error) {
 		return nil, err
 	}
 	head := chain[len(chain)-1]
-	nextSeq := SeqStr(head.Sequence + 1)
-	raw, err := r.store.Read(ctx, "stages."+nextSeq)
-	if err != nil || raw == nil {
+	insp, err := r.inspectStages(ctx, head.Sequence+1)
+	if err != nil || insp.active == nil {
 		return nil, err
 	}
-	abortRaw, _ := r.store.Read(ctx, "aborts."+nextSeq)
-	if abortRaw != nil {
-		return nil, nil
-	}
 	pub, _ := r.resolveKeys()
-	return VerifyActivationRow(raw, head, pub, r.validateFn)
+	rec, err := VerifyActivationRow(insp.active.raw, head, pub, r.validateFn, r.store.Namespace())
+	if err != nil {
+		return nil, err
+	}
+	rec.Attempt = insp.active.attempt
+	rec.StageKey = insp.active.stageKey
+	return rec, nil
 }
 
 // StagedProof returns the raw signed `{activation, signature}` map for the active staged revision if present.
@@ -514,12 +629,11 @@ func (r *Registry) StagedProof(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 	head := chain[len(chain)-1]
-	nextSeq := SeqStr(head.Sequence + 1)
-	abortRaw, _ := r.store.Read(ctx, "aborts."+nextSeq)
-	if abortRaw != nil {
-		return nil, nil
+	insp, err := r.inspectStages(ctx, head.Sequence+1)
+	if err != nil || insp.active == nil {
+		return nil, err
 	}
-	return r.store.Read(ctx, "stages."+nextSeq)
+	return insp.active.raw, nil
 }
 
 func (r *Registry) commitTransition(ctx context.Context, bundleRaw any, action string, target *string, opts PublishOptions) (*ActivationRecord, error) {
@@ -550,16 +664,21 @@ func (r *Registry) commitTransition(ctx context.Context, bundleRaw any, action s
 	nextSeq := head.Sequence + 1
 	seqKey := SeqStr(nextSeq)
 
-	// Reject new publish if an un-aborted staged transition is waiting at nextSeq.
-	existingStage, err := r.store.Read(ctx, "stages."+seqKey)
+	// Reject new publish if an un-aborted staged transition is waiting at nextSeq;
+	// otherwise advance to the next unused attempt slot after prior aborted attempts.
+	insp, err := r.inspectStages(ctx, nextSeq)
 	if err != nil {
 		r.mu.Unlock()
 		return nil, err
 	}
-	existingAbort, _ := r.store.Read(ctx, "aborts."+seqKey)
-	if existingStage != nil && existingAbort == nil {
+	if insp.active != nil {
 		r.mu.Unlock()
 		return nil, errors.New("protocol_staged", fmt.Sprintf("Staged transition already exists at sequence %d; resume or abort first", nextSeq))
+	}
+	nextAttempt := insp.maxAttemptSeen + 1
+	if nextAttempt > maxStageAttempt {
+		r.mu.Unlock()
+		return nil, errors.New("protocol_conflict", fmt.Sprintf("Stage attempt limit exhausted at sequence %d", nextSeq))
 	}
 
 	dig, err := bundle.Digest()
@@ -589,6 +708,9 @@ func (r *Registry) commitTransition(ctx context.Context, bundleRaw any, action s
 	if nextSeq == 1 {
 		actDoc["baseline"] = r.builtin.CanonicalMap()
 	}
+	if nextAttempt > 0 {
+		actDoc["attempt"] = nextAttempt
+	}
 
 	sig, err := crypto.SignDomain(ActivationSignDomain, actDoc, priv, "base64", true)
 	if err != nil {
@@ -600,19 +722,22 @@ func (r *Registry) commitTransition(ctx context.Context, bundleRaw any, action s
 		"signature":  sig,
 	}
 
-	createdStage, err := r.store.Create(ctx, "stages."+seqKey, row)
+	sKey := stageKey(nextSeq, nextAttempt)
+	aKey := abortKey(nextSeq, nextAttempt)
+	createdStage, err := r.store.Create(ctx, sKey, row)
 	if err != nil {
 		r.mu.Unlock()
 		return nil, err
 	}
 	if !createdStage {
 		r.mu.Unlock()
-		return nil, errors.New("protocol_conflict", "Concurrent stage claimed sequence "+seqKey)
+		return nil, errors.New("protocol_conflict", "Concurrent stage claimed "+sKey)
 	}
+	pub, _ := r.resolveKeys()
+	expectedNS := r.store.Namespace()
 	r.mu.Unlock()
 
-	pub, _ := r.resolveKeys()
-	verifiedNext, err := VerifyActivationRow(row, head, pub, r.validateFn)
+	verifiedNext, err := VerifyActivationRow(row, head, pub, r.validateFn, expectedNS)
 	if err != nil {
 		return nil, err
 	}
@@ -622,6 +747,22 @@ func (r *Registry) commitTransition(ctx context.Context, bundleRaw any, action s
 		}
 	}
 
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	abortedRaw, abortErr := r.store.Read(ctx, aKey)
+	if abortErr != nil {
+		return nil, abortErr
+	}
+	if abortedRaw != nil {
+		return nil, errors.New("protocol_aborted", fmt.Sprintf("Staged transition %s was aborted before activation", sKey))
+	}
+	existingVer, verErr := r.store.Read(ctx, "versions."+seqKey)
+	if verErr != nil {
+		return nil, verErr
+	}
+	if existingVer != nil {
+		return nil, errors.New("protocol_conflict", "Concurrent activation won sequence "+seqKey)
+	}
 	createdVer, err := r.store.Create(ctx, "versions."+seqKey, row)
 	if err != nil {
 		return nil, err
@@ -629,9 +770,7 @@ func (r *Registry) commitTransition(ctx context.Context, bundleRaw any, action s
 	if !createdVer {
 		return nil, errors.New("protocol_conflict", "Concurrent activation won sequence "+seqKey)
 	}
-	r.mu.Lock()
 	r.writeAnchor(verifiedNext)
-	r.mu.Unlock()
 	return verifiedNext, nil
 }
 
@@ -712,39 +851,59 @@ func (r *Registry) Resume(ctx context.Context, opts PublishOptions) (*Activation
 		r.mu.Unlock()
 		return nil, errors.New("protocol_conflict", "Expected revision mismatch on resume")
 	}
-	nextSeq := SeqStr(head.Sequence + 1)
-	raw, err := r.store.Read(ctx, "stages."+nextSeq)
-	if err != nil || raw == nil {
+	nextSeq := head.Sequence + 1
+	seqKey := SeqStr(nextSeq)
+	insp, err := r.inspectStages(ctx, nextSeq)
+	if err != nil {
 		r.mu.Unlock()
+		return nil, err
+	}
+	if insp.active == nil {
+		r.mu.Unlock()
+		if insp.hasAborted {
+			return nil, errors.New("protocol_staged", "Staged transition was already aborted")
+		}
 		return nil, errors.New("protocol_staged", "No staged transition found to resume")
 	}
-	abortRaw, _ := r.store.Read(ctx, "aborts."+nextSeq)
-	if abortRaw != nil {
-		r.mu.Unlock()
-		return nil, errors.New("protocol_staged", "Staged transition was already aborted")
-	}
+	active := insp.active
 	pub, _ := r.resolveKeys()
+	expectedNS := r.store.Namespace()
 	r.mu.Unlock()
 
-	verifiedNext, err := VerifyActivationRow(raw, head, pub, r.validateFn)
+	verifiedNext, err := VerifyActivationRow(active.raw, head, pub, r.validateFn, expectedNS)
 	if err != nil {
 		return nil, err
 	}
 	if r.beforeActivate != nil {
-		if err := r.beforeActivate(ctx, head, verifiedNext, raw); err != nil {
+		if err := r.beforeActivate(ctx, head, verifiedNext, active.raw); err != nil {
 			return nil, err
 		}
 	}
-	created, err := r.store.Create(ctx, "versions."+nextSeq, raw)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	abortedRaw, abortErr := r.store.Read(ctx, active.abortKey)
+	if abortErr != nil {
+		return nil, abortErr
+	}
+	if abortedRaw != nil {
+		return nil, errors.New("protocol_aborted", fmt.Sprintf("Staged transition %s was aborted before activation", active.stageKey))
+	}
+	existingVer, verErr := r.store.Read(ctx, "versions."+seqKey)
+	if verErr != nil {
+		return nil, verErr
+	}
+	if existingVer != nil {
+		return nil, errors.New("protocol_conflict", "Version already promoted concurrently")
+	}
+	created, err := r.store.Create(ctx, "versions."+seqKey, active.raw)
 	if err != nil {
 		return nil, err
 	}
 	if !created {
 		return nil, errors.New("protocol_conflict", "Version already promoted concurrently")
 	}
-	r.mu.Lock()
 	r.writeAnchor(verifiedNext)
-	r.mu.Unlock()
 	return verifiedNext, nil
 }
 
@@ -764,12 +923,22 @@ func (r *Registry) AbortStage(ctx context.Context, opts PublishOptions) (map[str
 	if opts.ExpectedRevision != "" && opts.ExpectedRevision != head.Revision {
 		return nil, errors.New("protocol_conflict", "Expected revision mismatch on abort")
 	}
-	nextSeq := SeqStr(head.Sequence + 1)
-	stageRaw, err := r.store.Read(ctx, "stages."+nextSeq)
-	if err != nil || stageRaw == nil {
+	nextSeq := head.Sequence + 1
+	insp, err := r.inspectStages(ctx, nextSeq)
+	if err != nil {
+		return nil, err
+	}
+	if insp.active == nil {
 		return nil, errors.New("protocol_staged", "No staged transition found to abort")
 	}
-	stageRev, _ := Hash(stageRaw)
+	existingVer, verErr := r.store.Read(ctx, "versions."+SeqStr(nextSeq))
+	if verErr != nil {
+		return nil, verErr
+	}
+	if existingVer != nil {
+		return nil, errors.New("protocol_conflict", "Staged transition already promoted")
+	}
+	stageRev, _ := Hash(insp.active.raw)
 	reason := opts.Reason
 	if reason == "" {
 		reason = "aborted"
@@ -777,8 +946,8 @@ func (r *Registry) AbortStage(ctx context.Context, opts PublishOptions) (map[str
 	abortDoc := map[string]any{
 		"v":              1,
 		"namespace":      r.store.Namespace(),
-		"sequence":       head.Sequence + 1,
-		"attempt":        0,
+		"sequence":       nextSeq,
+		"attempt":        insp.active.attempt,
 		"stage_revision": stageRev,
 		"actor":          opts.Actor,
 		"reason":         reason,
@@ -789,7 +958,7 @@ func (r *Registry) AbortStage(ctx context.Context, opts PublishOptions) (map[str
 		return nil, err
 	}
 	row := map[string]any{"abort": abortDoc, "signature": sig}
-	ok, err := r.store.Create(ctx, "aborts."+nextSeq, row)
+	ok, err := r.store.Create(ctx, insp.active.abortKey, row)
 	if err != nil {
 		return nil, err
 	}
@@ -797,6 +966,38 @@ func (r *Registry) AbortStage(ctx context.Context, opts PublishOptions) (map[str
 		return nil, errors.New("protocol_conflict", "Abort record already exists")
 	}
 	return row, nil
+}
+
+func receiptSessionHash(session string) string {
+	h, _ := Hash(session)
+	return h
+}
+
+func parseReceiptKey(key string) (sessionHash string, seq int, ok bool) {
+	if !ProtocolKeyRe.MatchString(key) || !strings.HasPrefix(key, "receipts.") {
+		return "", 0, false
+	}
+	parts := strings.Split(key, ".")
+	if len(parts) != 3 || parts[0] != "receipts" || len(parts[1]) != 64 || len(parts[2]) != 12 {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(parts[2])
+	if err != nil || n < 0 {
+		return "", 0, false
+	}
+	return parts[1], n, true
+}
+
+func keepReceiptStatus(oldVal, nextVal map[string]any) bool {
+	oldData, ok1 := oldVal["data"].(map[string]any)
+	nextData, ok2 := nextVal["data"].(map[string]any)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if oldData["status"] == "delivered" && nextData["status"] == "loaded" {
+		return true
+	}
+	return oldData["status"] == nextData["status"]
 }
 
 // Receipt records an authenticated session delivery/loaded/unsupported receipt.
@@ -811,7 +1012,9 @@ func (r *Registry) Receipt(ctx context.Context, session, agent, revision, status
 		return nil, errors.New("protocol_receipt", "Identity signer required to issue protocol receipt")
 	}
 
+	r.mu.Lock()
 	chain, err := r.loadChain(ctx)
+	r.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -848,21 +1051,8 @@ func (r *Registry) Receipt(ctx context.Context, session, agent, revision, status
 		"proof": proof,
 	}
 
-	sessionHash, _ := Hash(session)
-	key := fmt.Sprintf("receipts.%s.%s", sessionHash, SeqStr(rec.Sequence))
-	keep := func(oldVal, nextVal map[string]any) bool {
-		oldData, ok1 := oldVal["data"].(map[string]any)
-		nextData, ok2 := nextVal["data"].(map[string]any)
-		if !ok1 || !ok2 {
-			return false
-		}
-		if oldData["status"] == "delivered" && nextData["status"] == "loaded" {
-			return true
-		}
-		return oldData["status"] == nextData["status"]
-	}
-
-	stored, err := r.store.Receipt(ctx, key, row, keep)
+	key := fmt.Sprintf("receipts.%s.%s", receiptSessionHash(session), SeqStr(rec.Sequence))
+	stored, err := r.store.Receipt(ctx, key, row, keepReceiptStatus)
 	if err != nil {
 		r.bufferOfflineReceipt(key, row)
 		return map[string]any{"synced": false, "data": dataMap}, nil
@@ -879,6 +1069,8 @@ func (r *Registry) offlineReceiptsPath() string {
 }
 
 func (r *Registry) bufferOfflineReceipt(key string, row map[string]any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	p := r.offlineReceiptsPath()
 	if p == "" {
 		return
@@ -887,76 +1079,144 @@ func (r *Registry) bufferOfflineReceipt(key string, row map[string]any) {
 	if data, err := os.ReadFile(p); err == nil {
 		_ = json.Unmarshal(data, &existing)
 	}
+	if prev, ok := existing[key]; ok && keepReceiptStatus(prev, row) {
+		return
+	}
 	existing[key] = row
 	if out, err := json.MarshalIndent(existing, "", "  "); err == nil {
-		_ = os.MkdirAll(filepath.Dir(p), 0o700)
-		_ = os.WriteFile(p, out, 0o600)
+		_ = writeFileAtomic(p, out, 0o600)
 	}
 }
 
-// FlushReceipts syncs any offline buffered receipts to the store and returns all verified stored receipts.
+// FlushReceipts syncs any offline buffered receipts to the store with monotonic status preservation.
 func (r *Registry) FlushReceipts(ctx context.Context) error {
+	r.mu.Lock()
 	p := r.offlineReceiptsPath()
 	if p == "" {
+		r.mu.Unlock()
 		return nil
 	}
 	data, err := os.ReadFile(p)
 	if err != nil {
+		r.mu.Unlock()
 		return nil
 	}
 	buffered := map[string]map[string]any{}
 	if err := json.Unmarshal(data, &buffered); err != nil {
+		r.mu.Unlock()
 		return nil
 	}
-	remaining := map[string]map[string]any{}
+	r.mu.Unlock()
+
+	if len(buffered) == 0 {
+		return nil
+	}
+
+	flushedCanon := make(map[string]string, len(buffered))
 	for key, row := range buffered {
-		if _, err := r.store.Receipt(ctx, key, row, nil); err != nil {
-			remaining[key] = row
+		if _, err := r.store.Receipt(ctx, key, row, keepReceiptStatus); err == nil {
+			canon, _ := Canonical(row)
+			flushedCanon[key] = canon
 		}
 	}
-	if len(remaining) == 0 {
+	if len(flushedCanon) == 0 {
+		return nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := map[string]map[string]any{}
+	if curData, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(curData, &current)
+	}
+	for key, flushed := range flushedCanon {
+		curRow, exists := current[key]
+		if !exists {
+			continue
+		}
+		if curCanon, err := Canonical(curRow); err == nil && curCanon == flushed {
+			delete(current, key)
+		}
+	}
+	if len(current) == 0 {
 		_ = os.Remove(p)
-	} else if out, err := json.MarshalIndent(remaining, "", "  "); err == nil {
-		_ = os.WriteFile(p, out, 0o600)
+	} else if out, err := json.MarshalIndent(current, "", "  "); err == nil {
+		_ = writeFileAtomic(p, out, 0o600)
 	}
 	return nil
 }
 
-// Receipts returns all verified receipts from the store (filtering out tampered receipts cleanly).
+// Receipts returns all verified receipts from the store (filtering out tampered or forged receipts cleanly).
 func (r *Registry) Receipts(ctx context.Context) ([]ReceiptRecord, error) {
 	_ = r.FlushReceipts(ctx)
+	r.mu.Lock()
+	chain, err := r.loadChain(ctx)
+	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	revBySeq := make(map[int]string, len(chain))
+	for _, rec := range chain {
+		revBySeq[rec.Sequence] = rec.Revision
+	}
+
 	keys, err := r.store.ReceiptKeys(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var out []ReceiptRecord
 	for _, key := range keys {
+		keyHash, keySeq, okKey := parseReceiptKey(key)
+		if !okKey {
+			continue
+		}
 		raw, err := r.store.Read(ctx, key)
 		if err != nil || raw == nil {
 			continue
 		}
 		dataMap, ok := raw["data"].(map[string]any)
-		if !ok {
+		if !ok || dataMap == nil {
+			continue
+		}
+		sessionStr, okSess := dataMap["session"].(string)
+		agentStr, okAgent := dataMap["agent"].(string)
+		revStr, okRev := dataMap["revision"].(string)
+		statusStr, okStatus := dataMap["status"].(string)
+		atStr, _ := dataMap["at"].(string)
+		seq64, okSeq := asSafeInt(dataMap["sequence"])
+		if !okSess || sessionStr == "" || !okAgent || agentStr == "" || !okRev || revStr == "" || !okStatus || !okSeq {
+			continue
+		}
+		if statusStr != "delivered" && statusStr != "loaded" && statusStr != "unsupported" {
+			continue
+		}
+		if keyHash != receiptSessionHash(sessionStr) {
+			continue
+		}
+		if int(seq64) != keySeq {
+			continue
+		}
+		expectedRev, exists := revBySeq[keySeq]
+		if !exists || revStr != expectedRev {
 			continue
 		}
 		proof := raw["proof"]
 		if r.identity != nil && !r.identity.VerifyProtocolReceipt(dataMap, proof) {
 			continue
 		}
-		seq64, _ := asSafeInt(dataMap["sequence"])
 		var detPtr *string
 		if ds, ok := dataMap["detail"].(string); ok && ds != "" {
 			detPtr = &ds
 		}
 		out = append(out, ReceiptRecord{
 			Data: ReceiptData{
-				Session:  fmt.Sprint(dataMap["session"]),
-				Agent:    fmt.Sprint(dataMap["agent"]),
-				Revision: fmt.Sprint(dataMap["revision"]),
+				Session:  sessionStr,
+				Agent:    agentStr,
+				Revision: revStr,
 				Sequence: int(seq64),
-				Status:   fmt.Sprint(dataMap["status"]),
+				Status:   statusStr,
 				Detail:   detPtr,
-				At:       fmt.Sprint(dataMap["at"]),
+				At:       atStr,
 			},
 			Proof: proof,
 		})
@@ -984,10 +1244,18 @@ func (r *Registry) Watch(ctx context.Context, onChange func(*ActivationRecord), 
 	}
 
 	stopCh := make(chan struct{})
+	pollDone := make(chan struct{})
 	var closeOnce sync.Once
 	var mu sync.Mutex
 
 	check := func() {
+		select {
+		case <-stopCh:
+			return
+		case <-ctx.Done():
+			return
+		default:
+		}
 		next, err := r.Current(ctx)
 		if err != nil {
 			if cfg.OnError != nil {
@@ -1008,6 +1276,7 @@ func (r *Registry) Watch(ctx context.Context, onChange func(*ActivationRecord), 
 
 	stopSub, _ := r.store.Subscribe(ctx, check)
 	go func() {
+		defer close(pollDone)
 		ticker := time.NewTicker(cfg.PollInterval)
 		defer ticker.Stop()
 		for {
@@ -1028,6 +1297,7 @@ func (r *Registry) Watch(ctx context.Context, onChange func(*ActivationRecord), 
 			if stopSub != nil {
 				stopSub()
 			}
+			<-pollDone
 		})
 	}, nil
 }

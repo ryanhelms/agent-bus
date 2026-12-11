@@ -272,6 +272,14 @@ func buildSafeChildEnv(env map[string]string, extraKeys []string) []string {
 		}
 		return os.LookupEnv(k)
 	}
+	baseSet := make(map[string]struct{}, len(baseAllowEnvKeys))
+	for _, k := range baseAllowEnvKeys {
+		baseSet[k] = struct{}{}
+	}
+	extraSet := make(map[string]struct{}, len(extraKeys))
+	for _, k := range extraKeys {
+		extraSet[k] = struct{}{}
+	}
 	var out []string
 	seen := map[string]struct{}{}
 	for _, k := range append(slices.Clone(baseAllowEnvKeys), extraKeys...) {
@@ -280,6 +288,11 @@ func buildSafeChildEnv(env map[string]string, extraKeys []string) []string {
 		}
 		if v, exists := lookup(k); exists {
 			seen[k] = struct{}{}
+			if _, isExtra := extraSet[k]; isExtra {
+				if _, isBase := baseSet[k]; !isBase {
+					secrets.RegisterSecret(v)
+				}
+			}
 			out = append(out, k+"="+v)
 		}
 	}
@@ -802,8 +815,12 @@ func (s *SubprocessExtension) Health(ctx context.Context) (map[string]any, error
 	}
 	var extra map[string]any
 	_ = json.Unmarshal(raw, &extra)
-	for k, v := range extra {
-		base[k] = secrets.RedactDeep(v)
+	if len(extra) > 0 {
+		if redacted, ok := secrets.RedactDeep(extra).(map[string]any); ok {
+			for k, v := range redacted {
+				base[k] = v
+			}
+		}
 	}
 	if base["ok"] == nil {
 		base["ok"] = true

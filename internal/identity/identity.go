@@ -1270,17 +1270,40 @@ func (s *Session) SignProtocolReceipt(receipt map[string]any) (any, error) {
 	return map[string]any{"id": s.ID, "sig": sig}, nil
 }
 
-// VerifyProtocolReceipt verifies a receipt proof against verified directory records.
+// VerifyProtocolReceipt verifies a receipt proof against verified directory records
+// and binds the signed receipt session and agent fields to the signing session's identity.
 func (s *Session) VerifyProtocolReceipt(receipt map[string]any, proof any) bool {
+	if receipt == nil {
+		return false
+	}
 	pm, ok := proof.(map[string]any)
 	if !ok {
 		return false
 	}
 	id, _ := pm["id"].(string)
 	sig, _ := pm["sig"].(string)
+	if id == "" || sig == "" {
+		return false
+	}
 	s.mu.RLock()
 	row := s.rows[id]
 	s.mu.RUnlock()
+	if row == nil && s.dir != nil {
+		if raw, err := s.dir.Read(context.Background(), "sessions."+id); err == nil && raw != nil {
+			if verified, vErr := parseAndVerifyDirRow(raw); vErr == nil && verified != nil {
+				s.mu.Lock()
+				if s.rows == nil {
+					s.rows = map[string]*DirRow{}
+				}
+				s.rows[verified.Data.ID] = verified
+				if verified.Data.Address != "" {
+					s.rows[verified.Data.Address] = verified
+				}
+				s.mu.Unlock()
+				row = verified
+			}
+		}
+	}
 	if row == nil {
 		return false
 	}
@@ -1288,7 +1311,18 @@ func (s *Session) VerifyProtocolReceipt(receipt map[string]any, proof any) bool 
 	if err != nil {
 		return false
 	}
-	return crypto.VerifyTuple([]any{ProtocolReceiptTag, receipt}, sig, pub)
+	if !crypto.VerifyTuple([]any{ProtocolReceiptTag, receipt}, sig, pub) {
+		return false
+	}
+	receiptSession, _ := receipt["session"].(string)
+	if receiptSession == "" || receiptSession != row.Data.Address {
+		return false
+	}
+	receiptAgent, _ := receipt["agent"].(string)
+	if row.Cert.Principal == nil || receiptAgent == "" || receiptAgent != *row.Cert.Principal {
+		return false
+	}
+	return true
 }
 
 // WithAckClaims coordinates shared/name mailbox message claims with signed lease records.

@@ -513,7 +513,25 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 				sessions, _ := bc.Identity.VisibleSessions(ctx)
 				latest := map[string]protocol.ReceiptRecord{}
 				for _, r := range rcps {
-					if _, seen := latest[r.Data.Session]; !seen {
+					cur, seen := latest[r.Data.Session]
+					if !seen {
+						latest[r.Data.Session] = r
+						continue
+					}
+					if r.Data.Sequence != cur.Data.Sequence {
+						if r.Data.Sequence > cur.Data.Sequence {
+							latest[r.Data.Session] = r
+						}
+						continue
+					}
+					if cur.Data.Status == "delivered" && r.Data.Status == "loaded" {
+						continue
+					}
+					if r.Data.Status == "delivered" && cur.Data.Status == "loaded" {
+						latest[r.Data.Session] = r
+						continue
+					}
+					if r.Data.At > cur.Data.At {
 						latest[r.Data.Session] = r
 					}
 				}

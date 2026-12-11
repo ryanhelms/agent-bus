@@ -5,8 +5,8 @@ description: Run Agent Bus on embedded or shared TLS NATS JetStream with scoped 
 status: stable
 tags: [nats, jetstream, backbone, grants, extensions, v2.3]
 generated:
-  by: antigravity/2.8.1
-  at: "2026-12-11T07:56:00Z"
+  by: antigravity/2.8.2
+  at: "2026-12-11T08:40:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 

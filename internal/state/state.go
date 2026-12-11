@@ -63,6 +63,7 @@ type Store interface {
 	GetRoom(ctx context.Context, name string) (map[string]any, error)
 	PutRoom(ctx context.Context, room map[string]any) error
 	MergeRoom(ctx context.Context, name string, patch map[string]any) (map[string]any, error)
+	DeleteRoom(ctx context.Context, name string) error
 	ListRooms(ctx context.Context, stateFilter ...string) ([]map[string]any, error)
 	TouchRoom(ctx context.Context, name string, isoTS ...string) error
 	LastActivity(ctx context.Context, name string) (string, error)
@@ -635,6 +636,19 @@ func (s *FileState) MergeRoom(ctx context.Context, name string, patch map[string
 		return nil, err
 	}
 	return merged, nil
+}
+
+func (s *FileState) DeleteRoom(_ context.Context, name string) error {
+	if err := validateSafeSegment("room name", name, RoomKeyRe); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := filepath.Join(s.root, "rooms", name+".json")
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func (s *FileState) ListRooms(ctx context.Context, stateFilter ...string) ([]map[string]any, error) {

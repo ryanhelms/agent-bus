@@ -424,12 +424,34 @@ func Open(ctx context.Context, opts OpenOptions) (*Context, error) {
 		if sess != nil {
 			ri = sessionReceiptIdentity{sess: sess}
 		}
+		activeRoutes := cfg.Routes()
+		beforeActivate := func(pCtx context.Context, prev, next *protocol.ActivationRecord, staged map[string]any) error {
+			names := make([]string, 0, len(ads))
+			for name := range ads {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			for _, name := range names {
+				na, ok := ads[name].(*adapters.NatsAdapter)
+				if !ok || na == nil {
+					continue
+				}
+				if !isNatsAdapterActiveForBarrier(name, activeRoutes, prev, next) {
+					continue
+				}
+				if _, bErr := na.ProtocolBarrier(pCtx, prev, next, staged); bErr != nil {
+					return bErr
+				}
+			}
+			return nil
+		}
 		protoReg, err = protocol.OpenRegistry(protocol.RegistryOptions{
-			Root:        root,
-			ProtoConfig: protoCfg,
-			Env:         env,
-			Pool:        pool,
-			Identity:    ri,
+			Root:           root,
+			ProtoConfig:    protoCfg,
+			Env:            env,
+			Pool:           pool,
+			Identity:       ri,
+			BeforeActivate: beforeActivate,
 		})
 		if err != nil {
 			cleanupPartial(dir)
@@ -755,6 +777,22 @@ func envFromOS() map[string]string {
 		}
 	}
 	return out
+}
+
+func isNatsAdapterActiveForBarrier(name string, cfgRoutes []string, prev, next *protocol.ActivationRecord) bool {
+	if len(cfgRoutes) == 0 {
+		return true
+	}
+	if slices.Contains(cfgRoutes, name) {
+		return true
+	}
+	if prev != nil && prev.Bundle != nil && slices.Contains(prev.Bundle.Routes, name) {
+		return true
+	}
+	if next != nil && next.Bundle != nil && slices.Contains(next.Bundle.Routes, name) {
+		return true
+	}
+	return false
 }
 
 type sessionReceiptIdentity struct {

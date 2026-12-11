@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ryanhelms/agent-bus/internal/canonical"
 )
@@ -116,5 +117,195 @@ func TestGoldenSecretsVectors(t *testing.T) {
 	cyclicClean := reg.RedactDeep(cyclic).(map[string]any)
 	if cyclicClean["self"] != "[circular]" {
 		t.Fatalf("expected [circular] sentinel, got %v", cyclicClean["self"])
+	}
+}
+
+type customFSM string
+
+type nestedDetail struct {
+	Note         string `json:"note"`
+	SharedSecret string `json:"shared_secret"`
+	Count        int    `json:"count"`
+}
+
+type sampleSupervisorState struct {
+	Name         string            `json:"name"`
+	FSMState     customFSM         `json:"fsm_state"`
+	LastError    string            `json:"last_error"`
+	RecentStderr []string          `json:"recent_stderr"`
+	Health       map[string]any    `json:"health"`
+	Meta         map[string]string `json:"meta"`
+	Credentials  string
+	KeyMaterial  string         `json:"private_key"`
+	PrivateKey   string         // matches SecretFields case-insensitively (privateKey)
+	Plaintext    any            `json:"plaintext"`
+	Bundle       []byte         `json:"bundle"`
+	SessionKey   int            `json:"session_key"`
+	EmptySecret  string         `json:"derived_key,omitempty"`
+	Nested       *nestedDetail  `json:"nested"`
+	UpdatedAt    time.Time      `json:"updated_at"`
+	unexported   string
+}
+
+type cyclicStruct struct {
+	Label   string
+	Next    *cyclicStruct
+	SelfAny any
+}
+
+func TestRedactDeepStructTraversalAndCycles(t *testing.T) {
+	reg := NewRegistry()
+	customSec := "custom-runtime-secret-xyz987654"
+	reg.RegisterSecret(customSec)
+	ghTok := "ghp" + "_" + "0123456789abcdef0123456789abcdef0123"
+	credKey := "cred" + "entials"
+	privKey := "private" + "_key"
+	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+
+	orig := sampleSupervisorState{
+		Name:         "demo-bridge",
+		FSMState:     customFSM("ready"),
+		LastError:    "auth failed with " + ghTok + " and " + customSec,
+		RecentStderr: []string{"ok line", "leaked " + customSec},
+		Health: map[string]any{
+			"ok":     true,
+			credKey:  "raw-health-creds",
+			"detail": "token=" + ghTok,
+			"nested_map": map[string]any{
+				privKey: "raw-nested-key",
+				"msg":   "saw " + customSec,
+			},
+		},
+		Meta: map[string]string{
+			"safe":  "hello",
+			credKey: "raw-meta-creds",
+			"note":  "val " + customSec,
+		},
+		Credentials: "raw-struct-creds",
+		KeyMaterial: "raw-key-material",
+		PrivateKey:  "raw-camel-key",
+		Plaintext:   map[string]any{"a": "b"},
+		Bundle:      []byte("raw-bundle-bytes"),
+		SessionKey:  42,
+		EmptySecret: "",
+		Nested: &nestedDetail{
+			Note:         "nested " + ghTok,
+			SharedSecret: "raw-shared",
+			Count:        7,
+		},
+		UpdatedAt:  now,
+		unexported: "internal-unexported",
+	}
+
+	// 1. Struct passed by value preserves concrete type and redacts all secrets without mutating input.
+	redactedAny := reg.RedactDeep(orig)
+	got, ok := redactedAny.(sampleSupervisorState)
+	if !ok {
+		t.Fatalf("expected sampleSupervisorState value, got %T", redactedAny)
+	}
+	if got.Name != "demo-bridge" || got.FSMState != customFSM("ready") || !got.UpdatedAt.Equal(now) {
+		t.Fatalf("clean fields altered: %+v", got)
+	}
+	if strings.Contains(got.LastError, ghTok) || strings.Contains(got.LastError, customSec) {
+		t.Fatalf("LastError was not scrubbed: %q", got.LastError)
+	}
+	if len(got.RecentStderr) != 2 || got.RecentStderr[0] != "ok line" || strings.Contains(got.RecentStderr[1], customSec) {
+		t.Fatalf("RecentStderr was not scrubbed: %+v", got.RecentStderr)
+	}
+	if got.Health["ok"] != true || got.Health["credentials"] != "[redacted]" {
+		t.Fatalf("Health top-level redaction failed: %+v", got.Health)
+	}
+	if detail, _ := got.Health["detail"].(string); strings.Contains(detail, ghTok) {
+		t.Fatalf("Health detail not scrubbed: %q", detail)
+	}
+	nestedMap, _ := got.Health["nested_map"].(map[string]any)
+	if nestedMap["private_key"] != "[redacted]" || strings.Contains(nestedMap["msg"].(string), customSec) {
+		t.Fatalf("Health nested_map not scrubbed: %+v", nestedMap)
+	}
+	if got.Meta["safe"] != "hello" || got.Meta["credentials"] != "[redacted]" || strings.Contains(got.Meta["note"], customSec) {
+		t.Fatalf("Meta map not scrubbed: %+v", got.Meta)
+	}
+	if got.Credentials != "[redacted]" || got.KeyMaterial != "[redacted]" || got.PrivateKey != "[redacted]" {
+		t.Fatalf("SecretFields struct strings not redacted: creds=%q key=%q pkey=%q", got.Credentials, got.KeyMaterial, got.PrivateKey)
+	}
+	if got.Plaintext != "[redacted]" {
+		t.Fatalf("SecretFields any field not redacted: %#v", got.Plaintext)
+	}
+	if len(got.Bundle) != 0 || got.SessionKey != 0 {
+		t.Fatalf("SecretFields non-string fields should be zeroed: bundle=%q sessionKey=%d", got.Bundle, got.SessionKey)
+	}
+	if got.EmptySecret != "" {
+		t.Fatalf("empty omitempty SecretField should stay empty, got %q", got.EmptySecret)
+	}
+	if got.Nested == nil || strings.Contains(got.Nested.Note, ghTok) || got.Nested.SharedSecret != "[redacted]" || got.Nested.Count != 7 {
+		t.Fatalf("Nested struct not redacted properly: %+v", got.Nested)
+	}
+	if orig.Credentials != "raw-struct-creds" || orig.Health["credentials"] != "raw-health-creds" {
+		t.Fatalf("RedactDeep mutated original struct")
+	}
+
+	// 2. Pointer to struct preserves *T type and redacts recursively.
+	ptrRedacted := reg.RedactDeep(&orig)
+	gotPtr, ok := ptrRedacted.(*sampleSupervisorState)
+	if !ok || gotPtr == nil {
+		t.Fatalf("expected *sampleSupervisorState, got %T", ptrRedacted)
+	}
+	if gotPtr == &orig {
+		t.Fatalf("expected deep copy pointer, got same pointer")
+	}
+	if gotPtr.Credentials != "[redacted]" || gotPtr.Health["credentials"] != "[redacted]" {
+		t.Fatalf("pointer struct not redacted: %+v", gotPtr)
+	}
+
+	// 3. Struct nested inside map[string]any (Control Bus response shape).
+	resp := map[string]any{"ok": true, "state": orig}
+	rawJSON, err := json.Marshal(reg.RedactDeep(resp))
+	if err != nil {
+		t.Fatalf("marshal redacted resp: %v", err)
+	}
+	s := string(rawJSON)
+	for _, leaked := range []string{ghTok, customSec, "raw-health-creds", "raw-struct-creds", "raw-key-material", "raw-camel-key", "raw-shared", "raw-nested-key"} {
+		if strings.Contains(s, leaked) {
+			t.Fatalf("redacted JSON leaked %q: %s", leaked, s)
+		}
+	}
+
+	// 4. Cyclic pointer-to-struct must terminate without panic.
+	cyc := &cyclicStruct{Label: "tok " + ghTok}
+	cyc.Next = cyc
+	cyc.SelfAny = cyc
+	cycClean, ok := reg.RedactDeep(cyc).(*cyclicStruct)
+	if !ok || cycClean == nil {
+		t.Fatalf("expected *cyclicStruct, got %T", reg.RedactDeep(cyc))
+	}
+	if strings.Contains(cycClean.Label, ghTok) {
+		t.Fatalf("cyclic struct Label not scrubbed: %q", cycClean.Label)
+	}
+	if cycClean.Next != nil {
+		t.Fatalf("expected cyclic Next pointer cleared to nil, got %+v", cycClean.Next)
+	}
+	if cycClean.SelfAny != "[circular]" {
+		t.Fatalf("expected cyclic SelfAny to be [circular], got %#v", cycClean.SelfAny)
+	}
+
+	// 5. Structured protocol-like Bundle struct field is preserved and scrubbed recursively (not zeroed to nil).
+	type protoBundle struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	type protoActivation struct {
+		Revision string       `json:"revision"`
+		Bundle   *protoBundle `json:"bundle"`
+	}
+	act := protoActivation{
+		Revision: "rev-1",
+		Bundle:   &protoBundle{ID: "team-v1", Title: "Rules with leak " + ghTok},
+	}
+	actRedacted, ok := reg.RedactDeep(act).(protoActivation)
+	if !ok || actRedacted.Bundle == nil {
+		t.Fatalf("expected structured Bundle pointer preserved, got %+v", actRedacted)
+	}
+	if actRedacted.Bundle.ID != "team-v1" || strings.Contains(actRedacted.Bundle.Title, ghTok) {
+		t.Fatalf("expected structured Bundle fields preserved and scrubbed, got %+v", actRedacted.Bundle)
 	}
 }
