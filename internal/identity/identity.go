@@ -142,9 +142,10 @@ type Session struct {
 	leaseTTLMS int64
 	now        func() int64
 
-	leaseMu sync.Mutex
-	mu      sync.RWMutex
-	rows    map[string]*DirRow // indexed by cert session id (hex) and address
+	leaseMu  sync.Mutex
+	mu       sync.RWMutex
+	rows     map[string]*DirRow // indexed by cert session id (hex) and address
+	rowsFull bool               // true once full Directory.List has been loaded into rows
 }
 
 type localDeviceKey struct {
@@ -311,9 +312,29 @@ func EnsureIdentity(ctx context.Context, opts EnsureOptions) (*Session, error) {
 }
 
 func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, defaultAddr, baseAlias, rename, join string, takeover, write, hasMetadata, clearMeta, hasPresence, hasViewingRoom bool) error {
-	existingRows, err := loadVerifiedRows(ctx, s.dir)
-	if err != nil {
-		return err
+	var existingRows map[string]*DirRow
+	usedFullScan := false
+	if !s.Standalone && rename == "" && join == "" && !takeover && policy.Name() == "separate" {
+		if rawSelf, rErr := s.dir.Read(ctx, "sessions."+s.ID); rErr == nil && rawSelf != nil {
+			if selfRow, vErr := parseAndVerifyDirRow(rawSelf); vErr == nil && selfRow != nil &&
+				selfRow.Data.ID == s.ID &&
+				selfRow.Data.Address != "" &&
+				!selfRow.Data.NeedsName &&
+				selfRow.Data.Policy == "separate" {
+				existingRows = map[string]*DirRow{
+					selfRow.Data.ID:      selfRow,
+					selfRow.Data.Address: selfRow,
+				}
+			}
+		}
+	}
+	if existingRows == nil {
+		var err error
+		existingRows, err = loadVerifiedRows(ctx, s.dir)
+		if err != nil {
+			return err
+		}
+		usedFullScan = true
 	}
 	now := s.now()
 	var activeData []SessionData
@@ -470,6 +491,7 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 	if !writable {
 		s.mu.Lock()
 		s.rows = existingRows
+		s.rowsFull = usedFullScan
 		s.mu.Unlock()
 		return nil
 	}
@@ -495,6 +517,7 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 	}
 	s.mu.Lock()
 	s.rows = existingRows
+	s.rowsFull = usedFullScan
 	s.mu.Unlock()
 	return nil
 }
@@ -575,7 +598,7 @@ func (s *Session) Refresh(ctx context.Context, write bool) error {
 		now := s.now()
 		var blockedErr error
 		var nextUntil int64
-		_, err := s.dir.Change(ctx, "sessions."+s.ID, func(cur map[string]any) (map[string]any, any, error) {
+		committed, err := s.dir.Change(ctx, "sessions."+s.ID, func(cur map[string]any) (map[string]any, any, error) {
 			if cur != nil {
 				var curRow DirRow
 				raw, _ := json.Marshal(cur)
@@ -622,12 +645,13 @@ func (s *Session) Refresh(ctx context.Context, write bool) error {
 				"endorsement": s.endorse,
 				"data":        data,
 			}})
-			return map[string]any{
+			row := map[string]any{
 				"cert":        s.cert,
 				"endorsement": s.endorse,
 				"data":        data,
 				"sig":         sig,
-			}, nil, nil
+			}
+			return row, row, nil
 		})
 		if err != nil {
 			return err
@@ -635,10 +659,26 @@ func (s *Session) Refresh(ctx context.Context, write bool) error {
 		if blockedErr != nil {
 			return blockedErr
 		}
+		var verifiedSelf *DirRow
+		if rawRow, ok := committed.(map[string]any); ok && rawRow != nil {
+			if v, vErr := parseAndVerifyDirRow(rawRow); vErr == nil {
+				verifiedSelf = v
+			}
+		}
 		s.mu.Lock()
 		s.LeaseUntil = nextUntil
 		s.Writable = true
+		if verifiedSelf != nil {
+			if s.rows == nil {
+				s.rows = map[string]*DirRow{}
+			}
+			s.rows[verifiedSelf.Data.ID] = verifiedSelf
+			if verifiedSelf.Data.Address != "" {
+				s.rows[verifiedSelf.Data.Address] = verifiedSelf
+			}
+		}
 		s.mu.Unlock()
+		return nil
 	}
 	reloaded, err := loadVerifiedRows(ctx, s.dir)
 	if err != nil {
@@ -646,6 +686,7 @@ func (s *Session) Refresh(ctx context.Context, write bool) error {
 	}
 	s.mu.Lock()
 	s.rows = reloaded
+	s.rowsFull = true
 	s.mu.Unlock()
 	return nil
 }
@@ -662,6 +703,17 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 		}
 		return &d
 	}
+	s.mu.RLock()
+	if row, ok := s.rows[target]; ok {
+		s.mu.RUnlock()
+		return copyRowData(row), nil
+	}
+	needFull := !s.rowsFull && s.dir != nil
+	s.mu.RUnlock()
+	if needFull {
+		_ = s.Refresh(context.Background(), false)
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -818,10 +870,19 @@ func (s *Session) VerifyEnvelope(env *envelope.Envelope) bool {
 	row := s.rows[env.SessionAuth.ID]
 	s.mu.RUnlock()
 	if row == nil && s.dir != nil {
-		if err := s.Refresh(context.Background(), false); err == nil {
-			s.mu.RLock()
-			row = s.rows[env.SessionAuth.ID]
-			s.mu.RUnlock()
+		if raw, err := s.dir.Read(context.Background(), "sessions."+env.SessionAuth.ID); err == nil && raw != nil {
+			if verified, vErr := parseAndVerifyDirRow(raw); vErr == nil && verified != nil {
+				s.mu.Lock()
+				if s.rows == nil {
+					s.rows = map[string]*DirRow{}
+				}
+				s.rows[verified.Data.ID] = verified
+				if verified.Data.Address != "" {
+					s.rows[verified.Data.Address] = verified
+				}
+				s.mu.Unlock()
+				row = verified
+			}
 		}
 	}
 	if row == nil {

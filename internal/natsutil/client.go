@@ -144,7 +144,7 @@ func OpenNats(ctx context.Context, cfg ClientConfig, env map[string]string) (*na
 	if len(servers) == 0 {
 		servers = []string{nats.DefaultURL}
 	}
-	timeout := 5 * time.Second
+	timeout := 10 * time.Second
 	if cfg.TimeoutMS > 0 {
 		timeout = time.Duration(cfg.TimeoutMS) * time.Millisecond
 	}
@@ -256,7 +256,7 @@ func OpenJetStream(ctx context.Context, cfg ClientConfig, env map[string]string)
 	if err != nil {
 		return nil, err
 	}
-	timeout := 5 * time.Second
+	timeout := 10 * time.Second
 	if cfg.TimeoutMS > 0 {
 		timeout = time.Duration(cfg.TimeoutMS) * time.Millisecond
 	}

@@ -264,3 +264,75 @@ func TestEnsureIdentity_SingleDirectoryListAndImmediateLookup(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureIdentity_SteadyStateRenewalHeartbeatAndVerifyAreO1WithoutFullListScan(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	_ = os.MkdirAll(work, 0o755)
+	dir := &countingDirectory{Directory: NewFileDirectory(filepath.Join(base, "dir"))}
+
+	// 1. Register two peers (alpha and beta) initially.
+	alpha, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "r-alpha"), CWD: work, Host: "claude", Session: "o1-alpha", Title: "Alpha", Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("initial alpha EnsureIdentity: %v", err)
+	}
+	beta, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "r-beta"), CWD: work, Host: "codex", Session: "o1-beta", Title: "Beta", Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("initial beta EnsureIdentity: %v", err)
+	}
+
+	// 2. Steady-state renewal of an already-registered non-standalone separate-policy session MUST use 0 Directory.List scans!
+	dir.listCalls = 0
+	alpha2, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "r-alpha"), CWD: work, Host: "claude", Session: "o1-alpha", Title: "Alpha", Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("steady-state alpha EnsureIdentity: %v", err)
+	}
+	if alpha2.Address != alpha.Address {
+		t.Fatalf("expected steady-state address %q, got %q", alpha.Address, alpha2.Address)
+	}
+	if dir.listCalls != 0 {
+		t.Fatalf("steady-state EnsureIdentity called Directory.List %d times, want 0 (O(1) self-row read)", dir.listCalls)
+	}
+
+	// 3. RenewLease / Refresh(ctx, true) heartbeat MUST also use 0 Directory.List scans!
+	if err := alpha2.RenewLease(ctx); err != nil {
+		t.Fatalf("RenewLease: %v", err)
+	}
+	if dir.listCalls != 0 {
+		t.Fatalf("RenewLease called Directory.List %d times, want 0", dir.listCalls)
+	}
+
+	// 4. VerifyEnvelope for a peer not yet in alpha2's local cache MUST fetch only that peer's single key (0 Directory.List scans)!
+	env, err := envelope.CreateEnvelope(envelope.CreateInput{
+		From: beta.Address, To: alpha2.Address, Marker: "PROGRESS", Subject: "o1-verify", Body: "hello",
+	})
+	if err != nil {
+		t.Fatalf("CreateEnvelope: %v", err)
+	}
+	signed, err := beta.SignEnvelope(env)
+	if err != nil {
+		t.Fatalf("SignEnvelope: %v", err)
+	}
+	if !alpha2.VerifyEnvelope(signed) {
+		t.Fatal("VerifyEnvelope failed for valid peer signature")
+	}
+	if dir.listCalls != 0 {
+		t.Fatalf("VerifyEnvelope called Directory.List %d times, want 0 (O(1) single-key Read)", dir.listCalls)
+	}
+
+	// 5. Alias Lookup for an uncached peer still lazily loads the directory once and resolves accurately!
+	foundBeta, err := alpha2.Lookup("beta")
+	if err != nil || foundBeta == nil || foundBeta.ID != beta.ID {
+		t.Fatalf("lazy Lookup(beta) failed: %+v err=%v", foundBeta, err)
+	}
+	if dir.listCalls != 1 {
+		t.Fatalf("expected exactly 1 lazy Directory.List for uncached alias lookup, got %d", dir.listCalls)
+	}
+}
