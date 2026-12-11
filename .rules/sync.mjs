@@ -7,7 +7,8 @@ import path from 'node:path';
 // Zero-dependency strict YAML frontmatter parser and serializer for rulebook.
 
 const VALID_MODES = ['always', 'glob', 'on-demand', 'manual'];
-const VALID_HARNESSES = ['claude', 'codex', 'antigravity'];
+const CORE_HARNESSES = ['claude', 'codex', 'antigravity'];
+const VALID_HARNESSES = ['claude', 'codex', 'antigravity', 'cursor', 'copilot', 'windsurf'];
 const ALLOWED_RULE_KEYS = new Set([
   'id',
   'description',
@@ -722,6 +723,9 @@ const LOCAL_CONFIG_FILE_NAME = 'local.json';
 const MANIFEST_FILE_NAME = '.manifest.json';
 const HUB_LOCK_FILE_NAME = 'hub-lock.json';
 const HUB_SUBDIR_NAME = 'hub';
+const POLICIES_SUBDIR_NAME = 'policies';
+const BACKUPS_SUBDIR_NAME = '.backups';
+const LAST_NOTICE_FILE_NAME = '.last-notice.json';
 const CONFIG_VERSION = 3;
 const HUB_LOCK_VERSION = 2;
 
@@ -754,10 +758,20 @@ const DEFAULT_CONFIG = Object.freeze({
   hubs: [],
 });
 
+const DEFAULT_AUTO_INIT = Object.freeze({
+  enabled: true,
+  global: true,
+  project: true,
+  autoAbsorb: true,
+  excludePaths: [],
+  allowedOrgs: [],
+});
+
 const DEFAULT_GLOBAL_CONFIG = Object.freeze({
   version: CONFIG_VERSION,
   initialized: false,
   defaultHarnesses: ['claude', 'codex', 'antigravity'],
+  autoInit: DEFAULT_AUTO_INIT,
   global: {
     installed: false,
     harnesses: ['claude', 'codex', 'antigravity'],
@@ -863,6 +877,18 @@ function hubLockPath(repoRoot) {
   return path.join(rulesDir(repoRoot), HUB_LOCK_FILE_NAME);
 }
 
+function policiesDir(repoRoot) {
+  return path.join(rulesDir(repoRoot), POLICIES_SUBDIR_NAME);
+}
+
+function backupsDir(repoRoot) {
+  return path.join(rulesDir(repoRoot), BACKUPS_SUBDIR_NAME);
+}
+
+function lastNoticePath(repoRoot) {
+  return path.join(rulesDir(repoRoot), LAST_NOTICE_FILE_NAME);
+}
+
 function isInitialized(repoRoot) {
   return fs.existsSync(configPath(repoRoot));
 }
@@ -894,14 +920,96 @@ function globalCacheDir(env = process.env) {
   return path.join(resolveGlobalHome(env), 'cache');
 }
 
+function globalPoliciesDir(env = process.env) {
+  return path.join(resolveGlobalHome(env), POLICIES_SUBDIR_NAME);
+}
+
+function globalBackupsDir(env = process.env) {
+  return path.join(resolveGlobalHome(env), 'backups');
+}
+
+function globalLastNoticePath(env = process.env) {
+  return path.join(resolveGlobalHome(env), 'last-notice.json');
+}
+
 function resolveHarnessHomes(env = process.env) {
-  const home = os.homedir();
+  const home = path.resolve(env.HOME || env.USERPROFILE || os.homedir());
+  let spiHarnesses = null;
+  const expandTildeLocal = (v) => {
+    if (typeof v !== 'string') return v;
+    if (v === '~') return home;
+    if (v.startsWith('~/') || v.startsWith('~\\')) return path.join(home, v.slice(2));
+    return v;
+  };
+  try {
+    const bindEnv = env.HARNESS_SPI_BIND_HARNESS_DISCOVERY_V1
+      ? String(env.HARNESS_SPI_BIND_HARNESS_DISCOVERY_V1).trim()
+      : null;
+    if (bindEnv !== 'builtin' && bindEnv !== 'disabled') {
+      const spiHome = env.HARNESS_SPI_HOME
+        ? path.resolve(env.HARNESS_SPI_HOME)
+        : env.XDG_CONFIG_HOME
+          ? path.join(path.resolve(env.XDG_CONFIG_HOME), 'harness-spi')
+          : path.join(home, '.config', 'harness-spi');
+      const userBindingsFile = path.join(spiHome, 'bindings.json');
+      const userBindings = fs.existsSync(userBindingsFile)
+        ? JSON.parse(fs.readFileSync(userBindingsFile, 'utf8'))
+        : null;
+      const userPin = userBindings?.contracts?.['harness-discovery@1']?.provider || null;
+      const disabled = new Set(userBindings?.contracts?.['harness-discovery@1']?.disabled || []);
+      const provDir = path.join(spiHome, 'contracts', 'harness-discovery@1', 'providers');
+      if (userPin !== 'builtin' && userPin !== 'disabled' && fs.existsSync(provDir)) {
+        const candidates = [];
+        for (const ent of fs.readdirSync(provDir, { withFileTypes: true })) {
+          if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+          const desc = JSON.parse(fs.readFileSync(path.join(provDir, ent.name), 'utf8'));
+          if (!desc || desc.enabled === false || !desc.id || desc.contract !== 'harness-discovery@1') continue;
+          if (disabled.has(desc.id)) continue;
+          candidates.push(desc);
+        }
+        candidates.sort((a, b) => Number(b.priority ?? 100) - Number(a.priority ?? 100) || a.id.localeCompare(b.id));
+        const chosen =
+          (bindEnv ? candidates.find((c) => c.id === bindEnv) : null) ||
+          (userPin ? candidates.find((c) => c.id === userPin) : null) ||
+          candidates[0] ||
+          null;
+        if (chosen) {
+          const stateCfg = chosen.transport === 'state' ? chosen.state : chosen.transports?.state;
+          const staticCfg = chosen.transport === 'static' ? chosen.static : chosen.transports?.static;
+          if (stateCfg?.registryFile) {
+            const rf = expandTildeLocal(stateCfg.registryFile);
+            if (fs.existsSync(rf)) {
+              const parsed = JSON.parse(fs.readFileSync(rf, 'utf8'));
+              if (parsed?.harnesses && typeof parsed.harnesses === 'object') spiHarnesses = parsed.harnesses;
+            }
+          }
+          if (!spiHarnesses && staticCfg) {
+            if (staticCfg['resolve-homes']?.homes) {
+              spiHarnesses = Object.fromEntries(
+                Object.entries(staticCfg['resolve-homes'].homes).map(([k, v]) => [k, { configDir: v }]),
+              );
+            } else if (staticCfg.detect?.harnesses) {
+              spiHarnesses = staticCfg.detect.harnesses;
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // fallback to standard defaults
+  }
+  const fromSpi = (id) => (spiHarnesses?.[id]?.configDir ? path.resolve(expandTildeLocal(spiHarnesses[id].configDir)) : null);
   return {
-    claude: env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : path.join(home, '.claude'),
-    codex: env.CODEX_HOME ? path.resolve(env.CODEX_HOME) : path.join(home, '.codex'),
+    claude: env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : fromSpi('claude') || path.join(home, '.claude'),
+    codex: env.CODEX_HOME ? path.resolve(env.CODEX_HOME) : fromSpi('codex') || path.join(home, '.codex'),
     antigravity: env.GEMINI_CONFIG_DIR
       ? path.resolve(env.GEMINI_CONFIG_DIR)
-      : path.join(home, '.gemini', 'config'),
+      : fromSpi('antigravity') || path.join(home, '.gemini', 'config'),
+    cursor: env.CURSOR_CONFIG_DIR ? path.resolve(env.CURSOR_CONFIG_DIR) : fromSpi('cursor') || path.join(home, '.cursor'),
+    copilot: env.COPILOT_CONFIG_DIR ? path.resolve(env.COPILOT_CONFIG_DIR) : fromSpi('copilot') || path.join(home, '.copilot'),
+    windsurf: env.WINDSURF_CONFIG_DIR
+      ? path.resolve(env.WINDSURF_CONFIG_DIR)
+      : fromSpi('windsurf') || path.join(home, '.codeium', 'windsurf'),
   };
 }
 
@@ -1042,15 +1150,17 @@ function saveProjectConfig(repoRoot, cfg) {
 
 function ensureRulesGitignore(repoRoot) {
   const giFile = path.join(rulesDir(repoRoot), '.gitignore');
+  const required = [LOCAL_CONFIG_FILE_NAME, `${BACKUPS_SUBDIR_NAME}/`, LAST_NOTICE_FILE_NAME];
   if (!fs.existsSync(giFile)) {
     fs.mkdirSync(path.dirname(giFile), { recursive: true });
-    fs.writeFileSync(giFile, `${LOCAL_CONFIG_FILE_NAME}\n`, 'utf8');
+    fs.writeFileSync(giFile, `${required.join('\n')}\n`, 'utf8');
     return true;
   }
   const existing = fs.readFileSync(giFile, 'utf8');
   const lines = existing.split(/\r?\n/).map((l) => l.trim());
-  if (!lines.includes(LOCAL_CONFIG_FILE_NAME)) {
-    const next = `${existing.trimEnd()}\n${LOCAL_CONFIG_FILE_NAME}\n`;
+  const missing = required.filter((entry) => !lines.includes(entry));
+  if (missing.length > 0) {
+    const next = `${existing.trimEnd()}\n${missing.join('\n')}\n`;
     fs.writeFileSync(giFile, next, 'utf8');
     return true;
   }
@@ -1092,11 +1202,26 @@ function normalizeGlobalConfig(raw = {}) {
   const globalSection = {
     ...DEFAULT_GLOBAL_CONFIG.global,
     ...cleanGlobal,
+    harnesses:
+      cleanGlobal.harnesses === 'auto'
+        ? 'auto'
+        : Array.isArray(cleanGlobal.harnesses)
+          ? cleanGlobal.harnesses.filter((h) => VALID_HARNESSES.includes(h))
+          : [...DEFAULT_GLOBAL_CONFIG.global.harnesses],
     budgets: {
       ...DEFAULT_BUDGETS,
       ...(rawGlobal.budgets && typeof rawGlobal.budgets === 'object' ? rawGlobal.budgets : {}),
     },
     hubs: normalizeHubSubscriptions(rawGlobal.hubs),
+  };
+  const rawAuto = raw.autoInit && typeof raw.autoInit === 'object' ? raw.autoInit : {};
+  const autoInit = {
+    enabled: rawAuto.enabled !== false,
+    global: rawAuto.global !== false,
+    project: rawAuto.project !== false,
+    autoAbsorb: rawAuto.autoAbsorb !== false,
+    excludePaths: Array.isArray(rawAuto.excludePaths) ? rawAuto.excludePaths.map(String) : [],
+    allowedOrgs: Array.isArray(rawAuto.allowedOrgs) ? rawAuto.allowedOrgs.map(String) : [],
   };
   return {
     version: raw.version ?? CONFIG_VERSION,
@@ -1106,6 +1231,7 @@ function normalizeGlobalConfig(raw = {}) {
     defaultHarnesses: Array.isArray(raw.defaultHarnesses)
       ? raw.defaultHarnesses.filter((h) => VALID_HARNESSES.includes(h))
       : [...DEFAULT_GLOBAL_CONFIG.defaultHarnesses],
+    autoInit,
     global: globalSection,
     hubs: raw.hubs && typeof raw.hubs === 'object' && !Array.isArray(raw.hubs) ? { ...raw.hubs } : {},
     defaultHub: raw.defaultHub ?? null,
@@ -1227,6 +1353,7 @@ function walkMarkdownFiles(baseDir, currentDir = baseDir, acc = []) {
     if (entry.name.startsWith('.')) continue;
     const full = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
+      if (currentDir === baseDir && entry.name === POLICIES_SUBDIR_NAME) continue;
       walkMarkdownFiles(baseDir, full, acc);
     } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
       if (currentDir === baseDir && entry.name.toLowerCase() === 'readme.md') continue;
@@ -1274,15 +1401,19 @@ function loadCanonicalRules(repoRoot) {
 }
 
 function readManifestAt(file) {
-  if (!fs.existsSync(file)) return { version: 1, files: [] };
+  if (!fs.existsSync(file)) return { version: 1, files: [], managedSettingsEntries: {} };
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     return {
       version: parsed.version ?? 1,
       files: Array.isArray(parsed.files) ? parsed.files.map(toPosix) : [],
+      managedSettingsEntries:
+        parsed.managedSettingsEntries && typeof parsed.managedSettingsEntries === 'object'
+          ? parsed.managedSettingsEntries
+          : {},
     };
   } catch {
-    return { version: 1, files: [] };
+    return { version: 1, files: [], managedSettingsEntries: {} };
   }
 }
 
@@ -1517,7 +1648,1153 @@ function migrateConfig({
 }
 
 
+// Pluggable 6-harness adapter registry (claude, codex, antigravity, cursor, copilot, windsurf).
+// Pure { fs, os, path } module so standalone embedded `.rules/sync.mjs` can bundle it cleanly.
+
+
+
+
+
+
+function toPosixPath(p) {
+  return String(p).split(path.sep).join('/');
+}
+
+function adapterTargetsHarness(rule, harness, enabledHarnesses) {
+  const list = rule.frontmatter.harnesses ?? enabledHarnesses;
+  return enabledHarnesses.includes(harness) && list.includes(harness);
+}
+
+function renderManagedOrGeneratedRoot(existingContent, inner, mode, sourceLabel, generatedBanner, renderManagedBlock) {
+  if (mode === 'managed-section') {
+    return renderManagedBlock(existingContent, inner, sourceLabel);
+  }
+  const lines = [generatedBanner(sourceLabel)];
+  if (inner) lines.push('', inner);
+  return `${lines.join('\n')}\n`;
+}
+
+const EXTRA_ADAPTER_IDS = ['cursor', 'copilot', 'windsurf'];
+
+// Compile project-scope projections for extra adapters (cursor, copilot, windsurf) cleanly alongside core 3.
+function compileExtraProjectAdapters({
+  root,
+  config,
+  enabled,
+  validRules,
+  alwaysRules,
+  projections,
+  ruleProjections,
+  generatedBanner,
+  renderManagedBlock,
+}) {
+  // 1. Cursor (.cursor/rules/rulebook-<slug>.mdc)
+  if (enabled.includes('cursor')) {
+    for (const rule of validRules) {
+      if (!adapterTargetsHarness(rule, 'cursor', enabled)) continue;
+      const mode = rule.frontmatter.mode;
+      const dest = `.cursor/rules/rulebook-${rule.slug}.mdc`;
+      const fmData = {
+        description: rule.frontmatter.description || `Canonical rule: ${rule.slug}`,
+      };
+      if (mode === 'always') {
+        fmData.alwaysApply = true;
+      } else if (mode === 'glob') {
+        fmData.globs = (rule.frontmatter.paths || []).join(', ');
+        fmData.alwaysApply = false;
+      } else {
+        fmData.alwaysApply = false;
+      }
+      const fm = serializeFrontmatter(fmData, {
+        keyOrder: ['description', 'globs', 'alwaysApply'],
+        alwaysQuoteKeys: new Set(['description', 'globs']),
+      });
+      projections.set(dest, {
+        content: `${fm}${generatedBanner(rule.sourcePath)}\n\n${rule.body}\n`,
+        sourcePath: rule.sourcePath,
+        harness: 'cursor',
+        mode,
+      });
+      ruleProjections.get(rule.relPath).push(dest);
+    }
+  }
+
+  // 2. GitHub Copilot (.github/copilot-instructions.md + .github/instructions/rulebook-<slug>.instructions.md)
+  if (enabled.includes('copilot')) {
+    const copilotAlways = alwaysRules.filter((r) => adapterTargetsHarness(r, 'copilot', enabled));
+    if (copilotAlways.length > 0) {
+      const inner = copilotAlways.map((r) => r.body).filter(Boolean).join('\n\n').trim();
+      const dest = '.github/copilot-instructions.md';
+      const abs = path.join(root, dest);
+      const existing = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null;
+      projections.set(dest, {
+        content: renderManagedOrGeneratedRoot(
+          existing,
+          inner,
+          config.agentsMdMode,
+          '.rules/',
+          generatedBanner,
+          renderManagedBlock,
+        ),
+        sourcePath: '.rules/',
+        harness: 'copilot',
+        mode: 'always',
+      });
+      for (const r of copilotAlways) ruleProjections.get(r.relPath).push(dest);
+    }
+
+    for (const rule of validRules) {
+      if (rule.frontmatter.mode !== 'glob' || !adapterTargetsHarness(rule, 'copilot', enabled)) continue;
+      const dest = `.github/instructions/rulebook-${rule.slug}.instructions.md`;
+      const fm = serializeFrontmatter(
+        {
+          applyTo: (rule.frontmatter.paths || []).join(','),
+          description: rule.frontmatter.description || `Apply to ${(rule.frontmatter.paths || []).join(', ')}`,
+        },
+        {
+          keyOrder: ['applyTo', 'description'],
+          alwaysQuoteKeys: new Set(['applyTo', 'description']),
+        },
+      );
+      projections.set(dest, {
+        content: `${fm}${generatedBanner(rule.sourcePath)}\n\n${rule.body}\n`,
+        sourcePath: rule.sourcePath,
+        harness: 'copilot',
+        mode: 'glob',
+      });
+      ruleProjections.get(rule.relPath).push(dest);
+    }
+  }
+
+  // 3. Windsurf (.windsurf/rules/rulebook-<slug>.md)
+  if (enabled.includes('windsurf')) {
+    for (const rule of validRules) {
+      if (!adapterTargetsHarness(rule, 'windsurf', enabled)) continue;
+      const mode = rule.frontmatter.mode;
+      const dest = `.windsurf/rules/rulebook-${rule.slug}.md`;
+      const fmData = {};
+      if (mode === 'always') {
+        fmData.trigger = 'always_on';
+      } else if (mode === 'glob') {
+        const converted = toAntigravityGlobs(rule.frontmatter.paths || []);
+        fmData.trigger = 'glob';
+        fmData.globs = converted.globsString;
+      } else if (mode === 'on-demand') {
+        fmData.trigger = 'model_decision';
+      } else {
+        fmData.trigger = 'manual';
+      }
+      if (rule.frontmatter.description) fmData.description = rule.frontmatter.description;
+      const fm = serializeFrontmatter(fmData, {
+        keyOrder: ['trigger', 'description', 'globs'],
+        alwaysQuoteKeys: new Set(['description', 'globs']),
+      });
+      projections.set(dest, {
+        content: `${fm}${generatedBanner(rule.sourcePath)}\n\n${rule.body}\n`,
+        sourcePath: rule.sourcePath,
+        harness: 'windsurf',
+        mode,
+      });
+      ruleProjections.get(rule.relPath).push(dest);
+    }
+  }
+}
+
+// Compile global-scope projections for extra adapters (cursor, copilot, windsurf).
+function compileExtraGlobalAdapters({
+  harnessHomes,
+  rulesRoot,
+  globalCfg,
+  enabled,
+  validRules,
+  alwaysRules,
+  projections,
+  ruleProjections,
+  generatedBanner,
+  renderManagedBlock,
+}) {
+  const rootMode = globalCfg.rootFileMode || 'managed-section';
+
+  // Cursor global rules (~/.cursor/rules/rulebook-<slug>.mdc)
+  if (enabled.includes('cursor') && harnessHomes.cursor) {
+    for (const rule of validRules) {
+      if (!adapterTargetsHarness(rule, 'cursor', enabled)) continue;
+      const mode = rule.frontmatter.mode;
+      const dest = path.join(harnessHomes.cursor, 'rules', `rulebook-${rule.slug}.mdc`);
+      const fmData = {
+        description: rule.frontmatter.description || `Global rule: ${rule.slug}`,
+        ...(mode === 'glob' ? { globs: (rule.frontmatter.paths || []).join(', ') } : {}),
+        alwaysApply: mode === 'always',
+      };
+      const fm = serializeFrontmatter(fmData, {
+        keyOrder: ['description', 'globs', 'alwaysApply'],
+        alwaysQuoteKeys: new Set(['description', 'globs']),
+      });
+      projections.set(dest, {
+        content: `${fm}${generatedBanner(rule.sourcePath)}\n\n${rule.body}\n`,
+        sourcePath: rule.sourcePath,
+        harness: 'cursor',
+        mode,
+        isRootManaged: false,
+      });
+      ruleProjections.get(rule.relPath).push(dest);
+    }
+  }
+
+  // Copilot global instructions (~/.copilot/copilot-instructions.md)
+  if (enabled.includes('copilot') && harnessHomes.copilot) {
+    const copilotAlways = alwaysRules.filter((r) => adapterTargetsHarness(r, 'copilot', enabled));
+    if (copilotAlways.length > 0) {
+      const inner = copilotAlways.map((r) => r.body).filter(Boolean).join('\n\n').trim();
+      const dest = path.join(harnessHomes.copilot, 'copilot-instructions.md');
+      const existing = fs.existsSync(dest) ? fs.readFileSync(dest, 'utf8') : null;
+      projections.set(dest, {
+        content: renderManagedOrGeneratedRoot(existing, inner, rootMode, rulesRoot, generatedBanner, renderManagedBlock),
+        sourcePath: rulesRoot,
+        harness: 'copilot',
+        mode: 'always',
+        isRootManaged: rootMode === 'managed-section',
+      });
+      for (const r of copilotAlways) ruleProjections.get(r.relPath).push(dest);
+    }
+  }
+
+  // Windsurf global rules (~/.codeium/windsurf/memories/global_rules.md)
+  if (enabled.includes('windsurf') && harnessHomes.windsurf) {
+    const wsAlways = alwaysRules.filter((r) => adapterTargetsHarness(r, 'windsurf', enabled));
+    if (wsAlways.length > 0) {
+      const inner = wsAlways.map((r) => r.body).filter(Boolean).join('\n\n').trim();
+      const dest = path.join(harnessHomes.windsurf, 'memories', 'global_rules.md');
+      const existing = fs.existsSync(dest) ? fs.readFileSync(dest, 'utf8') : null;
+      projections.set(dest, {
+        content: renderManagedOrGeneratedRoot(existing, inner, rootMode, rulesRoot, generatedBanner, renderManagedBlock),
+        sourcePath: rulesRoot,
+        harness: 'windsurf',
+        mode: 'always',
+        isRootManaged: rootMode === 'managed-section',
+      });
+      for (const r of wsAlways) ruleProjections.get(r.relPath).push(dest);
+    }
+  }
+}
+
+// Identify whether an absolute or relative path belongs to a native harness rule/instruction/policy surface.
+function classifyHarnessFile(filePath, { repoRoot = null, harnessHomes = null, env = process.env } = {}) {
+  const abs = path.resolve(filePath);
+  const posixAbs = toPosixPath(abs);
+
+  // Project-scope check
+  if (repoRoot) {
+    const absRepo = path.resolve(repoRoot);
+    if (abs.startsWith(absRepo + path.sep)) {
+      const rel = toPosixPath(path.relative(absRepo, abs));
+      if (rel === 'CLAUDE.md' || rel === '.claude/CLAUDE.md') return { scope: 'project', harness: 'claude', kind: 'instruction', rel };
+      if (rel.startsWith('.claude/rules/') && rel.endsWith('.md')) return { scope: 'project', harness: 'claude', kind: 'rule', rel };
+      if (rel === 'AGENTS.md' || rel === 'AGENTS.override.md') return { scope: 'project', harness: 'shared', kind: 'instruction', rel };
+      if (rel.startsWith('.codex/rules/') && rel.endsWith('.rules')) return { scope: 'project', harness: 'codex', kind: 'policy', rel };
+      if (rel === 'GEMINI.md' || rel === '.agents/AGENTS.md' || rel === '.agents/GEMINI.md') return { scope: 'project', harness: 'antigravity', kind: 'instruction', rel };
+      if (rel.startsWith('.agents/rules/') && rel.endsWith('.md')) return { scope: 'project', harness: 'antigravity', kind: 'rule', rel };
+      if (rel === '.cursorrules' || (rel.startsWith('.cursor/rules/') && rel.endsWith('.mdc'))) return { scope: 'project', harness: 'cursor', kind: rel === '.cursorrules' ? 'instruction' : 'rule', rel };
+      if (rel === '.github/copilot-instructions.md') return { scope: 'project', harness: 'copilot', kind: 'instruction', rel };
+      if (rel.startsWith('.github/instructions/') && rel.endsWith('.instructions.md')) return { scope: 'project', harness: 'copilot', kind: 'rule', rel };
+      if (rel === '.windsurfrules' || (rel.startsWith('.windsurf/rules/') && rel.endsWith('.md'))) return { scope: 'project', harness: 'windsurf', kind: rel === '.windsurfrules' ? 'instruction' : 'rule', rel };
+    }
+  }
+
+  // Global-scope check
+  const home = path.resolve(env.HOME || env.USERPROFILE || os.homedir());
+  const homes = harnessHomes || {
+    claude: path.resolve(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude')),
+    codex: path.resolve(env.CODEX_HOME || path.join(home, '.codex')),
+    antigravity: path.resolve(env.GEMINI_CONFIG_DIR || path.join(home, '.gemini', 'config')),
+    cursor: path.resolve(env.CURSOR_CONFIG_DIR || path.join(home, '.cursor')),
+    copilot: path.resolve(env.COPILOT_CONFIG_DIR || path.join(home, '.copilot')),
+    windsurf: path.resolve(env.WINDSURF_CONFIG_DIR || path.join(home, '.codeium', 'windsurf')),
+  };
+
+  const under = (base, relCheck) => {
+    const absBase = path.resolve(base);
+    if (!abs.startsWith(absBase + path.sep)) return null;
+    const rel = toPosixPath(path.relative(absBase, abs));
+    return relCheck(rel) ? rel : null;
+  };
+
+  let r;
+  if ((r = under(homes.claude, (rel) => rel === 'CLAUDE.md'))) return { scope: 'global', harness: 'claude', kind: 'instruction', rel: r };
+  if ((r = under(homes.claude, (rel) => rel.startsWith('rules/') && rel.endsWith('.md')))) return { scope: 'global', harness: 'claude', kind: 'rule', rel: r };
+  if ((r = under(homes.codex, (rel) => rel === 'AGENTS.md' || rel === 'AGENTS.override.md'))) return { scope: 'global', harness: 'codex', kind: 'instruction', rel: r };
+  if ((r = under(homes.codex, (rel) => rel.startsWith('rules/') && rel.endsWith('.rules')))) return { scope: 'global', harness: 'codex', kind: 'policy', rel: r };
+  if ((r = under(homes.antigravity, (rel) => rel === 'AGENTS.md' || rel === 'GEMINI.md'))) return { scope: 'global', harness: 'antigravity', kind: 'instruction', rel: r };
+  if ((r = under(homes.antigravity, (rel) => rel.startsWith('rules/') && rel.endsWith('.md')))) return { scope: 'global', harness: 'antigravity', kind: 'rule', rel: r };
+  if (posixAbs === toPosixPath(path.join(home, '.gemini', 'AGENTS.md')) || posixAbs === toPosixPath(path.join(home, '.gemini', 'GEMINI.md'))) {
+    return { scope: 'global', harness: 'antigravity', kind: 'instruction', rel: path.basename(abs) };
+  }
+  if ((r = under(homes.cursor, (rel) => rel.startsWith('rules/') && rel.endsWith('.mdc')))) return { scope: 'global', harness: 'cursor', kind: 'rule', rel: r };
+  if ((r = under(homes.copilot, (rel) => rel === 'copilot-instructions.md'))) return { scope: 'global', harness: 'copilot', kind: 'instruction', rel: r };
+  if ((r = under(homes.windsurf, (rel) => rel === 'memories/global_rules.md'))) return { scope: 'global', harness: 'windsurf', kind: 'instruction', rel: r };
+
+  return null;
+}
+
+
+// Canonical executable security Policies engine (.rules/policies/*.json & ~/.config/rulebook/policies/*.json).
+// Pure { fs, os, path } so standalone embedded `.rules/sync.mjs` can bundle it cleanly.
+// Compiles to Codex Starlark (.codex/rules/rulebook-*.rules), non-destructive Claude settings.json
+// permissions, and deterministic PreToolUse hook evaluation (Claude & Antigravity) with full parity.
+
+
+
+
+
+
+const POLICY_SCHEMA_VERSION = 1;
+const POLICY_GENERATED_PREFIX = '# Generated by rulebook from ';
+const DECISION_RANK = Object.freeze({ allow: 1, prompt: 2, deny: 3 });
+
+function normalizeDecision(raw) {
+  const s = String(raw || 'allow').trim().toLowerCase();
+  if (s === 'forbidden' || s === 'deny' || s === 'block') return 'deny';
+  if (s === 'prompt' || s === 'ask') return 'prompt';
+  if (s === 'allow') return 'allow';
+  return null;
+}
+
+function toCodexDecision(decision) {
+  if (decision === 'deny') return 'forbidden';
+  if (decision === 'prompt') return 'prompt';
+  return 'allow';
+}
+
+// --- Shell tokenization & compound command splitting (matches Codex execpolicy semantics) ---
+
+function tokenizeCommand(cmd) {
+  if (Array.isArray(cmd)) return cmd.map(String).filter((t) => t.length > 0);
+  const str = String(cmd || '').trim();
+  if (!str) return [];
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < str.length && ['"', '\\', '$', '`'].includes(str[i + 1])) {
+        escaped = true;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+function splitLinearShellString(rawCmd) {
+  const str = String(rawCmd || '').trim();
+  if (!str) return [];
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    const next = str[i + 1];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === '\\') escaped = true;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === '\\') {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      cur += ch;
+      quote = ch;
+      continue;
+    }
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '|') {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+// Split shell wrapper commands (`bash -lc "..."`, `zsh -c "..."`, `sh -c "..."`) and linear chains (`&&`, `||`, `;`, `|`).
+function splitCompoundShellCommands(cmdOrArgv, depth = 0) {
+  if (depth > 4) return [tokenizeCommand(cmdOrArgv)].filter((a) => a.length > 0);
+  if (Array.isArray(cmdOrArgv)) {
+    const argv = cmdOrArgv.map(String);
+    if (argv.length >= 3) {
+      const bin = path.basename(argv[0]);
+      if (['bash', 'sh', 'zsh', 'dash'].includes(bin) && /^-[a-z]*c[a-z]*$/.test(argv[1])) {
+        return splitCompoundShellCommands(argv[2], depth + 1);
+      }
+    }
+    return argv.length > 0 ? [argv] : [];
+  }
+  const chunks = splitLinearShellString(cmdOrArgv);
+  const out = [];
+  for (const chunk of chunks) {
+    const argv = tokenizeCommand(chunk);
+    if (argv.length === 0) continue;
+    const bin = path.basename(argv[0]);
+    if (argv.length >= 3 && ['bash', 'sh', 'zsh', 'dash'].includes(bin) && /^-[a-z]*c[a-z]*$/.test(argv[1])) {
+      out.push(...splitCompoundShellCommands(argv[2], depth + 1));
+    } else {
+      out.push(argv);
+    }
+  }
+  return out;
+}
+
+function matchPatternTokens(pattern, argv) {
+  if (!Array.isArray(pattern) || pattern.length === 0) return false;
+  if (!Array.isArray(argv) || argv.length < pattern.length) return false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const expected = pattern[i];
+    const actual = argv[i];
+    if (Array.isArray(expected)) {
+      if (!expected.includes(actual)) return false;
+    } else if (expected !== '*' && expected !== actual) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// --- Starlark (.codex/rules/*.rules) parser & compiler ---
+
+function tokenizeStarlark(input) {
+  const tokens = [];
+  const src = String(input || '').replace(/\r\n/g, '\n');
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < src.length && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '(' || ch === ')' || ch === '[' || ch === ']' || ch === ',' || ch === '=') {
+      tokens.push({ type: 'punct', value: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      let val = '';
+      while (i < src.length && src[i] !== quote) {
+        if (src[i] === '\\' && i + 1 < src.length) {
+          const esc = src[i + 1];
+          val += esc === 'n' ? '\n' : esc === 't' ? '\t' : esc;
+          i += 2;
+        } else {
+          val += src[i];
+          i += 1;
+        }
+      }
+      if (src[i] === quote) i += 1;
+      tokens.push({ type: 'string', value: val });
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let ident = '';
+      while (i < src.length && /[A-Za-z0-9_]/.test(src[i])) {
+        ident += src[i];
+        i += 1;
+      }
+      tokens.push({ type: 'ident', value: ident });
+      continue;
+    }
+    i += 1;
+  }
+  return tokens;
+}
+
+function parseStarlarkPolicy(rawText, sourceLabel = '<policy.rules>') {
+  const tokens = tokenizeStarlark(rawText);
+  let pos = 0;
+  const rules = [];
+  const errors = [];
+
+  const peek = () => tokens[pos] || null;
+  const next = () => tokens[pos++] || null;
+
+  const parseValue = () => {
+    const tok = peek();
+    if (!tok) return null;
+    if (tok.type === 'string') {
+      next();
+      return tok.value;
+    }
+    if (tok.type === 'ident') {
+      next();
+      if (tok.value === 'True') return true;
+      if (tok.value === 'False') return false;
+      if (tok.value === 'None') return null;
+      return tok.value;
+    }
+    if (tok.type === 'punct' && tok.value === '[') {
+      next();
+      const arr = [];
+      while (peek() && !(peek().type === 'punct' && peek().value === ']')) {
+        arr.push(parseValue());
+        if (peek()?.type === 'punct' && peek().value === ',') next();
+      }
+      if (peek()?.type === 'punct' && peek().value === ']') next();
+      return arr;
+    }
+    next();
+    return null;
+  };
+
+  while (pos < tokens.length) {
+    const tok = next();
+    if (tok.type !== 'ident' || !['prefix_rule', 'network_rule', 'host_executable'].includes(tok.value)) {
+      continue;
+    }
+    if (!(peek()?.type === 'punct' && peek().value === '(')) {
+      errors.push(`${sourceLabel}: expected "(" after ${tok.value}`);
+      continue;
+    }
+    next(); // '('
+    const kwargs = {};
+    while (peek() && !(peek().type === 'punct' && peek().value === ')')) {
+      const kTok = next();
+      if (kTok?.type === 'ident' && peek()?.type === 'punct' && peek().value === '=') {
+        next(); // '='
+        kwargs[kTok.value] = parseValue();
+      }
+      if (peek()?.type === 'punct' && peek().value === ',') next();
+    }
+    if (peek()?.type === 'punct' && peek().value === ')') next();
+
+    if (tok.value === 'prefix_rule') {
+      const decision = normalizeDecision(kwargs.decision ?? 'allow');
+      if (!decision) {
+        errors.push(`${sourceLabel}: invalid prefix_rule decision "${kwargs.decision}"`);
+        continue;
+      }
+      rules.push({
+        kind: 'command',
+        pattern: Array.isArray(kwargs.pattern) ? kwargs.pattern : [],
+        decision,
+        ...(kwargs.justification ? { justification: String(kwargs.justification) } : {}),
+        ...(Array.isArray(kwargs.match) && kwargs.match.length > 0 ? { match: kwargs.match.map(String) } : {}),
+        ...(Array.isArray(kwargs.not_match) && kwargs.not_match.length > 0
+          ? { not_match: kwargs.not_match.map(String) }
+          : {}),
+      });
+    } else if (tok.value === 'network_rule') {
+      const decision = normalizeDecision(kwargs.decision ?? 'prompt');
+      if (!decision) {
+        errors.push(`${sourceLabel}: invalid network_rule decision "${kwargs.decision}"`);
+        continue;
+      }
+      rules.push({
+        kind: 'network',
+        host: String(kwargs.host || ''),
+        protocol: String(kwargs.protocol || 'any'),
+        decision,
+        ...(kwargs.justification ? { justification: String(kwargs.justification) } : {}),
+      });
+    } else if (tok.value === 'host_executable') {
+      rules.push({
+        kind: 'host_executable',
+        name: String(kwargs.name || ''),
+        paths: Array.isArray(kwargs.paths) ? kwargs.paths.map(String) : [],
+      });
+    }
+  }
+
+  return { ok: errors.length === 0, rules, errors };
+}
+
+function starlarkLiteral(val) {
+  if (Array.isArray(val)) return `[${val.map(starlarkLiteral).join(', ')}]`;
+  return JSON.stringify(String(val));
+}
+
+function compileCodexStarlarkPolicy(policyDoc, sourceLabel) {
+  const lines = [
+    `${POLICY_GENERATED_PREFIX}${sourceLabel} — edit canonical policy JSON and run rulebook sync`,
+    '',
+  ];
+  for (const rule of policyDoc.rules || []) {
+    if (rule.kind === 'command') {
+      lines.push('prefix_rule(');
+      lines.push(`    pattern = ${starlarkLiteral(rule.pattern)},`);
+      lines.push(`    decision = ${starlarkLiteral(toCodexDecision(rule.decision))},`);
+      if (rule.justification) lines.push(`    justification = ${starlarkLiteral(rule.justification)},`);
+      if (Array.isArray(rule.match) && rule.match.length > 0) {
+        lines.push(`    match = ${starlarkLiteral(rule.match)},`);
+      }
+      if (Array.isArray(rule.not_match) && rule.not_match.length > 0) {
+        lines.push(`    not_match = ${starlarkLiteral(rule.not_match)},`);
+      }
+      lines.push(')', '');
+    } else if (rule.kind === 'network') {
+      lines.push('network_rule(');
+      lines.push(`    host = ${starlarkLiteral(rule.host)},`);
+      lines.push(`    protocol = ${starlarkLiteral(rule.protocol || 'any')},`);
+      lines.push(`    decision = ${starlarkLiteral(toCodexDecision(rule.decision))},`);
+      if (rule.justification) lines.push(`    justification = ${starlarkLiteral(rule.justification)},`);
+      lines.push(')', '');
+    } else if (rule.kind === 'host_executable') {
+      lines.push('host_executable(');
+      lines.push(`    name = ${starlarkLiteral(rule.name)},`);
+      lines.push(`    paths = ${starlarkLiteral(rule.paths || [])},`);
+      lines.push(')', '');
+    }
+  }
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
+// --- Validation (including load-time match/not_match verification!) ---
+
+function validatePolicyDocument(doc, sourceLabel = '<policy>') {
+  const errors = [];
+  const warnings = [];
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return { ok: false, errors: [`${sourceLabel}: policy must be a JSON object`], warnings };
+  }
+  if (doc.version !== undefined && doc.version !== POLICY_SCHEMA_VERSION) {
+    errors.push(`${sourceLabel}: unsupported policy version "${doc.version}" (expected ${POLICY_SCHEMA_VERSION})`);
+  }
+  if (!doc.id || typeof doc.id !== 'string' || !/^[a-z0-9][a-z0-9._-]*$/.test(doc.id)) {
+    errors.push(`${sourceLabel}: "id" must be lowercase alphanumeric/hyphen/underscore/dot`);
+  }
+  if (doc.locked !== undefined && typeof doc.locked !== 'boolean') {
+    errors.push(`${sourceLabel}: "locked" must be a boolean`);
+  }
+  if (doc.harnesses !== undefined) {
+    if (!Array.isArray(doc.harnesses) || doc.harnesses.length === 0) {
+      errors.push(`${sourceLabel}: "harnesses" must be a non-empty array`);
+    } else {
+      for (const h of doc.harnesses) {
+        if (!VALID_HARNESSES.includes(h)) {
+          errors.push(`${sourceLabel}: unsupported harness "${h}"`);
+        }
+      }
+    }
+  }
+  if (!Array.isArray(doc.rules) || doc.rules.length === 0) {
+    errors.push(`${sourceLabel}: "rules" must be a non-empty array`);
+    return { ok: false, errors, warnings };
+  }
+
+  for (let i = 0; i < doc.rules.length; i += 1) {
+    const r = doc.rules[i];
+    const label = `${sourceLabel}#rules[${i}]`;
+    if (!r || typeof r !== 'object') {
+      errors.push(`${label}: rule must be an object`);
+      continue;
+    }
+    if (r.kind === 'command') {
+      if (!Array.isArray(r.pattern) || r.pattern.length === 0) {
+        errors.push(`${label}: command rule requires non-empty "pattern" array`);
+        continue;
+      }
+      for (const seg of r.pattern) {
+        if (typeof seg === 'string') {
+          if (!seg.trim()) errors.push(`${label}: empty string token in "pattern"`);
+        } else if (Array.isArray(seg)) {
+          if (seg.length === 0 || seg.some((s) => typeof s !== 'string' || !s.trim())) {
+            errors.push(`${label}: alternation in "pattern" must be a non-empty string[]`);
+          }
+        } else {
+          errors.push(`${label}: pattern elements must be string or string[]`);
+        }
+      }
+      const dec = normalizeDecision(r.decision);
+      if (!dec) errors.push(`${label}: invalid decision "${r.decision}" (allow | prompt | deny)`);
+
+      // Validate match[] and not_match[] assertions deterministically (mirrors Codex load-time checks)
+      for (const sample of r.match || []) {
+        const subCmds = splitCompoundShellCommands(sample);
+        if (!subCmds.some((argv) => matchPatternTokens(r.pattern, argv))) {
+          errors.push(`${label}: match test case "${sample}" did not match pattern ${JSON.stringify(r.pattern)}`);
+        }
+      }
+      for (const sample of r.not_match || []) {
+        const subCmds = splitCompoundShellCommands(sample);
+        if (subCmds.some((argv) => matchPatternTokens(r.pattern, argv))) {
+          errors.push(`${label}: not_match test case "${sample}" unexpectedly matched pattern ${JSON.stringify(r.pattern)}`);
+        }
+      }
+    } else if (r.kind === 'network') {
+      if (typeof r.host !== 'string' || !r.host.trim()) {
+        errors.push(`${label}: network rule requires non-empty "host"`);
+      }
+      const dec = normalizeDecision(r.decision);
+      if (!dec) errors.push(`${label}: invalid network decision "${r.decision}"`);
+    } else if (r.kind === 'host_executable') {
+      if (typeof r.name !== 'string' || !r.name.trim()) {
+        errors.push(`${label}: host_executable rule requires non-empty "name"`);
+      }
+      if (!Array.isArray(r.paths) || r.paths.length === 0) {
+        errors.push(`${label}: host_executable rule requires non-empty "paths" array`);
+      }
+    } else {
+      errors.push(`${label}: unknown rule kind "${r.kind}" (expected command | network | host_executable)`);
+    }
+  }
+
+  return { ok: errors.length === 0, errors, warnings };
+}
+
+// --- Runtime Policy Evaluator (strictest decision wins across compound subcommands) ---
+
+function evaluateCommandAgainstPolicies(cmdOrArgv, policies = []) {
+  const subcommands = splitCompoundShellCommands(cmdOrArgv);
+  let decision = null;
+  const matched = [];
+
+  for (const argv of subcommands) {
+    for (const pol of policies) {
+      for (const rule of pol.rules || []) {
+        if (rule.kind !== 'command') continue;
+        if (!matchPatternTokens(rule.pattern, argv)) continue;
+        const ruleDec = normalizeDecision(rule.decision) || 'allow';
+        matched.push({
+          policyId: pol.id,
+          sourcePath: pol.sourcePath || null,
+          decision: ruleDec,
+          pattern: rule.pattern,
+          justification: rule.justification || '',
+          subcommand: argv.join(' '),
+        });
+        if (!decision || DECISION_RANK[ruleDec] > DECISION_RANK[decision]) {
+          decision = ruleDec;
+        }
+      }
+    }
+  }
+
+  return {
+    matched: matched.length > 0,
+    decision: decision || 'default',
+    subcommands,
+    matches: matched,
+  };
+}
+
+function hostMatches(patternHost, actualHost) {
+  const pat = String(patternHost || '').trim().toLowerCase();
+  const act = String(actualHost || '').trim().toLowerCase();
+  if (!pat || !act) return false;
+  if (pat === '*') return true;
+  if (pat.startsWith('*.')) {
+    const suffix = pat.slice(1); // ".example.com"
+    return act.endsWith(suffix) && act.length > suffix.length;
+  }
+  return pat === act;
+}
+
+function evaluateNetworkAgainstPolicies(urlOrHost, policies = []) {
+  let host = String(urlOrHost || '').trim();
+  let protocol = 'any';
+  try {
+    if (/^[a-z]+:\/\//i.test(host)) {
+      const u = new URL(host);
+      host = u.hostname;
+      protocol = u.protocol.replace(/:$/, '').toLowerCase();
+    }
+  } catch {
+    // treat as raw hostname
+  }
+
+  let decision = null;
+  const matched = [];
+  for (const pol of policies) {
+    for (const rule of pol.rules || []) {
+      if (rule.kind !== 'network') continue;
+      const protoOk = !rule.protocol || rule.protocol === 'any' || rule.protocol.toLowerCase() === protocol;
+      if (!protoOk || !hostMatches(rule.host, host)) continue;
+      const ruleDec = normalizeDecision(rule.decision) || 'prompt';
+      matched.push({
+        policyId: pol.id,
+        sourcePath: pol.sourcePath || null,
+        decision: ruleDec,
+        host: rule.host,
+        protocol: rule.protocol || 'any',
+        justification: rule.justification || '',
+      });
+      if (!decision || DECISION_RANK[ruleDec] > DECISION_RANK[decision]) {
+        decision = ruleDec;
+      }
+    }
+  }
+  return {
+    matched: matched.length > 0,
+    decision: decision || 'default',
+    host,
+    protocol,
+    matches: matched,
+  };
+}
+
+// --- Claude Code settings.json non-destructive permission merger ---
+
+function expandCommandPatternPrefixes(pattern, limit = 16) {
+  let combos = [[]];
+  for (const seg of pattern) {
+    if (seg === '*') break;
+    const choices = Array.isArray(seg) ? seg : [seg];
+    const next = [];
+    for (const prefix of combos) {
+      for (const c of choices) {
+        next.push([...prefix, c]);
+        if (next.length > limit) return [];
+      }
+    }
+    combos = next;
+  }
+  return combos.map((tokens) => `Bash(${tokens.join(' ')}*)`);
+}
+
+function computeClaudeSettingsPermissions(policies = []) {
+  const allow = new Set();
+  const ask = new Set();
+  const deny = new Set();
+
+  for (const pol of policies) {
+    if (Array.isArray(pol.harnesses) && !pol.harnesses.includes('claude')) continue;
+    for (const rule of pol.rules || []) {
+      if (rule.kind !== 'command') continue;
+      // If a rule has not_match exclusions and decision is allow, leave it solely to PreToolUse hook
+      // so static Claude prefix matching cannot accidentally over-allow excluded variants.
+      const dec = normalizeDecision(rule.decision);
+      if (dec === 'allow' && Array.isArray(rule.not_match) && rule.not_match.length > 0) continue;
+      const entries = expandCommandPatternPrefixes(rule.pattern);
+      for (const entry of entries) {
+        if (dec === 'deny') deny.add(entry);
+        else if (dec === 'prompt') ask.add(entry);
+        else if (dec === 'allow') allow.add(entry);
+      }
+    }
+  }
+
+  return {
+    allow: [...allow].sort(),
+    ask: [...ask].sort(),
+    deny: [...deny].sort(),
+  };
+}
+
+function mergeClaudeSettingsPermissions(existingRaw, desiredPerms, prevManagedPerms = {}) {
+  let settings = {};
+  if (existingRaw && existingRaw.trim()) {
+    try {
+      const parsed = JSON.parse(existingRaw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        settings = structuredClone(parsed);
+      }
+    } catch {
+      return { ok: false, error: 'Existing Claude settings.json is not valid JSON' };
+    }
+  }
+
+  const prev = {
+    allow: new Set(Array.isArray(prevManagedPerms?.allow) ? prevManagedPerms.allow : []),
+    ask: new Set(Array.isArray(prevManagedPerms?.ask) ? prevManagedPerms.ask : []),
+    deny: new Set(Array.isArray(prevManagedPerms?.deny) ? prevManagedPerms.deny : []),
+  };
+
+  const hasDesired = desiredPerms.allow.length > 0 || desiredPerms.ask.length > 0 || desiredPerms.deny.length > 0;
+  const hasPrev = prev.allow.size > 0 || prev.ask.size > 0 || prev.deny.size > 0;
+  if (!hasDesired && !hasPrev) {
+    return { ok: true, skipWrite: true, content: existingRaw || null, managedEntries: { allow: [], ask: [], deny: [] } };
+  }
+
+  if (!settings.permissions || typeof settings.permissions !== 'object') {
+    settings.permissions = {};
+  }
+
+  for (const bucket of ['allow', 'ask', 'deny']) {
+    const existingList = Array.isArray(settings.permissions[bucket]) ? settings.permissions[bucket] : [];
+    const userOwned = existingList.filter((item) => !prev[bucket].has(item));
+    const merged = [...userOwned];
+    for (const entry of desiredPerms[bucket]) {
+      if (!merged.includes(entry)) merged.push(entry);
+    }
+    if (merged.length > 0) {
+      settings.permissions[bucket] = merged;
+    } else {
+      delete settings.permissions[bucket];
+    }
+  }
+  if (Object.keys(settings.permissions).length === 0) {
+    delete settings.permissions;
+  }
+
+  return {
+    ok: true,
+    skipWrite: false,
+    content: `${JSON.stringify(settings, null, 2)}\n`,
+    managedEntries: desiredPerms,
+  };
+}
+
+// --- Loading & Planning Canonical Policies ---
+
+function walkPolicyJsonFiles(dir, acc = []) {
+  if (!dir || !fs.existsSync(dir)) return acc;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (ent.name.startsWith('.')) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkPolicyJsonFiles(full, acc);
+    else if (ent.isFile() && ent.name.endsWith('.json')) acc.push(full);
+  }
+  return acc;
+}
+
+function loadCanonicalPolicies({ scope = 'project', repoRoot = null, env = process.env } = {}) {
+  const isGlobal = scope === 'global';
+  const basePoliciesDir = isGlobal ? globalPoliciesDir(env) : policiesDir(repoRoot);
+  const baseHubDir = path.join(isGlobal ? globalRulesDir(env) : rulesDir(repoRoot), HUB_SUBDIR_NAME);
+  const files = [];
+
+  // 1. Hub-materialized policies (if any hub ships policies/*.json)
+  if (fs.existsSync(baseHubDir)) {
+    for (const ent of fs.readdirSync(baseHubDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!ent.isDirectory()) continue;
+      const hubPolDir = path.join(baseHubDir, ent.name, POLICIES_SUBDIR_NAME);
+      for (const f of walkPolicyJsonFiles(hubPolDir)) {
+        files.push({ file: f, fromHub: true, originHub: ent.name });
+      }
+    }
+  }
+
+  // 2. Local policies
+  for (const f of walkPolicyJsonFiles(basePoliciesDir)) {
+    files.push({ file: f, fromHub: false, originHub: null });
+  }
+
+  const policies = [];
+  const errors = [];
+  const warnings = [];
+  const byId = new Map();
+
+  for (const item of files) {
+    const sourcePath = isGlobal
+      ? item.file
+      : toPosix(path.relative(path.resolve(repoRoot), item.file));
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(item.file, 'utf8'));
+    } catch (err) {
+      errors.push(`${sourcePath}: failed to parse policy JSON: ${err.message}`);
+      continue;
+    }
+    const check = validatePolicyDocument(parsed, sourcePath);
+    errors.push(...check.errors);
+    warnings.push(...check.warnings);
+    if (!check.ok) continue;
+
+    const cleanDoc = {
+      version: POLICY_SCHEMA_VERSION,
+      id: parsed.id,
+      description: String(parsed.description || ''),
+      locked: parsed.locked === true,
+      harnesses: Array.isArray(parsed.harnesses) ? parsed.harnesses : [...VALID_HARNESSES],
+      rules: parsed.rules.map((r) =>
+        r.kind === 'command' || r.kind === 'network'
+          ? { ...r, decision: normalizeDecision(r.decision) }
+          : { ...r },
+      ),
+      fromHub: item.fromHub,
+      originHub: item.originHub,
+      sourcePath,
+      absPath: item.file,
+    };
+
+    if (byId.has(cleanDoc.id)) {
+      const prev = byId.get(cleanDoc.id);
+      if (prev.locked) {
+        errors.push(`locked_rule_override_attempt: policy "${cleanDoc.id}" (${sourcePath}) cannot override locked hub policy from "${prev.originHub}"`);
+        continue;
+      }
+    }
+    byId.set(cleanDoc.id, cleanDoc);
+  }
+
+  for (const pol of byId.values()) policies.push(pol);
+  policies.sort((a, b) => a.id.localeCompare(b.id));
+  return { ok: errors.length === 0, policies, errors, warnings };
+}
+
+function loadEffectivePolicies({ repoRoot = null, env = process.env } = {}) {
+  const globalRes = loadCanonicalPolicies({ scope: 'global', env });
+  const projectRes = repoRoot ? loadCanonicalPolicies({ scope: 'project', repoRoot, env }) : { policies: [], errors: [], warnings: [] };
+  return {
+    policies: [...globalRes.policies, ...projectRes.policies],
+    globalPolicies: globalRes.policies,
+    projectPolicies: projectRes.policies,
+    errors: [...globalRes.errors, ...projectRes.errors],
+    warnings: [...globalRes.warnings, ...projectRes.warnings],
+  };
+}
+
+function planPolicyProjections({
+  scope = 'project',
+  root = null,
+  harnessHomes = null,
+  enabled = [],
+  policies = [],
+  prevManagedSettings = {},
+}) {
+  const projections = new Map();
+  const errors = [];
+  const nextManagedSettings = {};
+
+  // 1. Codex Starlark .rules compilation
+  if (enabled.includes('codex')) {
+    const codexRulesBase = scope === 'global'
+      ? path.join(harnessHomes.codex, 'rules')
+      : '.codex/rules';
+    for (const pol of policies) {
+      if (Array.isArray(pol.harnesses) && !pol.harnesses.includes('codex')) continue;
+      const dest = scope === 'global'
+        ? path.join(codexRulesBase, `rulebook-${pol.id}.rules`)
+        : `${codexRulesBase}/rulebook-${pol.id}.rules`;
+      projections.set(dest, {
+        content: compileCodexStarlarkPolicy(pol, pol.sourcePath),
+        sourcePath: pol.sourcePath,
+        harness: 'codex',
+        mode: 'policy',
+        isRootManaged: false,
+      });
+    }
+  }
+
+  // 2. Claude Code non-destructive settings.json managed permissions
+  if (enabled.includes('claude')) {
+    const settingsDest = scope === 'global'
+      ? path.join(harnessHomes.claude, 'settings.json')
+      : '.claude/settings.json';
+    const absSettings = scope === 'global' ? settingsDest : path.join(root, settingsDest);
+    const desired = computeClaudeSettingsPermissions(policies);
+    const prevEntries = prevManagedSettings[settingsDest] || {};
+    const existingRaw = fs.existsSync(absSettings) ? fs.readFileSync(absSettings, 'utf8') : null;
+    const merged = mergeClaudeSettingsPermissions(existingRaw, desired, prevEntries);
+    if (!merged.ok) {
+      errors.push(`${settingsDest}: ${merged.error}`);
+    } else if (!merged.skipWrite) {
+      projections.set(settingsDest, {
+        content: merged.content,
+        sourcePath: scope === 'global' ? '~/.config/rulebook/policies/' : '.rules/policies/',
+        harness: 'claude',
+        mode: 'policy',
+        isRootManaged: true, // Always safe non-destructive JSON merge
+      });
+      nextManagedSettings[settingsDest] = merged.managedEntries;
+    }
+  }
+
+  return { projections, nextManagedSettings, errors };
+}
+
+function upsertPolicy({
+  scope = 'project',
+  repoRoot = null,
+  id,
+  description = '',
+  locked = false,
+  harnesses = null,
+  rules = [],
+  env = process.env,
+}) {
+  const dir = scope === 'global' ? globalPoliciesDir(env) : policiesDir(repoRoot);
+  const doc = {
+    version: POLICY_SCHEMA_VERSION,
+    id: String(id || '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-'),
+    description: String(description || ''),
+    locked: Boolean(locked),
+    ...(Array.isArray(harnesses) && harnesses.length > 0 ? { harnesses } : {}),
+    rules,
+  };
+  const check = validatePolicyDocument(doc, `${doc.id}.json`);
+  if (!check.ok) return { ok: false, errors: check.errors, warnings: check.warnings };
+
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${doc.id}.json`);
+  const existed = fs.existsSync(file);
+  fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+  return { ok: true, action: existed ? 'updated' : 'created', id: doc.id, file, policy: doc };
+}
+
+function removePolicy(id, { scope = 'project', repoRoot = null, env = process.env } = {}) {
+  const cleanId = String(id || '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  const dir = scope === 'global' ? globalPoliciesDir(env) : policiesDir(repoRoot);
+  const file = path.join(dir, `${cleanId}.json`);
+  if (!fs.existsSync(file)) return { ok: false, error: `Policy "${cleanId}" not found` };
+  fs.unlinkSync(file);
+  return { ok: true, id: cleanId, removed: file };
+}
+
+
 // Deterministic cross-harness projection compiler for rulebook.
+
+
 
 
 
@@ -1572,12 +2849,13 @@ function renderManagedBlock(existingContent, inner, sourceLabel) {
   return `${block}\n`;
 }
 
-function isRulebookOwned(relPath, content, manifestFiles, config) {
+function isRulebookOwned(relPath, content, manifestFiles, config, projectionEntry = null) {
   const posix = toPosix(relPath);
+  if (projectionEntry?.isRootManaged) return true;
   if (manifestFiles.has(posix)) return true;
-  if (content.includes(GENERATED_PREFIX)) return true;
+  if (content.includes(GENERATED_PREFIX) || content.includes(POLICY_GENERATED_PREFIX)) return true;
   if (posix === 'CLAUDE.md' && content.trim() === '@AGENTS.md') return true;
-  if (posix === 'AGENTS.md' && config.agentsMdMode === 'managed-section') return true;
+  if ((posix === 'AGENTS.md' || posix === '.github/copilot-instructions.md') && config.agentsMdMode === 'managed-section') return true;
   return false;
 }
 
@@ -2077,6 +3355,36 @@ function planProjections(repoRoot) {
     }
   }
 
+  // 4. Extra harness adapters (cursor, copilot, windsurf)
+  compileExtraProjectAdapters({
+    root,
+    config,
+    enabled,
+    validRules,
+    alwaysRules,
+    projections,
+    ruleProjections,
+    generatedBanner,
+    renderManagedBlock,
+  });
+
+  // 5. Canonical executable policies (.rules/policies/*.json & hub policies -> Codex .rules + Claude settings.json)
+  const prevManifest = readManifest(root);
+  const loadedPolicies = loadCanonicalPolicies({ scope: 'project', repoRoot: root });
+  errors.push(...loadedPolicies.errors);
+  warnings.push(...loadedPolicies.warnings);
+  const policyPlan = planPolicyProjections({
+    scope: 'project',
+    root,
+    enabled,
+    policies: loadedPolicies.policies,
+    prevManagedSettings: prevManifest.managedSettingsEntries || {},
+  });
+  errors.push(...policyPlan.errors);
+  for (const [dest, entry] of policyPlan.projections.entries()) {
+    projections.set(dest, entry);
+  }
+
   return {
     configExists,
     needsMigration,
@@ -2085,6 +3393,8 @@ function planProjections(repoRoot) {
     resolvedHubOrder: resolved.resolvedHubOrder,
     rules,
     validRules,
+    policies: loadedPolicies.policies,
+    managedSettingsEntries: policyPlan.nextManagedSettings,
     overrides: resolved.overrides,
     lockedViolations: resolved.lockedViolations,
     budgetByOrigin: resolved.budgetByOrigin,
@@ -2174,7 +3484,7 @@ function applySync(repoRoot, { check = false, force = false } = {}) {
       unchanged.push(rel);
       continue;
     }
-    if (!force && !isRulebookOwned(rel, existing, prevSet, plan.config)) {
+    if (!force && !isRulebookOwned(rel, existing, prevSet, plan.config, plan.projections.get(rel))) {
       conflicts.push(
         `${rel}: hand-authored file exists without rulebook ownership marker (run rulebook migrate first, or pass --force)`,
       );
@@ -2185,17 +3495,30 @@ function applySync(repoRoot, { check = false, force = false } = {}) {
 
   for (const oldRel of prevManifest.files) {
     if (desiredSet.has(oldRel)) continue;
+    if (oldRel === '.claude/settings.json') continue; // Never delete user's settings.json
     const abs = resolveInside(root, oldRel);
     if (!fs.existsSync(abs)) continue;
     const stat = fs.lstatSync(abs);
     if (stat.isSymbolicLink()) continue;
     const existing = fs.readFileSync(abs, 'utf8');
-    if (force || existing.includes(GENERATED_PREFIX) || (oldRel === 'CLAUDE.md' && existing.trim() === '@AGENTS.md')) {
+    if (
+      force ||
+      existing.includes(GENERATED_PREFIX) ||
+      existing.includes(POLICY_GENERATED_PREFIX) ||
+      (oldRel === 'CLAUDE.md' && existing.trim() === '@AGENTS.md')
+    ) {
       pruned.push(oldRel);
     }
   }
 
-  const nextManifestContent = `${JSON.stringify({ version: 1, files: desiredFiles }, null, 2)}\n`;
+  const nextManifestObj = {
+    version: 1,
+    files: desiredFiles,
+    ...(plan.managedSettingsEntries && Object.keys(plan.managedSettingsEntries).length > 0
+      ? { managedSettingsEntries: plan.managedSettingsEntries }
+      : {}),
+  };
+  const nextManifestContent = `${JSON.stringify(nextManifestObj, null, 2)}\n`;
   const manifestFile = manifestPath(root);
   const manifestChanged =
     !fs.existsSync(manifestFile) || fs.readFileSync(manifestFile, 'utf8') !== nextManifestContent;
@@ -2232,6 +3555,10 @@ function applySync(repoRoot, { check = false, force = false } = {}) {
           root,
           path.join(root, '.claude'),
           path.join(root, '.agents'),
+          path.join(root, '.codex'),
+          path.join(root, '.cursor'),
+          path.join(root, '.github'),
+          path.join(root, '.windsurf'),
         ]);
       }
     }
@@ -2256,7 +3583,7 @@ function applySync(repoRoot, { check = false, force = false } = {}) {
 
 // Build a self-contained zero-dependency `.rules/sync.mjs` script by bundling the core pure ESM files.
 function buildEmbeddedSyncScript(libDir) {
-  const files = ['frontmatter.mjs', 'globs.mjs', 'config.mjs', 'compiler.mjs'];
+  const files = ['frontmatter.mjs', 'globs.mjs', 'config.mjs', 'adapters.mjs', 'policy.mjs', 'compiler.mjs'];
   const header = [
     '#!/usr/bin/env node',
     '// Self-contained rulebook sync script (zero dependencies, Node 18+).',
