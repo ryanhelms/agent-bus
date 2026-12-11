@@ -197,6 +197,9 @@ func defaultServiceStatus(opts Options) (string, error) {
 }
 
 func defaultServiceControl(opts Options, action string) error {
+	if isIsolatedHomeEnv(opts.Env) {
+		return buserr.New("unavailable", "OS service control skipped under isolated HOME")
+	}
 	svc, err := kservice.New(&serviceProgram{opts: opts}, serviceConfig(opts))
 	if err != nil {
 		return err

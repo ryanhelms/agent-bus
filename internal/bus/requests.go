@@ -424,7 +424,7 @@ func WatchInbox(ctx context.Context, r *router.Router, opts WatchOptions) (int, 
 		var fresh []router.InboxItem
 		mu.Lock()
 		for _, it := range rcv.Messages {
-			if it.Envelope == nil {
+			if it.Envelope == nil || it.Held {
 				continue
 			}
 			if _, ok := seen[it.Envelope.ID]; ok {

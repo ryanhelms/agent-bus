@@ -1,11 +1,18 @@
 package service
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +23,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/bus"
 	"github.com/ryanhelms/agent-bus/internal/cli"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
+	"github.com/ryanhelms/agent-bus/internal/extensions"
 )
 
 func TestServiceEmbeddedTLSProvisionProfileAndInterop(t *testing.T) {
@@ -499,5 +507,196 @@ func TestRecordsListReadsSharedNATSKVWithoutConfiguredAgent(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0]["marker"] != "HANDOFF" {
 		t.Fatalf("expected 1 HANDOFF record from shared NATS KV records bucket without AGENT_BUS_AGENT, got %+v", rows)
+	}
+}
+
+func TestServiceAutoLoadsInstalledExtensionFromJetStreamOnRestart(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	ctx := context.Background()
+
+	// Build a standalone mock GitHub Release archive with a real JSON-RPC v1 Node extension.
+	workerSrc := []byte(`
+import readline from "node:readline";
+import fs from "node:fs";
+const idx = process.argv.indexOf("--marker-file");
+const markerFile = idx >= 0 ? process.argv[idx + 1] : "";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const s = line.trim();
+  if (!s) return;
+  const req = JSON.parse(s);
+  if (req.method === "initialize") {
+    if (markerFile) fs.writeFileSync(markerFile, JSON.stringify({ booted: true, ts: Date.now() }));
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocol_version: 1, capabilities: { replicate: true, rooms: true, tap: true } } }) + "\n");
+  } else if (req.method === "health") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\n");
+  } else if (req.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\n");
+    process.exit(0);
+  } else {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\n");
+  }
+});
+`)
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: "scripts/boot-ext.mjs", Mode: 0o644, Size: int64(len(workerSrc))})
+	_, _ = tw.Write(workerSrc)
+	_ = tw.Close()
+	_ = gz.Close()
+	tarBytes := tarBuf.Bytes()
+	tarSum := fmt.Sprintf("%x", sha256.Sum256(tarBytes))
+	epSum := fmt.Sprintf("%x", sha256.Sum256(workerSrc))
+
+	man := extensions.ExtensionManifest{
+		SchemaVersion:   1,
+		Name:            "boot-bridge",
+		Version:         "0.1.0",
+		ProtocolVersion: extensions.SubprocessProtocolVersion,
+		Repository:      "example/boot-ext",
+		ReleaseTag:      "v0.1.0",
+		Type:            "subprocess",
+		DefaultMode:     extensions.ModeTap,
+		Runtime: extensions.ExtensionRuntimeSpec{
+			Command:    "node",
+			MinVersion: "18.0.0",
+			Entrypoint: "scripts/boot-ext.mjs",
+			Args:       []string{"--marker-file", "${EXTENSION_DATA_DIR}/booted.json"},
+		},
+		Capabilities: extensions.Capabilities{Replicate: true, Rooms: true, Tap: true},
+		Artifact: extensions.ExtensionArtifactSpec{
+			Filename:         "boot-bridge-v0.1.0.tar.gz",
+			SHA256:           tarSum,
+			EntrypointSHA256: epSum,
+		},
+	}
+	manBytes, _ := json.Marshal(man)
+	manSum := fmt.Sprintf("%x", sha256.Sum256(manBytes))
+	csText := fmt.Sprintf("%s  boot-bridge-v0.1.0.tar.gz\n%s  extension.json\n", tarSum, manSum)
+
+	var ghSrv *httptest.Server
+	ghSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/example/boot-ext/releases/tags/v0.1.0":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.1.0",
+				"assets": []map[string]any{
+					{"name": "checksums.txt", "browser_download_url": ghSrv.URL + "/cs"},
+					{"name": "extension.json", "browser_download_url": ghSrv.URL + "/man"},
+					{"name": "boot-bridge-v0.1.0.tar.gz", "browser_download_url": ghSrv.URL + "/tar"},
+				},
+			})
+		case "/cs":
+			_, _ = w.Write([]byte(csText))
+		case "/man":
+			_, _ = w.Write(manBytes)
+		case "/tar":
+			_, _ = w.Write(tarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	// 1. Start persistent external NATS JetStream broker so state survives service restarts.
+	nsrv, err := natsserver.NewServer(&natsserver.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go nsrv.Start()
+	if !nsrv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("test nats not ready")
+	}
+	defer nsrv.Shutdown()
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(tmp, "root")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	cfgBytes, _ := json.MarshalIndent(map[string]any{
+		"root":   root,
+		"routes": []string{"nats"},
+		"adapters": map[string]any{
+			"nats": map[string]any{
+				"type":      "nats",
+				"servers":   []string{nsrv.ClientURL()},
+				"namespace": "autostart",
+				"provision": true,
+			},
+		},
+	}, "", "  ")
+	_ = os.WriteFile(filepath.Join(cfgDir, "config.json"), cfgBytes, 0o600)
+	env := map[string]string{
+		"HOME":                         home,
+		"XDG_CONFIG_HOME":              filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":               filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_ROOT":               root,
+		"AGENT_BUS_EXTENSION_API_BASE": ghSrv.URL,
+	}
+
+	// 2. Install extension via CLI into JetStream KV + Object Store, then shut down mock GitHub server!
+	var instOut, instErr bytes.Buffer
+	code := cli.Run(ctx, []string{"extension", "install", "example/boot-ext@v0.1.0", "--enable", "--json"}, cli.Runtime{
+		CWD: tmp, Env: env, Stdout: &instOut, Stderr: &instErr,
+	})
+	ghSrv.Close()
+	if code != cli.ExitOK {
+		t.Fatalf("extension install failed code=%d out=%s err=%s", code, instOut.String(), instErr.String())
+	}
+
+	// 3. Wipe ALL unpacked local package files & data dir before booting service!
+	_ = os.RemoveAll(filepath.Join(root, "state", "extensions", "packages"))
+	_ = os.RemoveAll(filepath.Join(root, "state", "extensions", "data"))
+
+	// 4. Boot service (with GitHub server closed!) -> MUST auto-hydrate from JetStream Object Store and start boot-bridge!
+	readyCh := make(chan map[string]any, 1)
+	svcCtx, svcCancel := context.WithCancel(ctx)
+	defer svcCancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(svcCtx, Options{
+			CWD:          tmp,
+			Env:          env,
+			Root:         root,
+			ExternalNATS: nsrv.ClientURL(),
+			Namespace:    "autostart",
+			OnReady:      func(desc map[string]any) { readyCh <- desc },
+		}, nil)
+	}()
+
+	select {
+	case d := <-readyCh:
+		loaded, _ := d["loaded_extensions"].([]any)
+		found := false
+		for _, x := range loaded {
+			if x == "boot-bridge" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected boot-bridge auto-loaded in service descriptor, got %+v", d)
+		}
+	case e := <-errCh:
+		t.Fatalf("service exited early: %v", e)
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for service auto-load ready")
+	}
+
+	markerFile := filepath.Join(extensions.PackageDataDir(filepath.Join(root, "state"), "boot-bridge"), "booted.json")
+	if _, err := os.Stat(markerFile); err != nil {
+		t.Fatalf("expected auto-loaded extension to initialize and write %s: %v", markerFile, err)
+	}
+	svcCancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("service stop error: %v", err)
 	}
 }

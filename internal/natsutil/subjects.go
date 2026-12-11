@@ -158,3 +158,23 @@ func MailboxBuckets(baseBucket, agent string) MailboxBucketNames {
 		Records: fmt.Sprintf("%s_RECORDS", baseBucket),
 	}
 }
+
+// ExtensionPackageBucketNames holds JetStream KV and Object Store bucket names
+// for persisted deployable extension packages.
+type ExtensionPackageBucketNames struct {
+	Registry string `json:"registry"`
+	Blobs    string `json:"blobs"`
+}
+
+// ExtensionPackageBuckets computes canonical JetStream KV and Object Store bucket names
+// (`ABEXT_REGISTRY_<ns>` and `ABEXT_BLOBS_<ns>`) for deployable extension packages.
+func ExtensionPackageBuckets(namespace string) (ExtensionPackageBucketNames, error) {
+	ns, err := ValidateNamespace(namespace)
+	if err != nil {
+		return ExtensionPackageBucketNames{}, err
+	}
+	return ExtensionPackageBucketNames{
+		Registry: "ABEXT_REGISTRY_" + ns,
+		Blobs:    "ABEXT_BLOBS_" + ns,
+	}, nil
+}

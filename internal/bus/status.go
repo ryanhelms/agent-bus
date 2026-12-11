@@ -66,11 +66,34 @@ func BackboneSummary(cfg *config.Config) map[string]any {
 	}).(map[string]any)
 }
 
-// ExtensionSummary returns configured extension metadata, checkpoints, pause flags, and DLQ counts.
+// ExtensionSummary returns configured and installed extension metadata, checkpoints, pause flags, and DLQ counts.
 func ExtensionSummary(ctx context.Context, cfg *config.Config, stateDir string, env map[string]string, nameFilter string) (map[string]any, error) {
+	return ExtensionSummaryWithPool(ctx, cfg, stateDir, env, nil, nameFilter)
+}
+
+// ExtensionSummaryWithPool merges static config extensions with persisted JetStream/filesystem installed packages.
+func ExtensionSummaryWithPool(ctx context.Context, cfg *config.Config, stateDir string, env map[string]string, pool *natsutil.ConnectionPool, nameFilter string) (map[string]any, error) {
 	extCfg, _ := cfg.Raw["extensions"].(map[string]any)
+	var installed []*extensions.InstalledExtensionRecord
+	storageBackend := ""
+	if pm, pmClose, pmErr := OpenPackageManager(ctx, cfg, env, pool); pmErr == nil && pm != nil {
+		storageBackend = pm.Store.Backend()
+		if recs, lErr := pm.Store.ListRecords(ctx); lErr == nil {
+			installed = recs
+		}
+		pmClose()
+	}
+
 	if nameFilter != "" {
-		if extCfg == nil || extCfg[nameFilter] == nil {
+		foundStatic := extCfg != nil && extCfg[nameFilter] != nil
+		foundInstalled := false
+		for _, r := range installed {
+			if r.Name == nameFilter {
+				foundInstalled = true
+				break
+			}
+		}
+		if !foundStatic && !foundInstalled {
 			return nil, buserr.New("not_found", "unknown extension "+nameFilter)
 		}
 	}
@@ -86,7 +109,7 @@ func ExtensionSummary(ctx context.Context, cfg *config.Config, stateDir string, 
 	sort.Strings(names)
 
 	admins := resolveRoomAdmins(cfg.Raw)
-	out := make(map[string]any, len(names))
+	out := make(map[string]any, len(names)+len(installed))
 	for _, n := range names {
 		rawCfg, _ := extCfg[n].(map[string]any)
 		ext, err := extensions.CreateExtension(n, rawCfg, extensions.FactoryDeps{
@@ -110,6 +133,41 @@ func ExtensionSummary(ctx context.Context, cfg *config.Config, stateDir string, 
 			"markers":      ext.MarkerFilters(),
 			"checkpoint":   cp,
 			"dlq_count":    len(dlq),
+		})
+	}
+	for _, rec := range installed {
+		if nameFilter != "" && rec.Name != nameFilter {
+			continue
+		}
+		if _, exists := out[rec.Name]; exists {
+			continue
+		}
+		cp, _ := store.GetCheckpoint(ctx, rec.Name)
+		paused, _ := store.IsPaused(ctx, rec.Name)
+		dlq, _ := store.ListDeadLetters(ctx, rec.Name, 0)
+		mode := rec.Mode
+		if mode == "" {
+			mode = rec.Manifest.DefaultMode
+		}
+		out[rec.Name] = secrets.RedactDeep(map[string]any{
+			"type":              rec.Manifest.Type,
+			"mode":              mode,
+			"enabled":           rec.Enabled,
+			"paused":            paused,
+			"capabilities":      rec.Manifest.Capabilities,
+			"rooms":             rec.Rooms,
+			"markers":           rec.Markers,
+			"checkpoint":        cp,
+			"dlq_count":         len(dlq),
+			"installed":         true,
+			"version":           rec.Version,
+			"repository":        rec.Repository,
+			"release_tag":       rec.ReleaseTag,
+			"storage":           storageBackend,
+			"tarball_sha256":    rec.TarballSHA256,
+			"entrypoint_sha256": rec.EntrypointSHA256,
+			"install_dir":       extensions.PackageInstallDir(stateDir, rec.Name, rec.Version, rec.TarballSHA256),
+			"data_dir":          extensions.PackageDataDir(stateDir, rec.Name),
 		})
 	}
 	return out, nil
@@ -242,7 +300,7 @@ func BuildStatus(ctx context.Context, bc *Context) (map[string]any, error) {
 		agentNames = []string{}
 	}
 
-	extSummary, _ := ExtensionSummary(ctx, bc.Config, filepath.Join(bc.Config.Root(), "state"), bc.Env, "")
+	extSummary, _ := ExtensionSummaryWithPool(ctx, bc.Config, filepath.Join(bc.Config.Root(), "state"), bc.Env, bc.Pool, "")
 
 	info := map[string]any{
 		"profile":       nullIfBlank(bc.Config.Profile),

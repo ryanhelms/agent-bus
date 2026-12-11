@@ -1,9 +1,9 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.12",
+  "version": "2.4.0",
   "headline": "Transport-only agent messaging on NATS JetStream",
-  "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
+  "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, deployable JetStream-persisted extension packages, signed human operator attribution, rooms, protocol barriers, and 77 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
   "marketplaceAlias": "ryanhelms",
   "repository": "https://github.com/ryanhelms/agent-bus",
@@ -33,7 +33,7 @@
     {
       "kind": "mcp",
       "name": "agent-bus",
-      "summary": "In-process stdio MCP server exposing 71 tools, 2 subscribable push resources (protocol/active, inbox/unread), and 4 URI templates."
+      "summary": "In-process stdio MCP server exposing 77 tools, 2 subscribable push resources (protocol/active, inbox/unread), and 4 URI templates."
     },
     {
       "kind": "skill",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.4.0",
+      "date": "2026-12-11",
+      "summary": "Add deployable GitHub Release extension packages (extension.json v1 + checksums.txt fail-closed verification) persisted in NATS JetStream KV (ABEXT_REGISTRY_<ns>) and Object Store (ABEXT_BLOBS_<ns>) with offline hydration and automatic startup in service and nats serve, 6 new CLI subcommands & MCP tools (77 total), macOS launchd runtime PATH resolution, isolated-HOME OS-service guard, and quiet-hours wakeup suppression in WatchInbox and MCP unread subscriptions."
+    },
     {
       "version": "2.3.12",
       "date": "2026-12-11",

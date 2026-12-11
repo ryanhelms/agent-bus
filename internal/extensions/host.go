@@ -1951,6 +1951,13 @@ func (h *ExtensionHost) entryByName(name string) *hostEntry {
 	return h.entries[name]
 }
 
+// Names returns a copy of all registered extension names in deterministic registration order.
+func (h *ExtensionHost) Names() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.entryOrder)
+}
+
 func (h *ExtensionHost) contextFor(entry *hostEntry) ExtensionContext {
 	bb := ""
 	if h.eventSource != nil {

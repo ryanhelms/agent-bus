@@ -567,16 +567,19 @@ func (c *Context) Threads(ctx context.Context) ([]map[string]any, error) {
 	return out, nil
 }
 
-// CreateExtensionHost wires an ExtensionHost over the configured NATS backbone and File/Memory ExtensionStore.
-func CreateExtensionHost(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, nameFilter string) (*extensions.ExtensionHost, error) {
-	extCfg, _ := cfg.Raw["extensions"].(map[string]any)
-	if nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
-		return nil, buserr.New("not_found", "unknown extension "+nameFilter)
+// FindNatsAdapterConfig locates the primary NATS adapter config in cfg.Raw["adapters"].
+func FindNatsAdapterConfig(cfg *config.Config) (string, natsutil.ClientConfig, bool) {
+	if cfg == nil {
+		return "", natsutil.ClientConfig{}, false
 	}
-	var src extensions.EventSource
 	adMap, _ := cfg.Raw["adapters"].(map[string]any)
-	for name, rawAd := range adMap {
-		m, _ := rawAd.(map[string]any)
+	var names []string
+	for k := range adMap {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		m, _ := adMap[name].(map[string]any)
 		if m == nil {
 			continue
 		}
@@ -585,19 +588,90 @@ func CreateExtensionHost(ctx context.Context, cfg *config.Config, env map[string
 			tp = name
 		}
 		if tp == "nats" {
-			cc := natsutil.ClientConfigFromMap(m)
-			src = extensions.NewNatsEventSource(extensions.NatsEventSourceOptions{
-				Name:     name,
-				Config:   cc,
-				Env:      env,
-				Agent:    cfg.Agent(),
-				Identity: sess,
-			})
-			break
+			return name, natsutil.ClientConfigFromMap(m), true
 		}
+	}
+	return "", natsutil.ClientConfig{}, false
+}
+
+// OpenPackageManager constructs a PackageManager backed by NATS JetStream KV + Object Store
+// (`ABEXT_REGISTRY_<ns>` / `ABEXT_BLOBS_<ns>`) when a NATS adapter is configured, or local
+// filesystem storage for standalone `routes: ["local"]`.
+func OpenPackageManager(ctx context.Context, cfg *config.Config, env map[string]string, pool *natsutil.ConnectionPool) (*extensions.PackageManager, func(), error) {
+	stateDir := filepath.Join(cfg.Root(), "state")
+	if _, cc, ok := FindNatsAdapterConfig(cfg); ok {
+		if pool != nil {
+			js, rel, err := pool.Acquire(ctx, cc, env)
+			if err != nil {
+				return nil, nil, err
+			}
+			st, err := extensions.NewNatsPackageStoreWithClient(js, cc.Namespace)
+			if err != nil {
+				rel()
+				return nil, nil, err
+			}
+			return &extensions.PackageManager{Store: st, StateDir: stateDir}, rel, nil
+		}
+		st, err := extensions.NewNatsPackageStore(ctx, cc, env)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &extensions.PackageManager{Store: st, StateDir: stateDir}, func() { _ = st.Close() }, nil
+	}
+	st := extensions.NewFilePackageStore(stateDir)
+	return &extensions.PackageManager{Store: st, StateDir: stateDir}, func() { _ = st.Close() }, nil
+}
+
+// CreateExtensionHost wires an ExtensionHost over the configured NATS backbone, File/Memory
+// ExtensionStore, static `config.json` extensions, and JetStream/filesystem installed packages.
+func CreateExtensionHost(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, nameFilter string) (*extensions.ExtensionHost, error) {
+	return CreateExtensionHostWithPool(ctx, cfg, env, sess, proto, evBus, nil, nameFilter)
+}
+
+// CreateExtensionHostWithPool builds ExtensionHost reusing an optional pooled NATS connection.
+func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool, nameFilter string) (*extensions.ExtensionHost, error) {
+	extCfg, _ := cfg.Raw["extensions"].(map[string]any)
+	var src extensions.EventSource
+	if natsName, cc, ok := FindNatsAdapterConfig(cfg); ok {
+		src = extensions.NewNatsEventSource(extensions.NatsEventSourceOptions{
+			Name:     natsName,
+			Config:   cc,
+			Env:      env,
+			Agent:    cfg.Agent(),
+			Identity: sess,
+		})
 	}
 	if src == nil {
 		src = extensions.NewMemoryEventSource("local")
+	}
+
+	// Reconcile persisted installed extension packages (JetStream KV + Object Store or local fallback).
+	var installed []*extensions.InstalledExtensionRecord
+	pm, pmClose, pmErr := OpenPackageManager(ctx, cfg, env, pool)
+	if pmErr == nil && pm != nil {
+		defer pmClose()
+		recs, lErr := pm.Store.ListRecords(ctx)
+		if lErr == nil {
+			installed = recs
+		} else if nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
+			return nil, lErr
+		}
+	} else if pmErr != nil && nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
+		return nil, pmErr
+	}
+
+	if nameFilter != "" {
+		foundStatic := extCfg != nil && extCfg[nameFilter] != nil
+		foundInstalled := false
+		for _, r := range installed {
+			if r.Name == nameFilter {
+				foundInstalled = true
+				break
+			}
+		}
+		if !foundStatic && !foundInstalled {
+			return nil, buserr.New("not_found", "unknown extension "+nameFilter)
+		}
 	}
 
 	store := extensions.NewFileExtensionStore(filepath.Join(cfg.Root(), "state"), false)
@@ -611,6 +685,7 @@ func CreateExtensionHost(ctx context.Context, cfg *config.Config, env map[string
 	})
 
 	admins := resolveRoomAdmins(cfg.Raw)
+	registered := map[string]struct{}{}
 	var names []string
 	for n := range extCfg {
 		if nameFilter == "" || n == nameFilter {
@@ -645,6 +720,32 @@ func CreateExtensionHost(ctx context.Context, cfg *config.Config, env map[string
 		if err := host.Register(ext); err != nil {
 			_ = host.Close(ctx)
 			return nil, err
+		}
+		registered[n] = struct{}{}
+	}
+
+	// Register persisted installed packages (hydrating offline from JetStream Object Store / blob store).
+	if pm != nil {
+		for _, rec := range installed {
+			if _, exists := registered[rec.Name]; exists {
+				continue
+			}
+			if nameFilter != "" && rec.Name != nameFilter {
+				continue
+			}
+			if nameFilter == "" && !rec.Enabled {
+				continue
+			}
+			ext, err := pm.BuildExtension(ctx, rec, env)
+			if err != nil {
+				_ = host.Close(ctx)
+				return nil, err
+			}
+			if err := host.Register(ext); err != nil {
+				_ = host.Close(ctx)
+				return nil, err
+			}
+			registered[rec.Name] = struct{}{}
 		}
 	}
 	return host, nil

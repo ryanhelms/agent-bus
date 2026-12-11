@@ -363,6 +363,25 @@ func (c *JSClient) KV(bucket string, create bool) (nats.KeyValue, error) {
 	return kv, nil
 }
 
+// ObjectStore opens or provisions a JetStream Object Store bucket cleanly.
+func (c *JSClient) ObjectStore(bucket string, create bool) (nats.ObjectStore, error) {
+	obj, err := c.JS.ObjectStore(bucket)
+	if err == nil {
+		return obj, nil
+	}
+	if !create {
+		return nil, classifyNatsErr(err, "open ObjectStore bucket "+bucket)
+	}
+	obj, err = c.JS.CreateObjectStore(&nats.ObjectStoreConfig{
+		Bucket:  bucket,
+		Storage: nats.FileStorage,
+	})
+	if err != nil {
+		return nil, classifyNatsErr(err, "create ObjectStore bucket "+bucket)
+	}
+	return obj, nil
+}
+
 // ListKVKeys queries `$JS.API.STREAM.INFO.KV_<bucket>` with paginated `subjects_filter` directly
 // so restricted clients lacking `$JS.API.CONSUMER.>` grants can enumerate keys safely.
 func (c *JSClient) ListKVKeys(ctx context.Context, bucket, prefix string) ([]string, error) {

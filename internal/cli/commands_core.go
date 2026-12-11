@@ -33,7 +33,7 @@ Protocol, Enrollment & Backbone:
   protocol <show|reload|versions|export|init|status|compile|validate|publish|switch|rollback|resume>
   protocol switch [--wire protobuf-v2|json-v1]
   enroll <key|request|pending|approve|accept|revoke|auto-status|auto|auto-release|auto-rule-template|exec>
-  extension <list|status|health|pause|resume|dlq|run>
+  extension <list|status|health|install|installed|upgrade|uninstall|enable|disable|pause|resume|dlq|run>
   nats <serve|provision|provision-mailbox>
 
 Operations & Runtime:

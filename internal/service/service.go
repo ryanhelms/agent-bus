@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -92,8 +93,9 @@ type Descriptor struct {
 	StartedAt     string   `json:"started_at"`
 	UpdatedAt     string   `json:"updated_at"`
 	StoppedAt     string   `json:"stopped_at,omitempty"`
-	LastError     string   `json:"last_error,omitempty"`
-	Hosts         []string `json:"hosts,omitempty"`
+	LastError        string   `json:"last_error,omitempty"`
+	Hosts            []string `json:"hosts,omitempty"`
+	LoadedExtensions []string `json:"loaded_extensions,omitempty"`
 }
 
 func probeTCPPort(host string, port int) error {
@@ -116,8 +118,13 @@ func isIsolatedHomeEnv(env map[string]string) bool {
 	if envHome == "" {
 		return false
 	}
-	realHome, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(realHome) == "" {
+	var realHome string
+	if u, err := user.Current(); err == nil && strings.TrimSpace(u.HomeDir) != "" {
+		realHome = u.HomeDir
+	} else if uh, err := os.UserHomeDir(); err == nil {
+		realHome = uh
+	}
+	if strings.TrimSpace(realHome) == "" {
 		return false
 	}
 	return filepath.Clean(envHome) != filepath.Clean(realHome)
@@ -799,6 +806,9 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		adsMap["nats"] = natsMap
 	}
 	cfgCopy["adapters"] = adsMap
+	if opts.Root != "" {
+		cfgCopy["root"] = opts.Root
+	}
 	if opts.WireCodec != "" {
 		cfgCopy["wire_codec"] = opts.WireCodec
 	}
@@ -863,7 +873,12 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		}
 		return err
 	}
-	logLine("extension host started")
+	loadedExts := extHost.Names()
+	if len(loadedExts) > 0 {
+		logLine("extension host started (loaded=%d: %s)", len(loadedExts), strings.Join(loadedExts, ", "))
+	} else {
+		logLine("extension host started")
+	}
 
 	descPath := filepath.Join(opts.Root, "service.json")
 	startedAt := time.Now().UTC().Format(time.RFC3339Nano)
@@ -887,10 +902,11 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		Profile:       opts.Profile,
 		ProfilePath:   profilePath,
 		LogFile:       logPath,
-		EventStream:   evStream,
-		NonceStream:   nonceStream,
-		StartedAt:     startedAt,
-		UpdatedAt:     startedAt,
+		EventStream:      evStream,
+		NonceStream:      nonceStream,
+		StartedAt:        startedAt,
+		UpdatedAt:        startedAt,
+		LoadedExtensions: loadedExts,
 	}
 	if tlsBundle != nil {
 		desc.Hosts = tlsBundle.SANs
