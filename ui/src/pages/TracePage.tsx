@@ -8,6 +8,7 @@ import {
   formatPeerFacts,
   formatRoomPresence,
   priorityOf,
+  sortRoomsByActivity,
   unreadPriorityCount,
   unreadRoomCount,
 } from '../domain/selectors';
@@ -82,6 +83,7 @@ export function TracePage() {
   const actorLabels = buildActorDisplayMap(visibleActors);
 
   const activeRoom = scope.kind === 'room' ? rooms.find((r) => r.name === scope.name) ?? null : null;
+  const sortedRooms = sortRoomsByActivity(rooms, envelopes);
   const directList = directPeers(envelopes, identities);
 
   const roomUnread: Record<string, number> = {};
@@ -199,7 +201,7 @@ export function TracePage() {
           inboxUnread={unreadPriorityCount(envelopes)}
           openRequestsCount={openRequestIds.length}
           timeoutsCount={timeoutIds.length}
-          rooms={rooms}
+          rooms={sortedRooms}
           archivedCount={snap?.archivedRoomsCount ?? 0}
           roomUnread={roomUnread}
           directPeers={directList}

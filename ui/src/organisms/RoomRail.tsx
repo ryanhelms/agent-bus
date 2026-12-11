@@ -6,6 +6,9 @@ import { Disclosure } from '../molecules/Disclosure';
 import { Field } from '../molecules/Field';
 import { RailItem } from '../molecules/RailItem';
 
+const RAIL_LABEL_MAX = 20;
+const DIRECT_VISIBLE_CAP = 8;
+
 export interface RoomRailProps {
   readonly open: boolean;
   readonly hasIdentity: boolean;
@@ -48,6 +51,10 @@ export function RoomRail({
   const openRooms = rooms.filter((r) => r.state === 'open');
   const archivedRooms = rooms.filter((r) => r.state === 'archived');
   const totalArchived = Math.max(archivedCount, archivedRooms.length);
+  const visibleDirect = directPeers.slice(0, DIRECT_VISIBLE_CAP);
+  const overflowDirect = directPeers.slice(DIRECT_VISIBLE_CAP);
+  const activeInOverflow =
+    scope.kind === 'direct' && overflowDirect.some((entry) => entry.peer === scope.peer);
 
   const submitCreate = async (): Promise<void> => {
     if (!onCreateRoom || !newName.trim()) return;
@@ -146,6 +153,7 @@ export function RoomRail({
           <RailItem
             key={room.name}
             label={`#${room.name}`}
+            truncate={RAIL_LABEL_MAX}
             count={roomUnread[room.name] ?? 0}
             active={scope.kind === 'room' && scope.name === room.name}
             onClick={() => onSelectScope({ kind: 'room', name: room.name })}
@@ -166,6 +174,7 @@ export function RoomRail({
               <RailItem
                 key={room.name}
                 label={`#${room.name}`}
+                truncate={RAIL_LABEL_MAX}
                 active={scope.kind === 'room' && scope.name === room.name}
                 onClick={() => onSelectScope({ kind: 'room', name: room.name })}
               />
@@ -179,15 +188,30 @@ export function RoomRail({
           <div className="room-rail__heading">
             <span>Direct</span>
           </div>
-          {directPeers.map((entry) => (
+          {visibleDirect.map((entry) => (
             <RailItem
               key={entry.peer}
               label={entry.label}
+              truncate={RAIL_LABEL_MAX}
               count={entry.unread}
               active={scope.kind === 'direct' && scope.peer === entry.peer}
               onClick={() => onSelectScope({ kind: 'direct', peer: entry.peer })}
             />
           ))}
+          {overflowDirect.length > 0 ? (
+            <Disclosure summary={`Show all (${directPeers.length})`} defaultOpen={activeInOverflow}>
+              {overflowDirect.map((entry) => (
+                <RailItem
+                  key={entry.peer}
+                  label={entry.label}
+                  truncate={RAIL_LABEL_MAX}
+                  count={entry.unread}
+                  active={scope.kind === 'direct' && scope.peer === entry.peer}
+                  onClick={() => onSelectScope({ kind: 'direct', peer: entry.peer })}
+                />
+              ))}
+            </Disclosure>
+          ) : null}
         </section>
       ) : null}
     </aside>

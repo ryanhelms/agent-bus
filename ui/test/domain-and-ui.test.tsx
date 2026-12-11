@@ -4,6 +4,7 @@ import {
   buildActorDisplayMap,
   buildHashRoute,
   canOperatorAck,
+  directPeers,
   formatAbsoluteTime,
   formatRoomPresence,
   isLagging,
@@ -11,6 +12,7 @@ import {
   parseHashRoute,
   priorityOf,
   resolveActors,
+  sortRoomsByActivity,
 } from '../src/domain/selectors';
 import type { EnvelopeRecord, RoomRecord } from '../src/domain/types';
 import { ActorName } from '../src/molecules/ActorName';
@@ -696,5 +698,119 @@ describe('EnvelopeRow, EnvelopeDetail, KeyValueList, StatusBadge & KillSwitchBan
       loadStatusSignal.value = prevStatus;
       routeSignal.value = prevRoute;
     }
+  });
+
+  it('middle-truncates rail labels preserving tails, sorts by activity, and caps Direct at 8 with Show all disclosure (S1 + S2)', () => {
+    const mkEnv = (id: string, ts: string, from: string, room: string | null, fromAlias = from): EnvelopeRecord => ({
+      id,
+      seq: 1,
+      ts,
+      from,
+      fromAlias,
+      actorKind: 'agent',
+      operator: null,
+      signatureState: 'signed',
+      to: room ?? 'ryan',
+      room,
+      thread: null,
+      marker: 'PROGRESS',
+      subject: 'Sub',
+      body: 'Body',
+      needs: 'none',
+      replyTo: null,
+      refs: [],
+      ttl: null,
+      expiresAt: null,
+      via: ['nats'],
+      protocol: null,
+      fields: {},
+      handled: false,
+      timedOut: false,
+    });
+
+    const mkRoom = (name: string): RoomRecord => ({
+      name,
+      owner: 'alpha',
+      purpose: null,
+      isPrivate: false,
+      state: 'open',
+      archivedAt: null,
+      refs: [],
+      membersKnown: false,
+      members: [],
+      viewers: [],
+    });
+
+    const rooms = [
+      mkRoom('arch-chat'),
+      mkRoom('debate-cycle-1796935142'),
+      mkRoom('debate-cycle-1796935889'),
+    ];
+    const envelopes: EnvelopeRecord[] = [
+      mkEnv('r1', '2026-12-10T10:00:00Z', 'alpha', 'arch-chat'),
+      mkEnv('r2', '2026-12-10T12:00:00Z', 'alpha', 'debate-cycle-1796935889'),
+      mkEnv('r3', '2026-12-10T11:00:00Z', 'alpha', 'debate-cycle-1796935142'),
+    ];
+    // 10 distinct direct peers with timestamps ascending (peer-09 is most recent)
+    for (let i = 0; i < 10; i++) {
+      const hex = String(1000 + i);
+      envelopes.push(
+        mkEnv(
+          `d-${i}`,
+          `2026-12-10T10:${String(i).padStart(2, '0')}:00Z`,
+          `agent-bus-antigravity-aaaa00${hex}`,
+          null,
+          'agent-bus-antigravity',
+        ),
+      );
+    }
+
+    const sorted = sortRoomsByActivity(rooms, envelopes);
+    expect(sorted.map((r) => r.name)).toEqual([
+      'debate-cycle-1796935889',
+      'debate-cycle-1796935142',
+      'arch-chat',
+    ]);
+
+    const directs = directPeers(envelopes, []);
+    expect(directs).toHaveLength(10);
+    // Most recently active direct peer is first
+    expect(directs[0]?.peer).toBe('agent-bus-antigravity-aaaa001009');
+
+    const railView = render(
+      <RoomRail
+        open={true}
+        hasIdentity={false}
+        scope={{ kind: 'room', name: 'debate-cycle-1796935889' }}
+        inboxUnread={0}
+        openRequestsCount={0}
+        timeoutsCount={0}
+        rooms={sorted}
+        archivedCount={0}
+        roomUnread={{}}
+        directPeers={directs}
+        mode="readonly"
+        onSelectScope={() => {}}
+      />,
+    );
+
+    // S1: middle-truncated room names preserve distinct numeric suffixes + full title
+    const roomBtn = railView.container.querySelector('button[title="#debate-cycle-1796935889"]');
+    expect(roomBtn).toBeTruthy();
+    expect(roomBtn?.textContent).toContain('5889');
+    expect(roomBtn?.textContent).toContain('…');
+
+    // S1: middle-truncated suffixed direct peer preserves G3 collision suffix
+    const directBtn = railView.container.querySelector('button[title="agent-bus-antigravity 1009"]');
+    expect(directBtn).toBeTruthy();
+    expect(directBtn?.textContent).toContain('1009');
+
+    // S2: Direct capped at 8 visible outside disclosure, plus Show all (10) disclosure with remaining 2
+    const directSection = railView.container.querySelector('section[aria-label="Direct"]');
+    const topLevelDirectBtns = directSection?.querySelectorAll(':scope > button.rail-item');
+    expect(topLevelDirectBtns?.length).toBe(8);
+    expect(directSection?.querySelector('summary')?.textContent).toContain('Show all (10)');
+    expect(directSection?.querySelectorAll('details button.rail-item').length).toBe(2);
+    railView.unmount();
   });
 });
