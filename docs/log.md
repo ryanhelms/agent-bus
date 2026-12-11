@@ -1,5 +1,9 @@
 # Documentation Log
 
+## 2026-12-11
+
+- Scoped NATS protocol anti-rewind anchors (`NatsProtocolStore.Location()`) to canonicalized, credential-stripped broker server endpoints + bucket so switching from local embedded NATS to a remote team broker never trips false-positive `protocol_rewind` sequence regressions while preserving full same-broker anti-rewind protection in `v2.3.5`.
+
 ## 2026-12-10
 
 - Eliminated the blocking 5-second remote `agent-bus status --json` probe during `mcp-launch.mjs` startup (preventing Codex and other harnesses from racing past MCP `initialize`), shared a single token/TLS-aware `natsutil.ConnectionPool` across Directory, Mailbox/Records, Protocol Registry, and NATS adapter in `bus.Open`, and parallelized `BuildStatus` with single-scan records/pause reads in `v2.3.4`.

@@ -3,7 +3,9 @@ package protocol
 import (
 	"context"
 	stderrors "errors"
+	"net/url"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -69,7 +71,49 @@ func NewNatsProtocolStore(opts NatsProtocolStoreOptions) *NatsProtocolStore {
 
 func (s *NatsProtocolStore) Type() string      { return "nats" }
 func (s *NatsProtocolStore) Namespace() string { return s.bucket }
-func (s *NatsProtocolStore) Location() string  { return "nats://" + s.bucket }
+func (s *NatsProtocolStore) Location() string {
+	servers := s.cfg.Servers
+	if len(servers) == 0 && s.extClient != nil && s.extClient.Conn != nil {
+		if u := strings.TrimSpace(s.extClient.Conn.ConnectedUrl()); u != "" {
+			servers = []string{u}
+		}
+	}
+	canon := canonicalizeNatsServers(servers)
+	if len(canon) == 0 {
+		return "nats://" + s.bucket
+	}
+	return "nats:" + s.bucket + "/" + strings.Join(canon, ",")
+}
+
+func canonicalizeNatsServers(servers []string) []string {
+	if len(servers) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(servers))
+	out := make([]string, 0, len(servers))
+	for _, raw := range servers {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		norm := strings.ToLower(strings.TrimRight(trimmed, "/"))
+		if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
+			u.User = nil
+			u.Scheme = strings.ToLower(u.Scheme)
+			u.Host = strings.ToLower(u.Host)
+			u.Path = strings.TrimRight(u.Path, "/")
+			u.RawQuery = ""
+			u.Fragment = ""
+			norm = u.String()
+		}
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 func (s *NatsProtocolStore) wrapErr(err error) error {
 	if err == nil {

@@ -167,3 +167,94 @@ func TestNatsProtocolStoreConformanceAndRegistry(t *testing.T) {
 		t.Fatalf("Publish v1 over NatsProtocolStore: %v %+v", err, v1)
 	}
 }
+
+func TestNatsProtocolAnchorScopedPerBrokerWhilePreservingAntiRewind(t *testing.T) {
+	urlA, stopA := startProtocolTestNats(t)
+	defer stopA()
+	urlB, stopB := startProtocolTestNats(t)
+	defer stopB()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Share the SAME state root, SAME publisher keys, and SAME default bucket name across two distinct brokers
+	// (e.g. local embedded NATS followed by `agent-bus setup --external-nats <team-broker>`).
+	sharedRoot := t.TempDir()
+	if _, err := InitKeys(sharedRoot, nil); err != nil {
+		t.Fatalf("InitKeys: %v", err)
+	}
+
+	openReg := func(servers []string) *Registry {
+		t.Helper()
+		r, err := OpenRegistry(RegistryOptions{
+			Root:       sharedRoot,
+			Publishers: []string{"admin"},
+			ProtoConfig: map[string]any{
+				"registry": map[string]any{
+					"type":      "nats",
+					"servers":   servers,
+					"bucket":    DefaultNatsProtocolBucket,
+					"provision": true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("OpenRegistry(%v): %v", servers, err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		return r
+	}
+
+	// 1. Publish seq=1 on Broker A -> writes anti-rewind anchor for Broker A.
+	regA := openReg([]string{urlA})
+	genA, err := regA.Current(ctx)
+	if err != nil || genA.Sequence != 0 {
+		t.Fatalf("Broker A genesis: %v %+v", err, genA)
+	}
+	b1 := BuiltinProtocol()
+	b1.Title = "Broker A Spec"
+	if _, err := regA.Publish(ctx, b1, PublishOptions{Actor: "admin", ExpectedRevision: genA.Revision}); err != nil {
+		t.Fatalf("Broker A publish: %v", err)
+	}
+
+	// 2. Switching to Broker B (fresh genesis seq=0, same bucket & root) must NOT falsely trip protocol_rewind.
+	regB := openReg([]string{urlB})
+	genB, err := regB.Current(ctx)
+	if err != nil {
+		t.Fatalf("Broker B Current should succeed without false protocol_rewind from Broker A, got: %v", err)
+	}
+	if genB.Sequence != 0 {
+		t.Fatalf("expected Broker B genesis seq=0, got %d", genB.Sequence)
+	}
+
+	// 3. Reordering server list or normalizing URL casing must produce identical Location() so anti-rewind stays intact.
+	s1 := NewNatsProtocolStore(NatsProtocolStoreOptions{
+		ClientConfig: natsutil.ClientConfig{
+			Servers: []string{"TLS://B.Example.Test:4222/", "tls://a.example.test:4222"},
+			Bucket:  DefaultNatsProtocolBucket,
+		},
+	})
+	s2 := NewNatsProtocolStore(NatsProtocolStoreOptions{
+		ClientConfig: natsutil.ClientConfig{
+			Servers: []string{"tls://a.example.test:4222", "tls://b.example.test:4222"},
+			Bucket:  DefaultNatsProtocolBucket,
+		},
+	})
+	if s1.Location() != s2.Location() {
+		t.Fatalf("expected canonicalized server list locations to match: %q vs %q", s1.Location(), s2.Location())
+	}
+
+	// 4. Anti-rewind on Broker A itself MUST STILL fire if Broker A's bucket is wiped back to seq=0.
+	jsA, err := natsutil.OpenJetStream(ctx, natsutil.ClientConfig{Servers: []string{urlA}}, nil)
+	if err != nil {
+		t.Fatalf("OpenJetStream(A): %v", err)
+	}
+	defer jsA.Close()
+	if err := jsA.JS.DeleteKeyValue(DefaultNatsProtocolBucket); err != nil {
+		t.Fatalf("DeleteKeyValue(A): %v", err)
+	}
+	regARewound := openReg([]string{urlA})
+	if _, err := regARewound.Current(ctx); !buserr.HasCode(err, "protocol_rewind") {
+		t.Fatalf("expected protocol_rewind when same Broker A is wiped back to seq=0, got %v", err)
+	}
+}

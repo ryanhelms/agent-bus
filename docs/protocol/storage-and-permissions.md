@@ -5,14 +5,14 @@ description: Provisioning a shared POSIX filesystem protocol registry and scoped
 status: stable
 tags: [protocol, storage, permissions, posix, jetstream, acl]
 generated:
-  by: antigravity/2.3.0
-  at: "2026-12-10T22:35:00Z"
+  by: antigravity/2.3.5
+  at: "2026-12-11T00:18:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
 # Shared Protocol Storage
 
-Agent Bus keeps its default filesystem registry and publisher signing key private to the account that owns the installation. A shared filesystem registry uses separate directories for version history, staged publications, and session receipts, requiring a POSIX filesystem with atomic hard links within each directory. Each device keeps its own private Agent Bus state root (`~/.local/state/agent-bus`) for identity keys, anti-rewind verified checkpoints, and pending receipt retries.
+Agent Bus keeps its default filesystem registry and publisher signing key private to the account that owns the installation. A shared filesystem registry uses separate directories for version history, staged publications, and session receipts, requiring a POSIX filesystem with atomic hard links within each directory. Each device keeps its own private Agent Bus state root (`~/.local/state/agent-bus`) for identity keys, anti-rewind verified checkpoints (scoped per canonical NATS broker endpoint + bucket + public-key fingerprint so switching brokers never triggers false rewind errors while protecting each broker against sequence regression), and pending receipt retries.
 
 ## 1. Prepare a Shared Filesystem Registry
 
