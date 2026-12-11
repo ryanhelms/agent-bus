@@ -34,6 +34,15 @@ describe('Plugin site template', () => {
     expect(screen.getByRole('heading', { level: 1, name: /documentation/i })).toBeInTheDocument();
   });
 
+  it('links to the Agent Bus Extension Marketplace from the header, hero, and footer', () => {
+    render(<App meta={TEST_META} />);
+    const headerLink = screen.getByRole('link', { name: 'Marketplace' });
+    expect(headerLink).toHaveAttribute('href', '/marketplace');
+    const heroAndFooterLinks = screen.getAllByRole('link', { name: 'Extension Marketplace' });
+    expect(heroAndFooterLinks.length).toBeGreaterThanOrEqual(2);
+    expect(heroAndFooterLinks[0]).toHaveAttribute('href', '/marketplace');
+  });
+
   it('switches harness install commands when selecting another tab', () => {
     render(<App meta={TEST_META} />);
     const codexTab = screen.getByRole('tab', { name: 'OpenAI Codex' });
