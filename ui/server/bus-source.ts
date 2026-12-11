@@ -58,8 +58,15 @@ const TOOL_TO_CLI: Readonly<Record<string, (args: Record<string, unknown>) => st
   protocol_versions: () => ['protocol', 'versions'],
   protocol_status: () => ['protocol', 'status', '--agents'],
   extension_list: () => ['extension', 'list'],
+  extension_supervisor_status: () => ['extension', 'supervisor'],
   extension_health: (a) => (typeof a['name'] === 'string' ? ['extension', 'health', a['name']] : ['extension', 'health']),
   extension_dlq: (a) => ['extension', 'dlq', String(a['action'] ?? 'list'), ...(typeof a['name'] === 'string' ? [a['name']] : [])],
+  extension_logs: (a) => [
+    'extension',
+    'logs',
+    String(a['name'] ?? ''),
+    ...(typeof a['lines'] === 'number' ? ['--lines', String(a['lines'])] : []),
+  ],
   enroll_pending: () => ['enroll', 'pending'],
   enroll_auto_status: () => ['enroll', 'auto-status'],
   doctor: (a) => (a['offline'] ? ['doctor', '--offline'] : ['doctor']),
@@ -304,7 +311,7 @@ export class McpBusSource implements BusSource {
       {
         protocolVersion: '2025-11-25',
         capabilities: {},
-        clientInfo: { name: 'agent-bus-ui', version: '2.3.0' },
+        clientInfo: { name: 'agent-bus-ui', version: '2.5.1' },
       },
       10000,
     );
@@ -434,7 +441,7 @@ export class HybridBusSource implements BusSource {
       try {
         return await this.mcp.callTool<T>(name, args);
       } catch (err) {
-        if (name === 'nats_grants') {
+        if (name === 'nats_grants' || name === 'extension_supervisor_status') {
           throw err;
         }
         // Fallback to CLI when MCP cannot answer

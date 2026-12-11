@@ -66,10 +66,22 @@ const MAC_HOME_RE = new RegExp(`^/${'Us'}ers/[^/]+/`);
 const LINUX_HOME_RE = new RegExp(`^/${'ho'}me/[^/]+/`);
 const WIN_HOME_RE = new RegExp(`^[A-Za-z]:\\\\${'Us'}ers\\\\[^\\\\]+\\\\`);
 
+const MAC_HOME_GLOBAL_RE = new RegExp(`/${'Us'}ers/[^/\\s"']+?/+`, 'g');
+const LINUX_HOME_GLOBAL_RE = new RegExp(`/${'ho'}me/[^/\\s"']+?/+`, 'g');
+const WIN_HOME_GLOBAL_RE = new RegExp(`[A-Za-z]:\\\\${'Us'}ers\\\\[^\\\\\\s"']+?\\\\+`, 'g');
+
 export function scrubFilePath(raw: string): string {
   const cleaned = scrubText(raw);
   return cleaned
     .replace(MAC_HOME_RE, '~/')
     .replace(LINUX_HOME_RE, '~/')
     .replace(WIN_HOME_RE, '~/');
+}
+
+export function scrubLogLine(raw: unknown): string {
+  const cleaned = scrubText(raw);
+  return cleaned
+    .replace(MAC_HOME_GLOBAL_RE, '~/')
+    .replace(LINUX_HOME_GLOBAL_RE, '~/')
+    .replace(WIN_HOME_GLOBAL_RE, '~/');
 }

@@ -111,7 +111,13 @@ export function EnvelopeDetail({
     },
     {
       term: 'Delivery',
-      value: showDelivery ? (envelope.handled ? 'acked' : 'pending') : null,
+      value: showDelivery
+        ? envelope.handled
+          ? 'acked'
+          : envelope.held
+            ? 'held for quiet hours'
+            : 'pending'
+        : null,
     },
   ];
 

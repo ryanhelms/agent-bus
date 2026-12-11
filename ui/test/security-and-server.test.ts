@@ -4,7 +4,7 @@ import type { BusSource } from '../server/bus-source.js';
 import { buildBusChildEnv, unwrapMcpToolResult } from '../server/bus-source.js';
 import { loadConfig, resolveRequestOperator } from '../server/config.js';
 import { BusBridgeFacade } from '../server/facade.js';
-import { scrubText } from '../server/scrub.js';
+import { scrubLogLine, scrubText } from '../server/scrub.js';
 
 describe('server security & operator attribution', () => {
   it('defaults to readonly mode and refuses operator mode without configured operator identity', () => {
@@ -73,6 +73,8 @@ describe('server security & operator attribution', () => {
       'adapter_resume',
       'extension_pause',
       'extension_resume',
+      'extension_restart',
+      'extension_unquarantine',
       'protocol_reload',
     ];
     for (const action of operatorActions) {
@@ -85,7 +87,19 @@ describe('server security & operator attribution', () => {
 
     // CLI-only actions are rejected even in operator mode
     const op = { handle: 'alice', name: 'Alice' };
-    for (const forbidden of ['enroll_approve', 'protocol_publish', 'extension_dlq_purge', 'records_claim']) {
+    for (const forbidden of [
+      'enroll_approve',
+      'protocol_publish',
+      'extension_dlq_purge',
+      'extension_dlq_replay',
+      'extension_enable',
+      'extension_disable',
+      'extension_install',
+      'extension_upgrade',
+      'extension_uninstall',
+      'extension_update_config',
+      'records_claim',
+    ]) {
       expect(() => resolveAction(forbidden, 'operator', {}, op)).toThrow(/Unknown action/);
     }
   });
@@ -155,6 +169,8 @@ describe('server security & operator attribution', () => {
       ['adapter_resume', { adapter: 'ALL' }],
       ['extension_pause', { name: 'wiretap' }],
       ['extension_resume', { name: 'wiretap' }],
+      ['extension_restart', { name: 'audit-bridge' }],
+      ['extension_unquarantine', { name: 'audit-bridge' }],
       ['protocol_reload', {}],
     ];
     for (const [action, payload] of payloads) {
@@ -585,6 +601,8 @@ describe('server security & operator attribution', () => {
       startedAt: '2026-12-11T00:00:00Z',
       uptime: null,
       healthy: true,
+      supervisorId: null,
+      failedExtensions: [],
     });
     expect(snap.updates).toEqual({
       currentVersion: '2.3.6',
@@ -649,5 +667,247 @@ describe('server security & operator attribution', () => {
     const roChildEnv = buildBusChildEnv(loadConfig({}), {});
     expect(roChildEnv['AGENT_BUS_NO_REGISTER']).toBe('1');
     expect(roChildEnv['AGENT_BUS_ACTOR_KIND']).toBeUndefined();
+  });
+
+  it('normalizes v2.4–v2.5.1 supervised extensions, drops host paths/env_vars, enforces operator-only logs, and propagates held + ABEXT buckets (Cycle 7)', async () => {
+    const fakePathA = ['/', 'Us', 'ers/alice/.local/state/ext/data'].join('');
+    const fakePathB = ['/', 'ho', 'me/ops/secret/pkg'].join('');
+    const fakeTok = ['ab', '_', 'fedcba9876543210', '0123456789abcdef'].join('');
+
+    const mockSource: BusSource = {
+      kind: 'mcp',
+      start: async () => {},
+      stop: async () => {},
+      onResourceUpdated: () => () => {},
+      callTool: vi.fn(async (name: string) => {
+        if (name === 'status') {
+          return {
+            version: '2.5.1',
+            agent: 'ryan-op',
+            backbone: { type: 'nats', namespace: 'bus', stream: 'ABUS_bus', servers: ['tls://bus.example:4222'] },
+            routes: ['nats'],
+            adapters: { nats: { paused: false } },
+          };
+        }
+        if (name === 'inbox') {
+          return [
+            {
+              id: 'env-held-1',
+              ts: '2026-12-11T04:00:00Z',
+              from: 'alpha-1111',
+              to: 'ryan-op',
+              marker: 'PROGRESS',
+              subject: 'Quiet hours update',
+              body: 'Delivered once quiet hours end.',
+              held: true,
+              handled: false,
+            },
+          ];
+        }
+        if (name === 'extension_list') {
+          return {
+            'audit-bridge': {
+              name: 'audit-bridge',
+              type: 'subprocess',
+              driver: 'subprocess',
+              runtime: 'node',
+              mode: 'bridge',
+              fsm_state: 'ready',
+              installed: true,
+              enabled: true,
+              paused: false,
+              version: '0.4.0',
+              release_tag: 'v0.4.0',
+              repository: 'example/audit-bridge',
+              supervisor_id: 'sup-node-01',
+              rooms: ['ops-*'],
+              markers: ['DECISION'],
+              checkpoint: { seq: 0 },
+              last_seq: 684,
+              dlq_count: 0,
+              restarts_total: 0,
+              consecutive_failures: 0,
+              data_dir: fakePathA,
+              install_dir: fakePathB,
+              env_vars: ['SENSITIVE_API_KEY', 'PRIVATE_WEBHOOK'],
+            },
+          };
+        }
+        if (name === 'extension_supervisor_status') {
+          return {
+            namespace: 'bus',
+            buckets: {
+              registry: 'ABEXT_REGISTRY_bus',
+              blobs: 'ABEXT_BLOBS_bus',
+              state: 'ABEXT_STATE_bus',
+              leases: 'ABEXT_LEASES_bus',
+              checkpoint: 'ABEXT_CHECKPOINT_bus',
+              dlq: 'ABEXT_DLQ_bus',
+            },
+            nodes: [
+              {
+                supervisor_id: 'sup-node-01',
+                version: '2.5.1',
+                namespace: 'bus',
+                capabilities: [
+                  { driver: 'subprocess', runtime: 'native', available: true },
+                  { driver: 'subprocess', runtime: 'node', available: true, version: '24.24.0' },
+                  { driver: 'wasm', runtime: 'wasm', available: false },
+                ],
+                active_leases: ['audit-bridge'],
+                updated_at: '2026-12-11T05:00:00Z',
+              },
+            ],
+            extensions: {
+              'relay-worker': {
+                name: 'relay-worker',
+                driver: 'subprocess',
+                runtime: 'python3',
+                mode: 'replicate',
+                fsm_state: 'quarantined',
+                enabled: true,
+                paused: false,
+                version: '1.2.0',
+                supervisor_id: 'sup-node-01',
+                last_seq: 42,
+                dlq_count: 2,
+                restarts_total: 4,
+                consecutive_failures: 4,
+                last_error: `crash loop opening ${fakePathA}/spool`,
+              },
+            },
+          };
+        }
+        if (name === 'extension_health') {
+          return {
+            ok: true,
+            source: 'supervisor',
+            extensions: {
+              'audit-bridge': {
+                ok: true,
+                delivered: 16,
+                acked: 16,
+                nacked: 2,
+                in_flight: 1,
+                queued_inbound: 3,
+                written: 99,
+              },
+            },
+          };
+        }
+        if (name === 'extension_logs') {
+          return {
+            ok: true,
+            name: 'audit-bridge',
+            supervisor_id: 'sup-node-01',
+            fsm_state: 'ready',
+            lines: [
+              `booted with ${fakeTok}`,
+              `read config at ${fakePathA}/config.json and ${fakePathB}/entry.mjs`,
+            ],
+          };
+        }
+        if (name === 'service_status') {
+          return {
+            status: 'running',
+            started_at: '2026-12-11T04:00:00Z',
+            healthy: true,
+            supervisor_id: 'sup-node-01',
+            failed_extensions: { 'broken-tap': `failed reading ${fakePathB}` },
+          };
+        }
+        if (name === 'nats_grants') {
+          return { namespace: 'bus', publish: [], subscribe: [] };
+        }
+        return [];
+      }) as BusSource['callTool'],
+      runCli: vi.fn(async () => ({})) as BusSource['runCli'],
+    };
+
+    // 1. Readonly mode rejects getExtensionLogs with 403
+    const roFacade = new BusBridgeFacade(loadConfig({ AGENT_BUS_UI_MODE: 'readonly' }), mockSource);
+    await roFacade.refreshAll();
+    await expect(roFacade.getExtensionLogs('audit-bridge')).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'readonly_mode',
+    });
+
+    // 2. Operator mode returns scrubbed logs, drops host paths & env_vars, merges last_seq + null lag + supervisors + ABEXT buckets
+    const opFacade = new BusBridgeFacade(
+      loadConfig({
+        AGENT_BUS_UI_MODE: 'operator',
+        AGENT_BUS_OPERATOR_HANDLE: 'ryan',
+        AGENT_BUS_OPERATOR_NAME: 'Ryan Helms',
+      }),
+      mockSource,
+    );
+    await opFacade.refreshAll();
+    const snap = opFacade.getSnapshot();
+    const serialized = JSON.stringify(snap);
+
+    expect(serialized).not.toContain('SENSITIVE_API_KEY');
+    expect(serialized).not.toContain('PRIVATE_WEBHOOK');
+    expect(serialized).not.toContain('env_vars');
+    expect(serialized).not.toContain('data_dir');
+    expect(serialized).not.toContain('install_dir');
+    expect(serialized).not.toContain(fakePathA);
+    expect(serialized).not.toContain(fakePathB);
+
+    const audit = snap.extensions.find((e) => e.name === 'audit-bridge');
+    expect(audit).toMatchObject({
+      runtime: 'node',
+      driver: 'subprocess',
+      state: 'ready',
+      checkpoint: 684,
+      lag: null,
+      supervised: true,
+      installed: true,
+      version: '0.4.0',
+      repository: 'example/audit-bridge',
+    });
+    const relay = snap.extensions.find((e) => e.name === 'relay-worker');
+    expect(relay).toMatchObject({
+      state: 'quarantined',
+      restartsTotal: 4,
+      consecutiveFailures: 4,
+      dlqCount: 2,
+    });
+    expect(relay?.lastError).toContain('~/');
+
+    expect(snap.supervisors).toEqual([
+      {
+        supervisorId: 'sup-node-01',
+        version: '2.5.1',
+        runtimes: ['native', 'node 24.24.0'],
+        activeLeases: ['audit-bridge'],
+        updatedAt: '2026-12-11T05:00:00Z',
+      },
+    ]);
+
+    expect(snap.envelopes.find((e) => e.id === 'env-held-1')?.held).toBe(true);
+    expect(snap.service.supervisorId).toBe('sup-node-01');
+    expect(snap.service.failedExtensions).toEqual([
+      { name: 'broken-tap', reason: 'failed reading ~/secret/pkg' },
+    ]);
+
+    // Health omits Acked / In flight, uses Delivered instead of Events written, keeps Nacked & Queued inbound (>0)
+    const detail = await opFacade.getExtensionDetail('audit-bridge');
+    expect(detail.health).toEqual({
+      Delivered: '16',
+      Nacked: '2',
+      'Queued inbound': '3',
+    });
+
+    // NATS topology appends reported ABEXT_* buckets
+    const topo = await opFacade.getNatsTopology();
+    expect(topo.buckets.map((b) => b.name)).toContain('ABEXT_REGISTRY_bus');
+    expect(topo.buckets.map((b) => b.name)).toContain('ABEXT_DLQ_bus');
+
+    // Operator logs scrub tokens and embedded home paths
+    const logs = await opFacade.getExtensionLogs('audit-bridge');
+    expect(logs.lines[0]).toBe('booted with [REDACTED]');
+    expect(logs.lines[1]).toBe('read config at ~/.local/state/ext/data/config.json and ~/secret/pkg/entry.mjs');
+    const fakeWinPath = ['C:', `${'Us'}ers`, 'bob', 'app.log'].join('\\');
+    expect(scrubLogLine(`path ${fakeWinPath}`)).toBe('path ~/app.log');
   });
 });

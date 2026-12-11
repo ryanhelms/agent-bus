@@ -20,6 +20,7 @@ export interface DataTableProps<TRow> {
   readonly error?: string | null;
   readonly empty: EmptyStateProps;
   readonly selectedKey?: string | null;
+  readonly fit?: boolean;
   readonly onSelect?: (row: TRow) => void;
   readonly onRetry?: () => void;
 }
@@ -33,6 +34,7 @@ export function DataTable<TRow>({
   error = null,
   empty,
   selectedKey = null,
+  fit,
   onSelect,
   onRetry,
 }: DataTableProps<TRow>) {
@@ -49,7 +51,7 @@ export function DataTable<TRow>({
         const visibleColumns = columns.filter(
           (col) => !col.hasValue || items.some((row) => col.hasValue!(row)),
         );
-        const fitNarrow = visibleColumns.length <= 3;
+        const fitNarrow = fit ?? visibleColumns.length <= 3;
         return (
           <div className="data-table-wrap">
             <table className={fitNarrow ? 'data-table data-table--fit' : 'data-table'}>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { activePausedAdapters, totalExtensionDlq } from './domain/selectors';
+import { activePausedAdapters, extensionAttentionCount } from './domain/selectors';
 import type { NavTab, ThemePreference } from './domain/types';
 import { CommandPalette, type PaletteItem } from './organisms/CommandPalette';
 import { KillSwitchBanner } from './organisms/KillSwitchBanner';
@@ -52,7 +52,7 @@ export function App() {
   const paletteOpen = paletteOpenSignal.value;
 
   const pausedAdapters = activePausedAdapters(snap?.adapters ?? []);
-  const dlqTotal = totalExtensionDlq(snap);
+  const extAttentionCount = extensionAttentionCount(snap);
   const pendingEnrollCount = snap?.enrollment.pending.length ?? 0;
 
   const paletteItems: PaletteItem[] = [
@@ -123,7 +123,7 @@ export function App() {
           connection={conn}
           mode={mode}
           actingOperator={operator}
-          dlqTotal={dlqTotal}
+          extensionAttentionCount={extAttentionCount}
           pendingEnrollCount={pendingEnrollCount}
           showRailToggle={route.tab === 'trace'}
           railOpen={railOpen}

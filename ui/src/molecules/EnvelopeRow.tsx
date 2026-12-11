@@ -9,6 +9,7 @@ export interface EnvelopeRowProps {
   readonly envelope: EnvelopeRecord;
   readonly displayName: string;
   readonly selected: boolean;
+  readonly showHeld?: boolean;
   readonly parentSubject?: string | null;
   readonly onSelect: (id: string) => void;
   readonly onJumpParent?: (id: string) => void;
@@ -18,6 +19,7 @@ export function EnvelopeRow({
   envelope,
   displayName,
   selected,
+  showHeld = false,
   parentSubject,
   onSelect,
   onJumpParent,
@@ -31,6 +33,7 @@ export function EnvelopeRow({
     envelope.needs !== 'none' ||
     Boolean(envelope.replyTo) ||
     envelope.refs.length > 0 ||
+    showHeld ||
     Boolean(expiresLabel) ||
     longBody;
 
@@ -76,6 +79,7 @@ export function EnvelopeRow({
               {envelope.refs.length} {envelope.refs.length === 1 ? 'ref' : 'refs'}
             </span>
           ) : null}
+          {showHeld ? <span className="text-muted">held for quiet hours</span> : null}
           {expiresLabel ? <span className="text-muted">expires {expiresLabel}</span> : null}
           {longBody ? (
             <button

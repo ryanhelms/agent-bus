@@ -7,6 +7,7 @@ import {
   filterEnvelopesByScope,
   formatPeerFacts,
   formatRoomPresence,
+  isOwnMailboxEnvelope,
   priorityOf,
   sortRoomsByActivity,
   unreadPriorityCount,
@@ -24,6 +25,7 @@ import { RoomRail } from '../organisms/RoomRail';
 import {
   actingOperatorSignal,
   actionErrorSignal,
+  composerNoticesSignal,
   loadArchivedRooms,
   loadErrorSignal,
   loadStatusSignal,
@@ -49,6 +51,7 @@ export function TracePage() {
   const operator = actingOperatorSignal.value;
   const railOpen = railOpenSignal.value;
   const actionError = actionErrorSignal.value;
+  const composerNotices = composerNoticesSignal.value;
   const replyTargetId = replyTargetIdSignal.value;
 
   const envelopes = snap?.envelopes ?? [];
@@ -146,14 +149,7 @@ export function TracePage() {
   let inspectorNode = null;
   if (selectedEnv) {
     const canAckSelected = mode === 'operator' && canOperatorAck(selectedEnv, operator, selfIdentity);
-    const isOwnMailbox = Boolean(
-      selfIdentity &&
-        !selectedEnv.room &&
-        (selectedEnv.to.toLowerCase() === selfIdentity.toLowerCase() ||
-          (operator &&
-            (selectedEnv.to.toLowerCase() === operator.handle.toLowerCase() ||
-              selectedEnv.to.toLowerCase() === `@${operator.handle.toLowerCase()}`))),
-    );
+    const isOwnMailbox = isOwnMailboxEnvelope(selectedEnv, mode, selfIdentity, operator);
     const selectedLabel = actorLabels.get(selectedEnv.from) ?? selectedEnv.fromAlias;
     inspectorNode = (
       <Inspector
@@ -270,11 +266,13 @@ export function TracePage() {
           }
           renderRow={(env) => {
             const parent = env.replyTo ? envById.get(env.replyTo) : undefined;
+            const showHeld = env.held && !env.handled && isOwnMailboxEnvelope(env, mode, selfIdentity, operator);
             return (
               <EnvelopeRow
                 envelope={env}
                 displayName={actorLabels.get(env.from) ?? env.fromAlias}
                 selected={selectedEnv?.id === env.id}
+                showHeld={showHeld}
                 parentSubject={parent?.subject ?? null}
                 onSelect={(id) => selectItem({ kind: 'env', id })}
                 onJumpParent={(id) => selectItem({ kind: 'env', id })}
@@ -297,6 +295,7 @@ export function TracePage() {
             markers={snap?.protocol.head?.markers ?? []}
             replyingTo={replyingTo}
             error={actionError}
+            notices={composerNotices}
             onClearReply={() => {
               replyTargetIdSignal.value = null;
             }}

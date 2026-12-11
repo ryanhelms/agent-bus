@@ -27,6 +27,8 @@ export type ActionName =
   | 'adapter_resume'
   | 'extension_pause'
   | 'extension_resume'
+  | 'extension_restart'
+  | 'extension_unquarantine'
   | 'protocol_reload';
 
 export interface ActionError extends Error {
@@ -272,6 +274,28 @@ export const ACTIONS: Readonly<Record<ActionName, ActionDefinition>> = {
         throw createActionError(400, 'invalid_payload', 'Invalid extension name');
       }
       return ['extension', 'resume', ...operatorFlags(operator), name];
+    },
+  },
+  extension_restart: {
+    mode: 'operator',
+    refreshAfter: true,
+    toArgs(payload, operator) {
+      const name = reqStr(payload, 'name', 32);
+      if (!EXTENSION_NAME_RE.test(name)) {
+        throw createActionError(400, 'invalid_payload', 'Invalid extension name');
+      }
+      return ['extension', 'restart', ...operatorFlags(operator), name];
+    },
+  },
+  extension_unquarantine: {
+    mode: 'operator',
+    refreshAfter: true,
+    toArgs(payload, operator) {
+      const name = reqStr(payload, 'name', 32);
+      if (!EXTENSION_NAME_RE.test(name)) {
+        throw createActionError(400, 'invalid_payload', 'Invalid extension name');
+      }
+      return ['extension', 'unquarantine', ...operatorFlags(operator), name];
     },
   },
   protocol_reload: {
