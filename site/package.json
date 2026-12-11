@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@ryanhelms/tokens": "^0.15.0",
-    "@ryanhelms/ui": "^0.18.1",
+    "@ryanhelms/ui": "^0.19.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "@ryanhelms/docs": "^0.3.1"
