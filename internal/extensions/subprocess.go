@@ -17,7 +17,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/ryanhelms/agent-bus/internal/canonical"
@@ -25,7 +24,10 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/secrets"
 )
 
-const SubprocessProtocolVersion = 1
+const (
+	SubprocessProtocolVersion = 1
+	maxStderrRingLines        = 200
+)
 
 var (
 	sha256Hex64Re    = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -303,6 +305,7 @@ func (s *SubprocessExtension) Start(ctx context.Context, extCtx ExtensionContext
 	}
 
 	cmd := exec.Command(s.command, s.args...)
+	configureProcessGroup(cmd)
 	if s.cwd != "" {
 		cmd.Dir = s.cwd
 	}
@@ -476,11 +479,41 @@ func (s *SubprocessExtension) readStderr(r io.Reader) {
 		}
 		s.mu.Lock()
 		s.stderrLines = append(s.stderrLines, line)
-		if len(s.stderrLines) > 64 {
-			s.stderrLines = s.stderrLines[len(s.stderrLines)-64:]
+		if len(s.stderrLines) > maxStderrRingLines {
+			s.stderrLines = s.stderrLines[len(s.stderrLines)-maxStderrRingLines:]
 		}
 		s.mu.Unlock()
 	}
+}
+
+// RecentStderr returns up to `limit` most recent secret-scrubbed stderr lines from the worker.
+func (s *SubprocessExtension) RecentStderr(limit int) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.stderrLines) == 0 {
+		return []string{}
+	}
+	if limit <= 0 || limit >= len(s.stderrLines) {
+		return slices.Clone(s.stderrLines)
+	}
+	return slices.Clone(s.stderrLines[len(s.stderrLines)-limit:])
+}
+
+// PID returns the OS process ID of the active worker process, or 0 if not running.
+func (s *SubprocessExtension) PID() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.alive || s.cmd == nil || s.cmd.Process == nil {
+		return 0
+	}
+	return s.cmd.Process.Pid
+}
+
+// ExitCh returns a channel closed when the current subprocess exits, or nil if never started.
+func (s *SubprocessExtension) ExitCh() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exitCh
 }
 
 func (s *SubprocessExtension) waitChild(cmd *exec.Cmd, exitCh chan struct{}, pipesWG *sync.WaitGroup) {
@@ -801,15 +834,11 @@ func (s *SubprocessExtension) Stop(ctx context.Context) error {
 		select {
 		case <-exitCh:
 		case <-time.After(1 * time.Second):
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-			}
+			terminateProcessGroup(cmd)
 			select {
 			case <-exitCh:
 			case <-time.After(2 * time.Second):
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
-				}
+				killProcessGroup(cmd)
 				select {
 				case <-exitCh:
 				case <-time.After(1 * time.Second):

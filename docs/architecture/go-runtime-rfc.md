@@ -3,16 +3,16 @@ type: Architecture
 title: Go v2 Runtime Architecture
 description: Single-binary Go v2.3 module boundaries, pure-Go crypto and TLS, typed Protobuf v2 wire framing, thin multi-harness plugin layout, and CI verification gates.
 status: stable
-tags: [architecture, go, runtime, crypto, protobuf, mcp, plugin, v2.3]
+tags: [architecture, go, runtime, crypto, protobuf, mcp, plugin, supervisor, v2.5]
 generated:
-  by: antigravity/2.4.2
-  at: "2026-12-11T03:15:00Z"
+  by: antigravity/2.5.0
+  at: "2026-12-11T04:35:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# Agent Bus Go v2 Runtime Architecture (`v2.4.2`)
+# Agent Bus Go v2 Runtime Architecture (`v2.5.0`)
 
-`agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/`. It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`77` tools + `2` subscribable resources + `4` resource templates), deployable GitHub Release extension packages persisted in JetStream KV + Object Store (`ABEXT_REGISTRY_<ns>` / `ABEXT_BLOBS_<ns>`), signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
+`agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/` and a default polyglot OCI container image (`Go + Node 24 + Python 3`, non-root `65532:65532`). It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`82` tools + `2` subscribable resources + `4` resource templates), a live language-agnostic `ExtensionSupervisor` backed by 6 JetStream buckets (`ABEXT_REGISTRY/BLOBS/STATE/LEASES/CHECKPOINT/DLQ_<ns>`) and Control Bus RPCs, signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
 
 ## 1. Core Architectural Invariants
 
@@ -28,7 +28,7 @@ stale_after: "2027-06-10T00:00:00Z"
 | Package | Architectural Role | Responsibility |
 | --- | --- | --- |
 | `cmd/agent-bus` | Entrypoint | Wires `cli.Run` with `service`, `setup`, and `updater` handlers and returns POSIX exit codes (`0`/`1`/`2`/`3`/`4`). |
-| `internal/version` | Release Metadata | `Version` (`2.3.1`), `WireVersion` (`1.4.0`), `WireVersions` (`["1.4.0", "2.0.0"]`), `DefaultWireCodec` (`auto`), `SenderTag`, and `--version --json` descriptor. |
+| `internal/version` | Release Metadata | `Version` (`2.5.0`), `WireVersion` (`1.4.0`), `WireVersions` (`["1.4.0", "2.0.0"]`), `DefaultWireCodec` (`auto`), `SenderTag`, and `--version --json` descriptor. |
 | `internal/errors` | Error Taxonomy | Canonical `BusError` catalog (`category`, `retryable`, `cliExit`, `mcpCode`) aligned with `lib/errors.mjs`. |
 | `internal/canonical` | Canonicalizer | Deterministic canonical JSON bytes, `DecodeRaw`, `DropUnsafeKeys`, `DeepMerge`. |
 | `internal/crypto` | Crypto Primitives | Ed25519 domain signatures, X25519+HKDF-SHA256+AES-256-GCM grant seal/open, 8-word fingerprints, NKeys Curve `xkv1`. |
@@ -48,12 +48,12 @@ stale_after: "2027-06-10T00:00:00Z"
 | `internal/authority` | Messaging Authority | `Authority` serving `ABUS_<ns>` and `ABNONCE_<ns>`, session auth verification, dual-codec RPC dispatch, room/post/barrier ordering, stream provisioning. |
 | `internal/router` | Router Facade | Coordinates outbound/inbound pipelines (blocking secrets in `subject`/`body`/`refs[]`), `RoomManager` (blocking secrets in room `purpose`/`subject`/`refs[]`, `Viewers()`), `kind: "person"` directory verification, and `NotificationCoordinator`. |
 | `internal/enroll` | Out-of-Band Enrollment | `FileStore`/`KeychainStore`/`EnvStore`, `Enroller`, `EnrollBlob` v2 (X25519 + Ed25519), standing `AutoState` rules, `enroll exec`. |
-| `internal/extensions` | Backbone Extensions | `ExtensionHost` (ordered pipeline, circuit breaker, DLQ, checkpoints), `Wiretap` (`json`/`protobuf`), `Slack`, `Webhook` (HMAC-SHA-256), `Subprocess` (SHA-256 pinned NDJSON JSON-RPC 2.0), `Fake`. |
+| `internal/extensions` | Backbone Extensions & Supervisor | `ExtensionHost` (ordered pipeline, circuit breaker, DLQ, checkpoints), live `ExtensionSupervisor` (`supervisor.go`, `driver.go`, PGID cleanup, KV Watch hot-reconcile, blue/green swaps, TTL leases, Control Bus RPCs), `Wiretap` (`json`/`protobuf`), `Slack`, `Webhook` (HMAC-SHA-256), `Subprocess` (SHA-256 pinned NDJSON JSON-RPC 2.0), `Fake`. |
 | `internal/tlsutil` | Pure-Go PKI | Private CA + ECDSA P-256 server cert/key generation, SAN validation, `0600` permission enforcement. |
 | `internal/bus` | Runtime Assembly | `bus.Open` context assembly with shared `natsutil.ConnectionPool` across Directory, Mailbox/Records, Protocol Registry, and NATS adapter, concurrent `BuildStatus`, `RunDoctor` + Linux `/proc/<pid>/stat` zombie detection, `WatchInbox` (with lease heartbeat), `Outstanding` requests, `ExtensionSummary`. |
 | `internal/service` | Service & Setup Facade | Embedded `nats-server/v2` + Authority + `ExtensionHost`, `kardianos/service` + detached daemon fallback with preserved fallback ports, Linux zombie PID detection, profile CA/auth isolation (`WriteTrustedProfile`), idempotent `setup`. |
 | `internal/updater` | Signed Auto-Update | GitHub Releases manifest/checksum/Ed25519 verifier, ETag caching, CI/container auto-disable, preflight `--version --json`, graceful drain, atomic swap, 15s health check + rollback. |
-| `internal/mcp` | In-Process MCP Server | JSON-RPC 2.0 stdio server exposing 77 tools (`tools.go`, `tools_ops.go`), 2 subscribable push resources, and 4 parameterized URI templates (`resources.go`) with background lease renewal. |
+| `internal/mcp` | In-Process MCP Server | JSON-RPC 2.0 stdio server exposing 82 tools (`tools.go`, `tools_ops.go`), 2 subscribable push resources, and 4 parameterized URI templates (`resources.go`) with background lease renewal. |
 | `internal/cli` | CLI Command Registry | Declarative GNU flag parser (`parse.go`), secret-scrubbed JSON/human output, and all subcommands (`commands_*.go`). |
 
 ## 3. Thin Text-Only Marketplace Plugin (`plugins/agent-bus/`)

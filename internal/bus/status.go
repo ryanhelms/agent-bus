@@ -83,6 +83,13 @@ func ExtensionSummaryWithPool(ctx context.Context, cfg *config.Config, stateDir 
 		}
 		pmClose()
 	}
+	supStates := map[string]extensions.SupervisedExtensionState{}
+	if js, cc, rel, jsErr := OpenNatsJS(ctx, cfg, env, pool); jsErr == nil {
+		if _, stMap, sErr := extensions.ListSupervisorSnapshots(ctx, js, cc.Namespace); sErr == nil {
+			supStates = stMap
+		}
+		rel()
+	}
 
 	if nameFilter != "" {
 		foundStatic := extCfg != nil && extCfg[nameFilter] != nil
@@ -149,7 +156,7 @@ func ExtensionSummaryWithPool(ctx context.Context, cfg *config.Config, stateDir 
 		if mode == "" {
 			mode = rec.Manifest.DefaultMode
 		}
-		out[rec.Name] = secrets.RedactDeep(map[string]any{
+		row := map[string]any{
 			"type":              rec.Manifest.Type,
 			"mode":              mode,
 			"enabled":           rec.Enabled,
@@ -168,7 +175,36 @@ func ExtensionSummaryWithPool(ctx context.Context, cfg *config.Config, stateDir 
 			"entrypoint_sha256": rec.EntrypointSHA256,
 			"install_dir":       extensions.PackageInstallDir(stateDir, rec.Name, rec.Version, rec.TarballSHA256),
 			"data_dir":          extensions.PackageDataDir(stateDir, rec.Name),
-		})
+		}
+		if ss, ok := supStates[rec.Name]; ok {
+			row["fsm_state"] = ss.FSMState
+			row["supervisor_id"] = ss.SupervisorID
+			row["driver"] = ss.Driver
+			row["runtime"] = ss.Runtime
+			row["pid"] = ss.PID
+			row["started_at"] = ss.StartedAt
+			row["restarts_total"] = ss.RestartsTotal
+			row["consecutive_failures"] = ss.ConsecutiveFailures
+			if ss.NextRetryAt != "" {
+				row["next_retry_at"] = ss.NextRetryAt
+			}
+			if ss.LastError != "" {
+				row["last_error"] = ss.LastError
+			}
+			if ss.Health != nil {
+				row["health"] = ss.Health
+			}
+			if ss.LastSeq > 0 {
+				row["last_seq"] = ss.LastSeq
+			}
+			if ss.DLQCount > len(dlq) {
+				row["dlq_count"] = ss.DLQCount
+			}
+			if ss.Paused {
+				row["paused"] = true
+			}
+		}
+		out[rec.Name] = secrets.RedactDeep(row)
 	}
 	return out, nil
 }

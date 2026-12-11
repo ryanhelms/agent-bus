@@ -1,12 +1,17 @@
 package mcp
 
 import (
+	"archive/tar"
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -408,6 +413,8 @@ func TestOperationalToolsListAndSchemas(t *testing.T) {
 		"extension_health", "extension_run", "extension_dlq",
 		"extension_install", "extension_installed", "extension_upgrade",
 		"extension_uninstall", "extension_enable", "extension_disable",
+		"extension_supervisor_status", "extension_restart", "extension_unquarantine",
+		"extension_logs", "extension_update_config",
 		"enroll_key", "enroll_request", "enroll_pending", "enroll_accept", "enroll_auto_status",
 		"nats_provision", "nats_provision_mailbox", "nats_grants",
 	}
@@ -427,7 +434,8 @@ func TestOperationalToolsListAndSchemas(t *testing.T) {
 	// Verify readOnlyHint annotations on read-only operational tools.
 	for _, ro := range []string{
 		"setup_status", "config_explain", "service_logs", "update_check",
-		"wait", "extension_health", "extension_installed", "enroll_pending", "enroll_auto_status", "nats_grants",
+		"wait", "extension_health", "extension_installed", "extension_supervisor_status", "extension_logs",
+		"enroll_pending", "enroll_auto_status", "nats_grants",
 	} {
 		if byName[ro].Annotations["readOnlyHint"] != true {
 			t.Fatalf("tool %q expected readOnlyHint=true, got %+v", ro, byName[ro].Annotations)
@@ -1316,7 +1324,9 @@ func TestNatsGrantsAndProvisioning(t *testing.T) {
 	var provOut map[string]any
 	_ = json.Unmarshal([]byte(txt), &provOut)
 	if provOut["event_stream"] != "ABUS_team" || provOut["nonce_stream"] != "ABNONCE_team" ||
-		provOut["extension_registry_bucket"] != "ABEXT_REGISTRY_team" || provOut["extension_blobs_bucket"] != "ABEXT_BLOBS_team" {
+		provOut["extension_registry_bucket"] != "ABEXT_REGISTRY_team" || provOut["extension_blobs_bucket"] != "ABEXT_BLOBS_team" ||
+		provOut["extension_state_bucket"] != "ABEXT_STATE_team" || provOut["extension_leases_bucket"] != "ABEXT_LEASES_team" ||
+		provOut["extension_checkpoint_bucket"] != "ABEXT_CHECKPOINT_team" || provOut["extension_dlq_bucket"] != "ABEXT_DLQ_team" {
 		t.Fatalf("unexpected nats_provision result: %+v", provOut)
 	}
 	// Idempotent second call succeeds cleanly
@@ -1789,5 +1799,195 @@ func TestMCPInboxChronologicalOrdering(t *testing.T) {
 	_ = json.Unmarshal([]byte(chrTxt), &chrRows)
 	if len(chrRows) < 2 || chrRows[0]["id"] != idInfo || chrRows[1]["id"] != idAct {
 		t.Fatalf("expected chronological order [%s, %s], got %s", idInfo, idAct, chrTxt)
+	}
+}
+
+func TestMCPExtensionSupervisorTools(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	ns, err := natsserver.NewServer(&natsserver.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ns.Start()
+	defer ns.Shutdown()
+	if !ns.ReadyForConnections(10 * time.Second) {
+		t.Fatal("nats not ready")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cc := natsutil.ClientConfig{Servers: []string{ns.ClientURL()}, Namespace: "mcpsup", Provision: true}
+	js, err := natsutil.OpenJetStream(ctx, cc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer js.Close()
+	if _, _, err := js.ProvisionNamespaceStreams(ctx, "mcpsup"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.ProvisionExtensionBuckets("mcpsup"); err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(tmp, "root")
+	cfgPath := filepath.Join(home, ".config", "agent-bus", "config.json")
+	_ = os.MkdirAll(filepath.Dir(cfgPath), 0o700)
+	rawCfg, _ := json.MarshalIndent(map[string]any{
+		"agent":  "agent-alpha",
+		"root":   root,
+		"routes": []string{"nats"},
+		"adapters": map[string]any{
+			"nats": map[string]any{
+				"type":      "nats",
+				"servers":   []string{ns.ClientURL()},
+				"namespace": "mcpsup",
+				"provision": true,
+			},
+		},
+	}, "", "  ")
+	_ = os.WriteFile(cfgPath, rawCfg, 0o600)
+	env := map[string]string{
+		"HOME":             home,
+		"XDG_CONFIG_HOME":  filepath.Join(home, ".config"),
+		"AGENT_BUS_CONFIG": cfgPath,
+		"AGENT_BUS_ROOT":   root,
+		"PATH":             os.Getenv("PATH"),
+	}
+
+	sup, err := extensions.NewExtensionSupervisor(ctx, extensions.SupervisorOptions{
+		SupervisorID:       "mcp-sup-1",
+		JS:                 js,
+		NatsConfig:         cc,
+		Env:                env,
+		StateDir:           filepath.Join(root, "state"),
+		LeaseTTL:           3 * time.Second,
+		LeaseRenewInterval: 1 * time.Second,
+		ReconcileInterval:  200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup.Close(context.Background()) }()
+
+	// Seed a real JSON-RPC Node extension directly into ABEXT_REGISTRY_mcpsup + ABEXT_BLOBS_mcpsup.
+	workerSrc := []byte(`
+import readline from "node:readline";
+process.stderr.write("mcp-sup-worker started safely\n");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const s = line.trim();
+  if (!s) return;
+  const req = JSON.parse(s);
+  if (req.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocol_version: 1, capabilities: { tap: true, rooms: true } } }) + "\n");
+  } else if (req.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\n");
+    process.exit(0);
+  } else {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\n");
+  }
+});
+`)
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: "scripts/ext.mjs", Mode: 0o644, Size: int64(len(workerSrc))})
+	_, _ = tw.Write(workerSrc)
+	_ = tw.Close()
+	_ = gz.Close()
+	tarBytes := tarBuf.Bytes()
+	tarSum := fmt.Sprintf("%x", sha256.Sum256(tarBytes))
+	epSum := fmt.Sprintf("%x", sha256.Sum256(workerSrc))
+
+	pkgStore, err := extensions.NewNatsPackageStoreWithClient(js, "mcpsup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pkgStore.PutPackage(ctx, &extensions.InstalledExtensionRecord{
+		SchemaVersion:    2,
+		Name:             "mcp-sup-ext",
+		Version:          "0.1.0",
+		Repository:       "example/mcp-sup-ext",
+		ReleaseTag:       "v0.1.0",
+		BlobKey:          extensions.PackageBlobKey("mcp-sup-ext", "0.1.0", tarSum),
+		TarballSHA256:    tarSum,
+		EntrypointSHA256: epSum,
+		Enabled:          true,
+		Mode:             extensions.ModeTap,
+		Manifest: extensions.ExtensionManifest{
+			SchemaVersion:   2,
+			Name:            "mcp-sup-ext",
+			Version:         "0.1.0",
+			ProtocolVersion: extensions.SubprocessProtocolVersion,
+			Repository:      "example/mcp-sup-ext",
+			ReleaseTag:      "v0.1.0",
+			Type:            "subprocess",
+			DefaultMode:     extensions.ModeTap,
+			Runtime: extensions.ExtensionRuntimeSpec{
+				Kind:       "subprocess",
+				Command:    "node",
+				MinVersion: "18.0.0",
+				Entrypoint: "scripts/ext.mjs",
+			},
+			Capabilities: extensions.Capabilities{Tap: true, Rooms: true},
+			Artifact:     extensions.ExtensionArtifactSpec{Filename: "mcp-sup-ext.tar.gz", SHA256: tarSum, EntrypointSHA256: epSum},
+		},
+	}, tarBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(ServerOptions{CWD: tmp, Env: env})
+
+	// 1. Poll extension_supervisor_status until mcp-sup-ext reaches ready!
+	deadline := time.Now().Add(10 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		txt, isErr, rpcErr := callToolJSON(t, srv, env, "extension_supervisor_status", map[string]any{})
+		if rpcErr == nil && !isErr && strings.Contains(txt, `"fsm_state":"ready"`) && strings.Contains(txt, `"mcp-sup-1"`) {
+			ready = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("expected extension_supervisor_status to report mcp-sup-ext ready")
+	}
+
+	// 2. extension_logs fetches scrubbed stderr ring buffer via Control Bus RPC.
+	logsTxt, isErr, rpcErr := callToolJSON(t, srv, env, "extension_logs", map[string]any{"name": "mcp-sup-ext", "lines": 20})
+	if rpcErr != nil || isErr || !strings.Contains(logsTxt, "mcp-sup-worker started safely") {
+		t.Fatalf("unexpected extension_logs output: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, logsTxt)
+	}
+
+	// 3. extension_update_config updates rooms/markers live in ABEXT_REGISTRY_mcpsup.
+	updTxt, isErr, rpcErr := callToolJSON(t, srv, env, "extension_update_config", map[string]any{
+		"name":    "mcp-sup-ext",
+		"rooms":   []any{"ops-*"},
+		"markers": []any{"HANDOFF"},
+	})
+	if rpcErr != nil || isErr || !strings.Contains(updTxt, "ops-*") || !strings.Contains(updTxt, "HANDOFF") {
+		t.Fatalf("unexpected extension_update_config output: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, updTxt)
+	}
+
+	// 4. extension_restart & extension_unquarantine return ok=true via Control Bus RPC.
+	rstTxt, isErr, rpcErr := callToolJSON(t, srv, env, "extension_restart", map[string]any{"name": "mcp-sup-ext"})
+	if rpcErr != nil || isErr || !strings.Contains(rstTxt, `"action":"restart"`) {
+		t.Fatalf("unexpected extension_restart output: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, rstTxt)
+	}
+	unqTxt, isErr, rpcErr := callToolJSON(t, srv, env, "extension_unquarantine", map[string]any{"name": "mcp-sup-ext"})
+	if rpcErr != nil || isErr || !strings.Contains(unqTxt, `"action":"unquarantine"`) {
+		t.Fatalf("unexpected extension_unquarantine output: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, unqTxt)
 	}
 }

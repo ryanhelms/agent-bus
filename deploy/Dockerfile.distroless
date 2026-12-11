@@ -1,0 +1,21 @@
+# Minimal distroless Go-only OCI image for agent-bus (native/Go extensions only).
+# Use deploy/Dockerfile.goreleaser or the root Dockerfile for the default polyglot
+# image (Go + Node 24 + Python 3) required by Node/Python subprocess extensions.
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY agent-bus /usr/local/bin/agent-bus
+
+ENV HOME=/tmp \
+    AGENT_BUS_ROOT=/data
+
+WORKDIR /data
+VOLUME ["/data"]
+EXPOSE 4222
+
+USER 65532:65532
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/agent-bus", "service", "status", "--healthy", "--root", "/data", "--json"]
+
+ENTRYPOINT ["/usr/local/bin/agent-bus"]
+CMD ["service", "run", "--foreground", "--host", "0.0.0.0"]

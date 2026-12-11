@@ -32,6 +32,7 @@ type PackageStore interface {
 	DeleteBlob(ctx context.Context, blobKey string) error
 	DeletePackage(ctx context.Context, name string) error
 	SetEnabled(ctx context.Context, name string, enabled bool) (*InstalledExtensionRecord, error)
+	UpdateRecord(ctx context.Context, rec *InstalledExtensionRecord) (*InstalledExtensionRecord, error)
 	Close() error
 }
 
@@ -250,6 +251,16 @@ func (s *NatsPackageStore) SetEnabled(ctx context.Context, name string, enabled 
 		return nil, buserr.New("not_found", "extension "+name+" is not installed")
 	}
 	rec.Enabled = enabled
+	return s.UpdateRecord(ctx, rec)
+}
+
+func (s *NatsPackageStore) UpdateRecord(_ context.Context, rec *InstalledExtensionRecord) (*InstalledExtensionRecord, error) {
+	if rec == nil {
+		return nil, buserr.New("bad_package", "extension record is nil")
+	}
+	if err := ValidateExtensionManifest(&rec.Manifest); err != nil {
+		return nil, err
+	}
 	rec.UpdatedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	kv, err := s.js.KV(s.registryBucket, true)
 	if err != nil {
@@ -409,6 +420,16 @@ func (f *FilePackageStore) SetEnabled(ctx context.Context, name string, enabled 
 		return nil, buserr.New("not_found", "extension "+name+" is not installed")
 	}
 	rec.Enabled = enabled
+	return f.UpdateRecord(ctx, rec)
+}
+
+func (f *FilePackageStore) UpdateRecord(_ context.Context, rec *InstalledExtensionRecord) (*InstalledExtensionRecord, error) {
+	if rec == nil {
+		return nil, buserr.New("bad_package", "extension record is nil")
+	}
+	if err := ValidateExtensionManifest(&rec.Manifest); err != nil {
+		return nil, err
+	}
 	rec.UpdatedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	raw, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -687,6 +708,59 @@ func (pm *PackageManager) Upgrade(ctx context.Context, nameOrSpec string, opts I
 	}
 	res.Upgraded = true
 	return res, nil
+}
+
+// UpdateConfigOptions parameterizes live config edits for an installed extension package.
+type UpdateConfigOptions struct {
+	Mode       string
+	Rooms      []string
+	SetRooms   bool
+	Markers    []string
+	SetMarkers bool
+	EnvVars    []string
+	SetEnvVars bool
+}
+
+// UpdateConfig mutates an installed extension's mode/rooms/markers/env_vars in PackageStore
+// without reinstalling, triggering zero-restart hot reconciliation in ExtensionSupervisor.
+func (pm *PackageManager) UpdateConfig(ctx context.Context, name string, opts UpdateConfigOptions) (*InstalledExtensionRecord, error) {
+	if !extPackageNameRe.MatchString(name) {
+		return nil, buserr.New("usage", fmt.Sprintf("invalid extension name %q", name))
+	}
+	rec, err := pm.Store.GetRecord(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, buserr.New("not_found", "extension "+name+" is not installed")
+	}
+	if opts.Mode != "" {
+		if !slices.Contains(ValidModes, opts.Mode) {
+			return nil, buserr.New("bad_config", fmt.Sprintf("invalid extension mode %q", opts.Mode))
+		}
+		rec.Mode = opts.Mode
+	}
+	if opts.SetRooms {
+		rec.Rooms = slices.Clone(opts.Rooms)
+	}
+	if opts.SetMarkers {
+		upper := make([]string, 0, len(opts.Markers))
+		for _, m := range opts.Markers {
+			if s := strings.ToUpper(strings.TrimSpace(m)); s != "" {
+				upper = append(upper, s)
+			}
+		}
+		rec.Markers = upper
+	}
+	if opts.SetEnvVars {
+		for _, k := range opts.EnvVars {
+			if !envVarNameRe.MatchString(k) {
+				return nil, buserr.New("bad_config", fmt.Sprintf("invalid env_vars entry %q", k))
+			}
+		}
+		rec.EnvVars = slices.Clone(opts.EnvVars)
+	}
+	return pm.Store.UpdateRecord(ctx, rec)
 }
 
 // Uninstall removes an extension from PackageStore and removes its local unpacked package cache

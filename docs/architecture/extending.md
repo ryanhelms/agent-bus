@@ -3,16 +3,16 @@ type: Guide
 title: Extending Agent Bus
 description: Three-tier pluggability model across the Go v2.3 runtime and Node SDK covering BackboneExtension, WiretapExtension JSON/Protobuf sinks, out-of-process NDJSON JSON-RPC sidecars, HMAC-signed webhooks, InterceptorPipeline, and custom adapters.
 status: stable
-tags: [extending, plugins, webhooks, subprocess, wiretap, interceptors, v2.3]
+tags: [extending, plugins, supervisor, webhooks, subprocess, wiretap, interceptors, v2.5]
 generated:
-  by: antigravity/2.4.2
-  at: "2026-12-11T03:15:00Z"
+  by: antigravity/2.5.0
+  at: "2026-12-11T04:35:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
 # Extending `agent-bus`
 
-This guide covers every supported extension seam in `agent-bus` (`v2.4.2`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations, deployable GitHub Release extension packages persisted in NATS JetStream, and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
+This guide covers every supported extension seam in `agent-bus` (`v2.5.0`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations, deployable GitHub Release extension packages orchestrated live by the language-agnostic `ExtensionSupervisor` over NATS JetStream, and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
 
 ---
 
@@ -331,15 +331,15 @@ export function verifyWebhookSignature(rawBody, timestamp, headerSig, signingKey
 
 ---
 
-## 5.5. Deployable GitHub Release Extension Packages & JetStream Auto-Load (`v2.4.0+`)
+## 5.5. Deployable GitHub Release Extension Packages & Live `ExtensionSupervisor` (`v2.4.0+` / `v2.5.0+`)
 
-Out-of-process `SubprocessExtension` packages can be distributed directly via **GitHub Releases**, verified fail-closed, stored persistently in **NATS JetStream** (or local filesystem fallback for `routes: ["local"]`), and automatically hydrated and started whenever `agent-bus service` or `agent-bus nats serve` boots — with zero network access to GitHub required at server startup.
+Out-of-process `SubprocessExtension` packages can be distributed directly via **GitHub Releases**, verified fail-closed, stored persistently in **NATS JetStream** (or local filesystem fallback for `routes: ["local"]`), and orchestrated continuously with zero server restarts by the language-agnostic **`ExtensionSupervisor`** (`v2.5.0+`) inside `agent-bus service` and `agent-bus nats serve`.
 
-### Required GitHub Release Assets (`extension.json` v1 Contract)
+### Required GitHub Release Assets (`extension.json` v1 / v2 Contract)
 
 Each release publishes three assets:
 
-1. `extension.json` (`schema_version: 1`, `protocol_version: 1`, `name` matching `^[a-z0-9][a-z0-9-]{0,31}$`, `type: "subprocess"`, `default_mode`, `runtime`, `capabilities`, `default_filters`, `env_vars`, and `artifact`).
+1. `extension.json` (`schema_version: 1` or `2`, `protocol_version: 1`, `name` matching `^[a-z0-9][a-z0-9-]{0,31}$`, `type: "subprocess"`, `default_mode`, `runtime` — with optional v2 `kind: "subprocess" | "wasm" | "oci"` and `ipc: "stdio-jsonrpc-v1"`, optional v2 `supervision: { restart_policy, max_restarts_per_minute, health_interval_seconds, memory_mb, network }`, `capabilities`, `default_filters`, `env_vars`, and `artifact`).
 2. `<name>-v<version>.tar.gz` — flat relative-path archive (no leading `/`, no `..`, no symlinks/hardlinks/devices, no extra top-level wrapper folder) unpacking directly into `${EXTENSION_DIR}`.
 3. `checksums.txt` — standard `sha256sum` lines covering both `extension.json` and `<name>-v<version>.tar.gz`.
 
@@ -377,9 +377,10 @@ Each release publishes three assets:
   - `${EXTENSION_DIR}` — immutable unpacked package directory (`<state>/extensions/packages/<name>/<version>-<sha256[:12]>`).
   - `${EXTENSION_DATA_DIR}` — persistent writable per-extension data directory (`<state>/extensions/data/<name>`, created `0700`).
   - `${EXTENSION_ENTRYPOINT}` — absolute path `${EXTENSION_DIR}/${runtime.entrypoint}` (automatically prepended for interpreter commands such as `node`/`python3` when omitted from `args`).
-- **JetStream persistence**: `agent-bus extension install <owner/repo>[@vX.Y.Z]` verifies `checksums.txt`, `extension.json`, `artifact.sha256`, `artifact.entrypoint_sha256`, every entry in `artifact.files_sha256`, and `runtime.min_version` fail-closed, then writes the verified tarball to JetStream Object Store **`ABEXT_BLOBS_<ns>`** before writing the manifest record to JetStream KV **`ABEXT_REGISTRY_<ns>`**.
-- **Offline startup hydration & fault isolation**: On `agent-bus service` or `agent-bus nats serve` start, `ExtensionHost` reconciles `ABEXT_REGISTRY_<ns>` via `CreateExtensionHostFaultIsolated`, hydrates any missing or tampered local cache offline from `ABEXT_BLOBS_<ns>` (re-verifying SHA-256 fail-closed), resolves working interpreter paths across Homebrew/user directories while skipping broken version-manager shims (e.g., `mise`/`asdf` under isolated `HOME` or minimal macOS `launchd` `PATH`), isolates any missing-runtime or startup failures into `service.json` `failed_extensions` (with scrubbed stderr detail) without crashing the Messaging Authority or blocking healthy extensions, and starts all healthy enabled extensions cleanly.
-- **Lifecycle commands & upgrades**: `extension install`, `extension installed`, `extension upgrade` (preserving `enabled`, `mode`, `rooms`, `markers`, and `env_vars` overrides across both `<name>[@tag]` and `<owner>/<repo>[@tag]` specs while garbage-collecting superseded Object Store blobs and local cache dirs), `extension uninstall [--purge-data]`, `extension enable`, `extension disable` (plus matching MCP tools `extension_install`, `extension_installed`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`). `nats provision` / MCP `nats_provision` also pre-provisions `ABEXT_REGISTRY_<ns>` and `ABEXT_BLOBS_<ns>`.
+- **Six JetStream supervisor buckets**: `nats provision` / MCP `nats_provision` and `service.Run` pre-provision `ABEXT_REGISTRY_<ns>` (desired package records), `ABEXT_BLOBS_<ns>` (Object Store verified tarballs), `ABEXT_STATE_<ns>` (live FSM state + `_supervisor.<id>` node heartbeats & runtime capabilities), `ABEXT_LEASES_<ns>` (distributed TTL exclusive execution leases), `ABEXT_CHECKPOINT_<ns>` (durable sequence checkpoints & pause flags), and `ABEXT_DLQ_<ns>` (dead-letter records).
+- **Zero-restart hot reconciliation & blue/green upgrades**: `ExtensionSupervisor` (`internal/extensions/supervisor.go`) watches `ABEXT_REGISTRY_<ns>` over JetStream KV Watch, evaluates host runtime capability via the GoF `RuntimeDriver` Strategy (`subprocess` + clean `wasm`/`oci` capability checks) *before* claiming a lease, hydrates missing/tampered caches offline from `ABEXT_BLOBS_<ns>`, executes blue/green swaps with automatic rollback if a new version fails handshake, isolates crash loops via exponential backoff + quarantine circuit breaking, cleans up entire process groups (`PGID`) on shutdown, captures 200-line scrubbed `stderr` ring buffers, and serves Control Bus Request-Reply RPCs on `<ns>.ext.ctrl.<name>.<op>` (`restart`, `unquarantine`, `logs`, `health`, `drain`, `dlq_replay`, `dlq_purge`).
+- **Polyglot container deployment**: The default `ghcr.io/ryanhelms/agent-bus` image (`deploy/Dockerfile.goreleaser` and root `Dockerfile`) bundles the static Go binary with **Node 24 LTS** and **Python 3** as non-root `65532:65532` so Go/native, Node.js, and Python extensions run out of the box in one deployable unit (`deploy/Dockerfile.distroless` remains available for lean Go-only deployments).
+- **Lifecycle & supervisor commands**: `extension install`, `extension installed`, `extension config` (`--mode`, `--rooms`/`--clear-rooms`, `--markers`/`--clear-markers`, `--env-vars`/`--clear-env-vars`), `extension upgrade` (preserving overrides and garbage-collecting superseded blobs/caches), `extension uninstall [--purge-data]`, `extension enable`, `extension disable`, `extension supervisor`, `extension restart`, `extension unquarantine`, and `extension logs [--lines N]` (plus matching MCP tools `extension_install`, `extension_installed`, `extension_update_config`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`, `extension_supervisor_status`, `extension_restart`, `extension_unquarantine`, and `extension_logs`).
 
 ---
 
