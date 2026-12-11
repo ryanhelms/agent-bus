@@ -1576,3 +1576,96 @@ func TestAuthorityRoomArchiveNoticeAndInviteRefsCrossCodec(t *testing.T) {
 		t.Fatal("timed out waiting for ROOM-ARCHIVED wakeup over NATS")
 	}
 }
+
+func TestNatsAdapterUpdateRoomClearsRefsAcrossBothCodecs(t *testing.T) {
+	url, stopBroker := startTestJetStreamServer(t)
+	defer stopBroker()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, codec := range []string{wire.CodecProtobufV2, wire.CodecJSONV1} {
+		t.Run(codec, func(t *testing.T) {
+			ns := "updrefs" + strings.ReplaceAll(codec, "-", "")
+			authJS, err := natsutil.OpenJetStream(ctx, natsutil.ClientConfig{
+				Servers:   []string{url},
+				Namespace: ns,
+				Provision: true,
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer authJS.Close()
+
+			readyCh := make(chan struct{})
+			auth, err := New(authJS, Options{
+				Client:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+				Provision: true,
+				OnReady:   func() { close(readyCh) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			authCtx, authCancel := context.WithCancel(ctx)
+			defer authCancel()
+			go func() { _ = auth.Serve(authCtx) }()
+			select {
+			case <-readyCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("authority did not become ready")
+			}
+
+			ad, err := adapters.NewNatsAdapter(adapters.NatsOptions{
+				Agent:     "owner-a",
+				Config:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+				WireCodec: codec,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ad.Close() }()
+
+			roomName := "clear-refs-" + strings.ReplaceAll(codec, "-", "")
+			if _, err := ad.CreateRoom(ctx, adapters.CreateRoomInput{
+				Name:    roomName,
+				Purpose: "initial",
+				Refs:    []string{"doc:one", "doc:two"},
+			}); err != nil {
+				t.Fatalf("CreateRoom: %v", err)
+			}
+
+			// Updating purpose with Refs=nil MUST preserve existing refs.
+			newPurpose := "updated purpose"
+			rmKeep, err := ad.UpdateRoom(ctx, adapters.UpdateRoomInput{
+				Name:    roomName,
+				Purpose: &newPurpose,
+			})
+			if err != nil {
+				t.Fatalf("UpdateRoom purpose only: %v", err)
+			}
+			if len(rmKeep.Refs) != 2 || rmKeep.Refs[0] != "doc:one" || rmKeep.Refs[1] != "doc:two" {
+				t.Fatalf("expected existing refs preserved when Refs=nil, got %v", rmKeep.Refs)
+			}
+
+			// Updating with non-nil empty Refs=[]string{} (--clear-refs) MUST clear all refs on the authority!
+			rmCleared, err := ad.UpdateRoom(ctx, adapters.UpdateRoomInput{
+				Name: roomName,
+				Refs: []string{},
+			})
+			if err != nil {
+				t.Fatalf("UpdateRoom clear refs: %v", err)
+			}
+			if len(rmCleared.Refs) != 0 {
+				t.Fatalf("expected UpdateRoom(Refs=[]string{}) to clear refs, got %v", rmCleared.Refs)
+			}
+			// Verify authority VisibleRoom also returns empty refs!
+			lookedUp, err := ad.VisibleRoom(ctx, roomName)
+			if err != nil {
+				t.Fatalf("VisibleRoom after clear: %v", err)
+			}
+			if len(lookedUp.Refs) != 0 {
+				t.Fatalf("expected VisibleRoom refs to be empty after clear, got %v", lookedUp.Refs)
+			}
+		})
+	}
+}

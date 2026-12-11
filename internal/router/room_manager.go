@@ -482,10 +482,14 @@ func (rm *RoomManager) Update(ctx context.Context, in adapters.UpdateRoomInput) 
 		}
 	}
 	if updated != nil {
+		refs := updated.Refs
+		if refs == nil {
+			refs = []string{}
+		}
 		patch := map[string]any{
 			"purpose": updated.Purpose,
 			"subject": updated.Subject,
-			"refs":    updated.Refs,
+			"refs":    refs,
 		}
 		_, _ = rm.router.State.MergeRoom(ctx, in.Name, patch)
 	}
