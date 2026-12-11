@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ryanhelms/agent-bus/internal/adapters"
 	"github.com/ryanhelms/agent-bus/internal/envelope"
+	"github.com/ryanhelms/agent-bus/internal/router"
 )
 
 func writeLocalBusConfig(t *testing.T, cfgPath, root, agent string) {
@@ -247,4 +249,98 @@ func TestOutstandingRequestsAndInboxAutoCloseReplies(t *testing.T) {
 		t.Fatalf("expected thr-direct unhandled=1 (only needs=ack remaining), got %v (%+v)", got, byThread["thr-direct"])
 	}
 	_ = bcARead.Close()
+}
+
+func TestWatchInboxAutoReceiptSendsAckAndLeavesOriginalUnhandled(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	sharedRoot := filepath.Join(tmp, "bus-root")
+	cfgA := filepath.Join(tmp, "alpha", "config.json")
+	cfgB := filepath.Join(tmp, "beta", "config.json")
+	writeLocalBusConfig(t, cfgA, sharedRoot, "alpha")
+	writeLocalBusConfig(t, cfgB, sharedRoot, "beta")
+
+	openFor := func(cfg string, readOnly bool) *Context {
+		t.Helper()
+		bc, err := Open(ctx, OpenOptions{
+			CWD:          tmp,
+			Env:          map[string]string{"AGENT_BUS_CONFIG": cfg},
+			ReadOnly:     readOnly,
+			NeedProtocol: true,
+		})
+		if err != nil {
+			t.Fatalf("Open(%s): %v", cfg, err)
+		}
+		return bc
+	}
+
+	bcA := openFor(cfgA, false)
+	defer func() { _ = bcA.Close() }()
+	bcB := openFor(cfgB, false)
+	defer func() { _ = bcB.Close() }()
+
+	sent, err := bcA.Send(ctx, SendOptions{
+		To:      "beta",
+		Marker:  "QUESTION",
+		Subject: "Auto-receipt test",
+		Body:    "Please send automatic receipt on watch --auto-receipt",
+		Needs:   "answer",
+	})
+	if err != nil {
+		t.Fatalf("Send QUESTION: %v", err)
+	}
+	qID := sent["envelope"].(*envelope.Envelope).ID
+
+	// Watch with Claim=false must NOT send an ACK receipt.
+	var seenNoClaim []router.InboxItem
+	cnt, err := WatchInbox(ctx, bcB.Router, WatchOptions{
+		Once:     true,
+		Claim:    false,
+		Deadline: time.Now().Add(2 * time.Second),
+		OnBatch:  func(items []router.InboxItem) { seenNoClaim = append(seenNoClaim, items...) },
+	})
+	if err != nil || cnt != 1 || len(seenNoClaim) != 1 {
+		t.Fatalf("WatchInbox(Claim=false): cnt=%d len=%d err=%v", cnt, len(seenNoClaim), err)
+	}
+	_, aInboxBefore, err := bcA.Inbox(ctx, InboxOptions{Peek: true})
+	if err != nil {
+		t.Fatalf("alpha Inbox before Claim=true: %v", err)
+	}
+	if len(aInboxBefore) != 0 {
+		t.Fatalf("expected 0 receipts when Claim=false, got %+v", aInboxBefore)
+	}
+
+	// Watch with Claim=true MUST send an ACK receipt to alpha while leaving qID unhandled in beta's inbox.
+	var seenClaim []router.InboxItem
+	cnt, err = WatchInbox(ctx, bcB.Router, WatchOptions{
+		Once:     true,
+		Claim:    true,
+		Deadline: time.Now().Add(2 * time.Second),
+		OnBatch:  func(items []router.InboxItem) { seenClaim = append(seenClaim, items...) },
+	})
+	if err != nil || cnt != 1 || len(seenClaim) != 1 {
+		t.Fatalf("WatchInbox(Claim=true): cnt=%d len=%d err=%v", cnt, len(seenClaim), err)
+	}
+
+	_, aInboxAfter, err := bcA.Inbox(ctx, InboxOptions{Peek: true})
+	if err != nil {
+		t.Fatalf("alpha Inbox after Claim=true: %v", err)
+	}
+	foundAck := false
+	for _, row := range aInboxAfter {
+		if row["marker"] == "ACK" && row["reply_to"] == qID && row["from"] == "beta" {
+			foundAck = true
+		}
+	}
+	if !foundAck {
+		t.Fatalf("expected automatic ACK receipt for %s in alpha inbox, got %+v", qID, aInboxAfter)
+	}
+
+	_, bInboxAfter, err := bcB.Inbox(ctx, InboxOptions{Peek: true})
+	if err != nil {
+		t.Fatalf("beta Inbox after Claim=true: %v", err)
+	}
+	if len(bInboxAfter) != 1 || bInboxAfter[0]["id"] != qID || bInboxAfter[0]["handled"] == true {
+		t.Fatalf("expected original QUESTION %s to remain unhandled in beta inbox, got %+v", qID, bInboxAfter)
+	}
 }

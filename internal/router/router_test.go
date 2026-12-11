@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -931,5 +932,174 @@ func TestSendIdempotentSubmissionIDDeduplicatesAndRejectsConflicts(t *testing.T)
 				t.Fatalf("expected exactly 1 delivered message (%s), got %d", first.Envelope.ID, len(inbox.Messages))
 			}
 		})
+	}
+}
+
+func TestSendReceiptsAndTimeoutsParity(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 2, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	hub := adapters.NewFakeHub()
+	dir := t.TempDir()
+	adA := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: "agent-a", Hub: hub})
+	adB := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: "agent-b", Hub: hub})
+
+	// Leave Routes empty on router A to prove Timeouts uses effectiveRoutes()!
+	a := New(Options{
+		Adapters: map[string]adapters.Adapter{"fake": adA},
+		Self:     "agent-a",
+		State:    state.NewFileState(filepath.Join(dir, "state-a"), clock),
+		Now:      clock,
+	})
+	b := New(Options{
+		Adapters: map[string]adapters.Adapter{"fake": adB},
+		Routes:   []string{"fake"},
+		Self:     "agent-b",
+		State:    state.NewFileState(filepath.Join(dir, "state-b"), clock),
+		Now:      clock,
+	})
+
+	// 1. Send QUESTION carrying a machine line key=PROJ-42 state=queued, plus a QUESTION with turn=none.
+	qRes, err := a.Send(ctx, SendRequest{
+		To:      "agent-b",
+		Marker:  "QUESTION",
+		Subject: "Need confirmation",
+		Body:    "Can you check this?",
+		Needs:   "answer",
+		MachineFields: &envelope.MachineLineFields{
+			Key:   "PROJ-42",
+			State: "ready",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Send QUESTION: %v", err)
+	}
+	noTurnRes, err := a.Send(ctx, SendRequest{
+		To:      "agent-b",
+		Marker:  "QUESTION",
+		Subject: "FYI turn none",
+		Body:    "No receipt needed.",
+		Needs:   "none",
+		MachineFields: &envelope.MachineLineFields{
+			Key:   "PROJ-43",
+			State: "ready",
+			Extra: map[string]string{"turn": "none"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Send turn=none QUESTION: %v", err)
+	}
+	// 2. Also test a verified Kind="person" PROGRESS message (should receive an auto-receipt even though PROGRESS is not in receipt_markers!).
+	personRes, err := a.Send(ctx, SendRequest{
+		To:      "agent-b",
+		Marker:  "PROGRESS",
+		Subject: "Human operator note",
+		Body:    "Operator check-in",
+		Needs:   "none",
+	})
+	if err != nil {
+		t.Fatalf("Send person note: %v", err)
+	}
+
+	rcvB, err := b.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil {
+		t.Fatalf("Receive B: %v", err)
+	}
+	for i := range rcvB.Messages {
+		if rcvB.Messages[i].Envelope.ID == personRes.Envelope.ID {
+			rcvB.Messages[i].Kind = "person"
+		}
+	}
+
+	// Simulate transient route pause so SendReceipts fails first, then resumes and retries cleanly!
+	_ = b.State.SetPaused(ctx, "fake", true)
+	failRes, err := b.SendReceipts(ctx, rcvB.Messages)
+	if err != nil {
+		t.Fatalf("SendReceipts while paused returned unexpected hard err: %v", err)
+	}
+	if sent, _ := failRes["sent"].([]string); len(sent) != 0 {
+		t.Fatalf("expected 0 sent while paused, got %+v", failRes)
+	}
+	_ = b.State.SetPaused(ctx, "fake", false)
+
+	// Retry after unpause MUST still send receipts for qRes and personRes, and skip noTurnRes!
+	okRes, err := b.SendReceipts(ctx, rcvB.Messages)
+	if err != nil {
+		t.Fatalf("SendReceipts after unpause: %v", err)
+	}
+	sentIDs, _ := okRes["sent"].([]string)
+	if !slices.Contains(sentIDs, qRes.Envelope.ID) || !slices.Contains(sentIDs, personRes.Envelope.ID) || slices.Contains(sentIDs, noTurnRes.Envelope.ID) {
+		t.Fatalf("unexpected auto-receipt sent list: %+v (want %s and %s, NOT %s)", sentIDs, qRes.Envelope.ID, personRes.Envelope.ID, noTurnRes.Envelope.ID)
+	}
+
+	// Check agent-a's inbox for the receipts and verify machine line key=PROJ-42 state=queued was forwarded.
+	rcvA, err := a.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil {
+		t.Fatalf("Receive A: %v", err)
+	}
+	foundQReceipt := false
+	for _, m := range rcvA.Messages {
+		if m.Envelope.Marker == "ACK" && m.Envelope.ReplyTo != nil && *m.Envelope.ReplyTo == qRes.Envelope.ID {
+			foundQReceipt = true
+			if !strings.Contains(m.Envelope.Body, "key=PROJ-42") || !strings.Contains(m.Envelope.Body, "state=queued") {
+				t.Fatalf("expected receipt body to preserve machine line key=PROJ-42 state=queued, got %q", m.Envelope.Body)
+			}
+		}
+	}
+	if !foundQReceipt {
+		t.Fatalf("expected ACK receipt for %s in agent-a inbox, got %+v", qRes.Envelope.ID, rcvA.Messages)
+	}
+
+	// Second SendReceipts call must be a no-op (already receipted).
+	again, err := b.SendReceipts(ctx, rcvB.Messages)
+	if err != nil {
+		t.Fatalf("second SendReceipts: %v", err)
+	}
+	if s2, _ := again["sent"].([]string); len(s2) != 0 {
+		t.Fatalf("expected 0 receipts on second call, got %+v", s2)
+	}
+
+	// 3. Timeouts parity: router A has empty Routes (relies on effectiveRoutes) and posts a TIMEOUT notice
+	// in a room; a subsequent Timeouts call must NOT treat A's own TIMEOUT notice as an answer!
+	ttlSec := 5.0
+	toQ, err := a.Send(ctx, SendRequest{
+		To:      "agent-b",
+		Marker:  "QUESTION",
+		Subject: "Expiring question",
+		Body:    "Please respond within 5s",
+		Needs:   "answer",
+		TTL:     &ttlSec,
+	})
+	if err != nil {
+		t.Fatalf("Send expiring QUESTION: %v", err)
+	}
+	now = now.Add(10 * time.Second)
+	t1, err := a.Notifications.Timeouts(ctx, true)
+	if err != nil {
+		t.Fatalf("Timeouts(post=true): %v", err)
+	}
+	if len(t1.Timeouts) != 1 || t1.Timeouts[0].ID != toQ.Envelope.ID || !t1.Timeouts[0].Posted || !t1.Timeouts[0].SentNow {
+		t.Fatalf("expected 1 newly posted timeout for %s, got %+v", toQ.Envelope.ID, t1.Timeouts)
+	}
+	// Even if a self-authored TIMEOUT envelope appears in A's inbox (e.g., room echo), Timeouts must still report it posted=true!
+	_, _ = adA.Send(ctx, &envelope.Envelope{
+		ID:      "self-timeout-echo",
+		From:    "agent-a",
+		To:      "agent-a",
+		Thread:  toQ.Envelope.Thread,
+		Marker:  "TIMEOUT",
+		Subject: "No answer: Expiring question",
+		Body:    "echo",
+		ReplyTo: &toQ.Envelope.ID,
+		Needs:   "none",
+		TS:      now.UTC().Format("2006-01-02T15:04:05.000Z"),
+	}, adapters.SendOptions{Recipients: []string{"agent-a"}})
+	t2, err := a.Notifications.Timeouts(ctx, true)
+	if err != nil {
+		t.Fatalf("second Timeouts(post=true): %v", err)
+	}
+	if len(t2.Timeouts) != 1 || !t2.Timeouts[0].Posted || t2.Timeouts[0].SentNow {
+		t.Fatalf("expected timeout to remain posted=true sent_now=false despite self TIMEOUT echo, got %+v", t2.Timeouts)
 	}
 }

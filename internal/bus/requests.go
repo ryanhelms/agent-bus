@@ -357,6 +357,7 @@ func WatchInbox(ctx context.Context, r *router.Router, opts WatchOptions) (int, 
 
 	var mu sync.Mutex
 	seen := map[string]struct{}{}
+	receiptDone := map[string]struct{}{}
 	count := 0
 	readySignaled := false
 
@@ -380,6 +381,45 @@ func WatchInbox(ctx context.Context, r *router.Router, opts WatchOptions) (int, 
 		}
 		if rcv == nil || len(rcv.Messages) == 0 {
 			return false
+		}
+		if opts.Claim {
+			var pendingReceipts []router.InboxItem
+			mu.Lock()
+			for _, it := range rcv.Messages {
+				if it.Envelope == nil || it.Held {
+					continue
+				}
+				if _, done := receiptDone[it.Envelope.ID]; !done {
+					pendingReceipts = append(pendingReceipts, it)
+					if len(pendingReceipts) >= 5 {
+						break
+					}
+				}
+			}
+			mu.Unlock()
+			if len(pendingReceipts) > 0 {
+				res, rErr := r.SendReceipts(ctx, pendingReceipts)
+				if rErr != nil && opts.OnError != nil {
+					opts.OnError(rErr)
+				}
+				failedSet := map[string]struct{}{}
+				if res != nil {
+					if fl, ok := res["failed"].([]map[string]any); ok {
+						for _, f := range fl {
+							if id, _ := f["id"].(string); id != "" {
+								failedSet[id] = struct{}{}
+							}
+						}
+					}
+				}
+				mu.Lock()
+				for _, it := range pendingReceipts {
+					if _, failed := failedSet[it.Envelope.ID]; !failed {
+						receiptDone[it.Envelope.ID] = struct{}{}
+					}
+				}
+				mu.Unlock()
+			}
 		}
 		var fresh []router.InboxItem
 		mu.Lock()

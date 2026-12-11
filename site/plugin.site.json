@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.7",
+  "version": "2.3.8",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.8",
+      "date": "2026-12-11",
+      "summary": "Wire --auto-receipt in WatchInbox and wait/watch CLI commands so watchers actually send automatic ACK receipts (for receipt markers and verified person messages, preserving machine-line key/pr, respecting turn=none/maxAge, retrying failed receipts, and leaving originals unhandled), and harden NotificationCoordinator.Timeouts with effectiveRoutes(), idempotent submission IDs, and self/TIMEOUT echo exclusion."
+    },
     {
       "version": "2.3.7",
       "date": "2026-12-11",
