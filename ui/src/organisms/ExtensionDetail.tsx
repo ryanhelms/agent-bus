@@ -46,7 +46,7 @@ export function ExtensionDetail({
     ? Object.entries(detail.health).map(([k, v]) => ({
         term: k,
         value: v,
-        mono: k === 'Events written',
+        mono: k === 'Events written' || (k === 'Last error' && /^[a-z0-9_]+$/.test(v)),
       }))
     : [];
 

@@ -6,7 +6,7 @@ status: stable
 tags: [web-ui, architecture, security, deployment, sse, mcp]
 generated:
   by: agent-bus/ui
-  at: "2026-12-11T01:35:00Z"
+  at: "2026-12-11T01:55:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
