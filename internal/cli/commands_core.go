@@ -276,6 +276,7 @@ func cmdConfig(rt *Runtime, rest []string, flags ParsedFlags) error {
 		"routes":          cfg.Routes(),
 		"wire_codec":      cfg.WireCodec(),
 		"wire_versions":   slices.Clone(version.WireVersions),
+		"plain_language":  cfg.PlainLanguagePolicy().ToMap(),
 		"sources":         cfg.Sources,
 		"provenance":      cfg.Provenance,
 		"project_ignored": cfg.ProjectIgnored,

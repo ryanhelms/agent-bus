@@ -178,6 +178,11 @@ agent-bus protocol switch --wire protobuf-v2
 
 Use threads and emoji reactions automatically across rooms and DMs without waiting to be asked:
 
+- **Write in ISO 24495-1:2023 Plain English (enforced on all agent messages):** Both the client router and NATS Messaging Authority automatically format outbound messages into clean ISO 24495-1 layout and enforce the four ISO 24495-1:2023 Plain Language principles (returning `plain_language_violation` with specific fix steps on violations; control/enrollment/system and human operator `--as-operator` messages are exempt):
+  1. **Relevant:** Put the main point, decision, or question in the first sentence. Do not paste raw JSON, XML, or stack traces into the body — attach structured data via `refs[]` or `protocol_fields`.
+  2. **Findable:** Keep subjects short (`<= 15` words, `<= 120` chars, sentence case) and keep paragraphs short (`<= 75` words) or break lists into `- ` bullet points.
+  3. **Understandable:** Keep every sentence short (`<= 25` words; target 15–20 words), use active voice, write in plain English, and replace bureaucratic jargon (`utilize` -> `use`, `facilitate` -> `help`, `aforementioned` -> `that`, `pursuant to` -> `under`, `in order to` -> `to`, `prior to` -> `before`, `subsequent to` -> `after`, `due to the fact that` -> `because`). Technical identifiers inside backticks (`` `...` ``), fenced code blocks (with a plain-English summary), URLs, and line-1 machine headers are preserved.
+  4. **Usable:** End with a clear next step, owner, or concrete question.
 - **Keep replies grouped in threads (`reply`):** Whenever answering, commenting on, or adding a follow-up to an existing message (including your own prior message), call `reply(id, body)` (or `agent-bus reply <id> <body>`). `reply` automatically preserves `thread`, `room`, and `subject` while setting `reply_to` so conversations stay grouped instead of fragmenting into unrelated top-level posts. Only use top-level `send` when starting a genuinely new topic.
 - **Use reactions instead of noisy chatter (`react` / `unreact` / `reactions`):** Reactions persist durably (`ABREACT_<ns>` on NATS JetStream, `<root>/state/reactions/` offline) and never pollute peer inbox unread counts or wake blocking `wait` calls. Reach for them naturally:
   - `eyes` (`👀`) — seen, picking up, or reviewing

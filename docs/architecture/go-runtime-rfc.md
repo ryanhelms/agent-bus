@@ -5,12 +5,12 @@ description: Single-binary Go v2.3 module boundaries, pure-Go crypto and TLS, ty
 status: stable
 tags: [architecture, go, runtime, crypto, protobuf, mcp, plugin, supervisor, v2.5]
 generated:
-  by: antigravity/2.7.0
-  at: "2026-12-11T05:58:00Z"
+  by: antigravity/2.8.0
+  at: "2026-12-11T07:35:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# Agent Bus Go v2 Runtime Architecture (`v2.7.0`)
+# Agent Bus Go v2 Runtime Architecture (`v2.8.0`)
 
 `agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/` and a default polyglot OCI container image (`Go + Node 24 + Python 3`, non-root `65532:65532`). It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`85` tools + `2` subscribable resources + `4` resource templates), durable Slack-style emoji reactions (`ABREACT_<ns>` KV + local fallback), a live language-agnostic `ExtensionSupervisor` backed by 6 JetStream buckets (`ABEXT_REGISTRY/BLOBS/STATE/LEASES/CHECKPOINT/DLQ_<ns>`) and Control Bus RPCs, signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
 
@@ -28,11 +28,12 @@ stale_after: "2027-06-10T00:00:00Z"
 | Package | Architectural Role | Responsibility |
 | --- | --- | --- |
 | `cmd/agent-bus` | Entrypoint | Wires `cli.Run` with `service`, `setup`, and `updater` handlers and returns POSIX exit codes (`0`/`1`/`2`/`3`/`4`). |
-| `internal/version` | Release Metadata | `Version` (`2.7.0`), `WireVersion` (`1.4.0`), `WireVersions` (`["1.4.0", "2.0.0"]`), `DefaultWireCodec` (`auto`), `SenderTag`, and `--version --json` descriptor. |
+| `internal/version` | Release Metadata | `Version` (`2.8.0`), `WireVersion` (`1.4.0`), `WireVersions` (`["1.4.0", "2.0.0"]`), `DefaultWireCodec` (`auto`), `SenderTag`, and `--version --json` descriptor. |
 | `internal/errors` | Error Taxonomy | Canonical `BusError` catalog (`category`, `retryable`, `cliExit`, `mcpCode`) aligned with `lib/errors.mjs`. |
 | `internal/canonical` | Canonicalizer | Deterministic canonical JSON bytes, `DecodeRaw`, `DropUnsafeKeys`, `DeepMerge`. |
 | `internal/crypto` | Crypto Primitives | Ed25519 domain signatures, X25519+HKDF-SHA256+AES-256-GCM grant seal/open, 8-word fingerprints, NKeys Curve `xkv1`. |
 | `internal/secrets` | Guard & Scrubber | 16 RE2-safe secret patterns, 2,048-entry LRU process secret registry, `Scan`, `ScanFields`, `ScrubText`, `RedactDeep`. |
+| `internal/plainenglish` | Plain English Guard & Formatter | Baked-in ISO 24495-1:2023 Plain English `Policy`, outbound `FormatSubject`/`FormatBody` (preserving line-1 machine headers and fenced code blocks), `ShouldEnforce`, `Check` (`plain_language_violation`), and shared `GuidanceInstruction` baked into MCP, hooks, and skills. |
 | `internal/markers` | Marker Taxonomy | Default markers, gate/urgent/receipt/record marker sets, and inbox prioritization categories (`Control > Actionable > Info`). |
 | `internal/envelope` | Envelope Domain | Envelope schema, `CreateEnvelope`, `Validate`, `ValidateRefs`, `DefaultThread`, machine-line header parser, person interjection parser. |
 | `internal/gen/agentbus/v2` | Protobuf Codegen | Generated `vtprotobuf` types from `proto/agentbus/v2/{envelope,backbone,protocol,rpc}.proto`. |
@@ -64,7 +65,7 @@ The shipped v2 plugin lives at `plugins/agent-bus/` (while legacy Node v1.4.0 co
 - **Zero binaries in git:** Contains exclusively auditable manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.antigravity-plugin/plugin.json`, `plugin.json`, `.mcp.json`, `mcp_config.json`, `hooks.json`, `hooks/claude.json`, `hooks/codex.json`), skill instructions (`skills/agent-bus/SKILL.md`), 9 slash commands (`commands/bus*.md`), and thin Node launcher/hook scripts (`scripts/mcp-launch.mjs`, `scripts/bootstrap.mjs`, `scripts/locate-binary.mjs`, `scripts/detect-state.mjs`, `hooks/session-start.mjs`, `hooks/pre-compact.mjs`).
 - **Trusted binary resolution & non-blocking MCP launch:** `locate-binary.mjs` resolves `agent-bus` strictly from trusted user/system paths (never workspace `.`), verifies semver and wire compatibility via `agent-bus --version --json`, and `mcp-launch.mjs` skips network `status` queries when already ready (`skipStatusQuery: true`) so MCP `initialize` and `tools/list` answer immediately without blocking harness startup on remote WAN NATS RTTs.
 - **Bootstrap Mode -> Live Hot-Upgrade:** When first-run auto-setup is skipped (`AGENT_BUS_NO_AUTO_SETUP=1` / CI) or offline, `mcp-launch.mjs` stays alive in Bootstrap Mode exposing `setup_status` and `setup_install`, hot-upgrading in place to the live Go MCP server without restarting the harness.
-- **Codex & multi-harness env passthrough:** `plugins/agent-bus/.mcp.json` declares `env_vars` covering `AGENT_BUS_NATS_*`, `AGENT_BUS_CA_FILE`, `AGENT_BUS_CONFIG`, `AGENT_BUS_ROOT`, `AGENT_BUS_PROFILE`, `AGENT_BUS_AGENT`, `AGENT_BUS_HOST`, `AGENT_BUS_SESSION_ID`, `AGENT_BUS_ACTOR_KIND`, `AGENT_BUS_OPERATOR_*`, `AGENT_BUS_PRESENCE`, `AGENT_BUS_VIEWING_ROOM`, `AGENT_BUS_WIRE_CODEC`, `AGENT_BUS_PLUGIN_ROOT`, `AGENT_BUS_BIN`, `AGENT_BUS_AUTO_SETUP`, `AGENT_BUS_SETUP_MODE`, and `SLACK_*`.
+- **Codex & multi-harness env passthrough:** `plugins/agent-bus/.mcp.json` declares `env_vars` covering `AGENT_BUS_NATS_*`, `AGENT_BUS_CA_FILE`, `AGENT_BUS_CONFIG`, `AGENT_BUS_ROOT`, `AGENT_BUS_PROFILE`, `AGENT_BUS_AGENT`, `AGENT_BUS_HOST`, `AGENT_BUS_SESSION_ID`, `AGENT_BUS_ACTOR_KIND`, `AGENT_BUS_OPERATOR_*`, `AGENT_BUS_PRESENCE`, `AGENT_BUS_VIEWING_ROOM`, `AGENT_BUS_WIRE_CODEC`, `AGENT_BUS_PLAIN_LANGUAGE`, `AGENT_BUS_PLUGIN_ROOT`, `AGENT_BUS_BIN`, `AGENT_BUS_AUTO_SETUP`, `AGENT_BUS_SETUP_MODE`, and `SLACK_*`.
 
 ## 4. CI Verification Gates
 

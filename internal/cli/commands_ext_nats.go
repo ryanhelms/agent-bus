@@ -727,6 +727,7 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 				}
 			}
 		}
+		plPol := bc.Config.PlainLanguagePolicy()
 		auth, err := authority.New(js, authority.Options{
 			Client:          cc,
 			Env:             bc.Env,
@@ -735,6 +736,7 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 			Directory:       bc.Directory,
 			Registry:        regMap,
 			ProtocolRuntime: bc.Protocol,
+			PlainLanguage:   &plPol,
 		})
 		if err != nil {
 			return err

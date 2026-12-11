@@ -79,7 +79,7 @@ try {
     ? ` You are ${id.mailbox} on the bus: messages sent to ${id.mailbox} reach you, and yours are sent as ${id.mailbox}.`
     : '';
   context(
-    `Agent Bus session address: ${id.address}.${name}${note} Use reply (preserving thread and reply_to) when answering or following up so conversations stay grouped, and react (eyes, thumbsup, white_check_mark, rocket) for lightweight non-noisy signals.${protocol}`,
+    `Agent Bus session address: ${id.address}.${name}${note} Write every message in ISO 24495-1:2023 Plain English (main point first, sentences <=25 words, paragraphs <=75 words or '-' bullets, plain words, no jargon or raw data dumps). Use reply (preserving thread and reply_to) when answering or following up so conversations stay grouped, and react (eyes, thumbsup, white_check_mark, rocket) for lightweight non-noisy signals.${protocol}`,
   );
 } catch {
   // Forward only a bounded diagnostic code, never a path, key or unverified instructions.

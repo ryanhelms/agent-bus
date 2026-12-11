@@ -15,6 +15,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/interceptors"
 	"github.com/ryanhelms/agent-bus/internal/markers"
+	"github.com/ryanhelms/agent-bus/internal/plainenglish"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
 	"github.com/ryanhelms/agent-bus/internal/state"
@@ -326,6 +327,18 @@ func (r *Router) hoursFor(agent string) *HoursSpec {
 	return spec
 }
 
+func (r *Router) plainLanguagePolicy() plainenglish.Policy {
+	if r == nil || r.RawConfig == nil {
+		return plainenglish.DefaultPolicy()
+	}
+	m, _ := r.RawConfig["plain_language"].(map[string]any)
+	return plainenglish.PolicyFromMap(m)
+}
+
+func (r *Router) isOperatorSender() bool {
+	return r != nil && r.Identity != nil && r.Identity.ActorKind == identity.ActorKindOperator
+}
+
 func (r *Router) buildOutboundPipeline() *interceptors.Pipeline {
 	return interceptors.NewPipeline("router-outbound", interceptors.RouterOutboundSlots, map[string]interceptors.Handler{
 		"core_validate": func(ctx context.Context, st map[string]any, next interceptors.Next) (map[string]any, error) {
@@ -350,6 +363,28 @@ func (r *Router) buildOutboundPipeline() *interceptors.Pipeline {
 			if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body, "refs": env.Refs}); len(hits) > 0 {
 				r.emit("message.secret_blocked", "router", map[string]any{"rule": hits[0].Rule, "id": env.ID})
 				return nil, errors.New("secret_detected", "message blocked: secret pattern "+hits[0].Rule)
+			}
+			req, _ := st["req"].(SendRequest)
+			if plainenglish.ShouldEnforce(env.Marker, req.System, req.Enroll, r.isOperatorSender()) {
+				pol := r.plainLanguagePolicy()
+				if plRes := plainenglish.Check(env.Subject, env.Body, pol); !plRes.OK {
+					switch pol.Mode {
+					case plainenglish.ModeEnforce:
+						r.emit("message.plain_language_blocked", "router", map[string]any{
+							"standard":   plRes.Standard,
+							"id":         env.ID,
+							"violations": len(plRes.Violations),
+						})
+						return nil, errors.New("plain_language_violation", plRes.FormatError())
+					case plainenglish.ModeWarn:
+						r.emit("message.plain_language_warning", "router", map[string]any{
+							"standard":   plRes.Standard,
+							"id":         env.ID,
+							"violations": len(plRes.Violations),
+						})
+						st["plain_language_warning"] = plRes.FormatError()
+					}
+				}
 			}
 			return next()
 		},
@@ -438,6 +473,7 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		return nil, errors.New("not_approver", fmt.Sprintf("%s is not an approver", sender))
 	}
 
+	subject := req.Subject
 	body := req.Body
 	if req.MachineFields != nil {
 		var err error
@@ -445,6 +481,10 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if plainenglish.ShouldEnforce(req.Marker, req.System, req.Enroll, r.isOperatorSender()) && r.plainLanguagePolicy().Mode != plainenglish.ModeOff {
+		subject = plainenglish.FormatSubject(subject)
+		body = plainenglish.FormatBody(body)
 	}
 
 	var roomPtr *string
@@ -492,7 +532,7 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		Room:           roomPtr,
 		Thread:         req.Thread,
 		Marker:         req.Marker,
-		Subject:        req.Subject,
+		Subject:        subject,
 		Body:           body,
 		Refs:           req.Refs,
 		ReplyTo:        req.ReplyTo,
@@ -507,7 +547,8 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		return nil, err
 	}
 
-	pipeOut, err := r.OutboundPipeline.Execute(ctx, map[string]any{"envelope": env, "req": req}, func(ctx context.Context, st map[string]any) (map[string]any, error) {
+	pipeState := map[string]any{"envelope": env, "req": req}
+	pipeOut, err := r.OutboundPipeline.Execute(ctx, pipeState, func(ctx context.Context, st map[string]any) (map[string]any, error) {
 		return map[string]any{"ok": true, "envelope": st["envelope"]}, nil
 	})
 	if err != nil {
@@ -674,6 +715,9 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 
 	var recorded map[string]any
 	var notices []string
+	if warn, ok := pipeState["plain_language_warning"].(string); ok && warn != "" {
+		notices = append(notices, warn)
+	}
 	if !pureReplay {
 		recorded = r.maybeRecord(ctx, env, req.Record)
 		if r.State != nil && env.Room != nil {

@@ -2105,7 +2105,7 @@ func TestMCPReactionsSelfReplyAndNativeInstructions(t *testing.T) {
 	cwd, _, env := setupMCPEnv(t)
 	srv := NewServer(ServerOptions{CWD: cwd})
 
-	// 1. Initialize instructions MUST teach native threading (reply) and reactions (react) automatically.
+	// 1. Initialize instructions MUST teach native threading (reply), reactions (react), and ISO 24495-1:2023 Plain English automatically.
 	initResp := srv.HandleRequest(context.Background(), RPCRequest{
 		JSONRPC: "2.0",
 		ID:      1,
@@ -2113,10 +2113,24 @@ func TestMCPReactionsSelfReplyAndNativeInstructions(t *testing.T) {
 		Params:  map[string]any{"protocolVersion": "2025-11-25"},
 	}, env, nil)
 	instr, _ := initResp["result"].(map[string]any)["instructions"].(string)
-	for _, needle := range []string{"reply", "reply_to", "react", "unreact", "reactions", "eyes", "thumbsup", "white_check_mark"} {
+	for _, needle := range []string{"reply", "reply_to", "react", "unreact", "reactions", "eyes", "thumbsup", "white_check_mark", "ISO 24495-1:2023", "Plain English", "max 25 words"} {
 		if !strings.Contains(instr, needle) {
 			t.Fatalf("expected readyInstructions to include %q, got %q", needle, instr)
 		}
+	}
+
+	// 1b. MCP send enforces ISO 24495-1:2023 Plain English and rejects bureaucratic jargon with plain_language_violation.
+	badSendTxt, isErr, rpcErr := callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      "agent-beta",
+		"marker":  "PROGRESS",
+		"subject": "Status update",
+		"body":    "We will utilize this endpoint in order to facilitate deployment prior to release.",
+	})
+	if rpcErr == nil && !isErr {
+		t.Fatalf("expected MCP send jargon rejection, got success: %s", badSendTxt)
+	}
+	if !strings.Contains(badSendTxt, "ISO 24495-1:2023") && (rpcErr == nil || !strings.Contains(fmt.Sprint(rpcErr["message"]), "ISO 24495-1:2023")) {
+		t.Fatalf("expected ISO 24495-1:2023 guidance in error, got txt=%s rpcErr=%+v", badSendTxt, rpcErr)
 	}
 
 	// 2. Verify reactions tool has readOnlyHint=true and send a top-level message.

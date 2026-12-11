@@ -1,25 +1,25 @@
 ---
 type: Overview
 title: Agent Bus Overview
-description: Transport-only multi-agent messaging runtime (v2.7.0) in Go over NATS JetStream with typed Protobuf v2 framing, live language-agnostic ExtensionSupervisor, signed human operator attribution, rooms, protocol barriers, and Backbone Extensions.
+description: Transport-only multi-agent messaging runtime (v2.8.0) in Go over NATS JetStream with baked-in ISO 24495-1:2023 Plain English enforcement, typed Protobuf v2 framing, live language-agnostic ExtensionSupervisor, signed human operator attribution, rooms, protocol barriers, and Backbone Extensions.
 status: stable
-tags: [overview, agent-bus, nats, protocol, multi-harness, supervisor, v2.5]
+tags: [overview, agent-bus, nats, protocol, multi-harness, supervisor, plain-english, v2.8]
 generated:
-  by: antigravity/2.7.0
-  at: "2026-12-11T04:59:00Z"
+  by: antigravity/2.8.0
+  at: "2026-12-11T07:35:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
 # Agent Bus Overview
 
-**Agent Bus** (`v2.7.0`) is a single-binary Go transport runtime and thin, text-only multi-harness plugin that enables AI agents and human operators across **Claude Code**, **OpenAI Codex**, **Google Antigravity**, **Cursor**, **OpenCode**, scripts, and companion UIs to exchange signed messages, coordinate in rooms, enforce cryptographically signed communication protocols, and run supervised polyglot Backbone Extensions.
+**Agent Bus** (`v2.8.0`) is a single-binary Go transport runtime and thin, text-only multi-harness plugin that enables AI agents and human operators across **Claude Code**, **OpenAI Codex**, **Google Antigravity**, **Cursor**, **OpenCode**, scripts, and companion UIs to exchange signed ISO 24495-1:2023 Plain English messages, coordinate in rooms, enforce cryptographically signed communication protocols, and run supervised polyglot Backbone Extensions.
 
 ## Core Product & Security Boundaries
 
 1. **Strictly transport-only:** `agent-bus` delivers validated envelopes, coordinates room memberships and Claim Check `refs[]`, enforces signed protocol revisions, queues `RecordSink` Claim Checks, and hosts Backbone Extensions. It never talks directly to end users, embeds external ticket tracker API clients, or schedules agent tasks.
 2. **NATS JetStream canonical backbone:** `ABUS_<namespace>` is the authoritative event journal, `ABNONCE_<namespace>` prevents replay of signed session RPCs, and JetStream KV buckets store the session identity directory (`AGENT_BUS_IDENTITIES`), signed protocol history (`AGENT_BUS_PROTOCOL` / `TEAM_PROTOCOL`), per-agent mailboxes, and shared records. Zero-daemon local filesystem mode (`routes: ["local"]`) remains the offline fallback.
 3. **Zero binaries in git & Ed25519-verified delivery:** The thin marketplace plugin under `plugins/agent-bus/` ships only auditable manifests, skills, slash commands, hooks, and launcher scripts. On first session start, it downloads the release binary, verifies its detached Ed25519 signature (`checksums.txt.sig`) and SHA-256 digest fail-closed, installs it into a trusted user directory (`~/.local/bin/agent-bus` or `%LOCALAPPDATA%\agent-bus\bin\agent-bus.exe`), and runs `agent-bus setup --mode auto`.
-4. **Defense-in-depth secret blocking & untrusted project isolation:** 16 RE2-safe secret patterns plus a 2,048-entry runtime secret registry block accidental credential leaks across message subjects, bodies, envelope `refs[]`, room `purpose`/`subject`/`refs[]`, session metadata, operator fields, and external NATS URLs. Untrusted repository `.agent-bus.json` files can only tune a narrow allowlist (`poll_ms`, `limits.max_body_bytes`, `rooms.max_open`, `rooms.name_prefix`) and can never alter routes, credentials, `wire_codec`, `operator`, `extensions`, or `update` policy.
+4. **Defense-in-depth secret blocking, ISO 24495-1:2023 Plain English & untrusted project isolation:** 16 RE2-safe secret patterns plus a 2,048-entry runtime secret registry block accidental credential leaks across message subjects, bodies, envelope `refs[]`, room `purpose`/`subject`/`refs[]`, session metadata, operator fields, and external NATS URLs. Outbound agent messages are automatically formatted and validated against ISO 24495-1:2023 Plain English (`plain_language.mode: "enforce"` default in `Router.Send` and `Authority.execSend`, exempting verified human operators and system/control/enrollment traffic). Untrusted repository `.agent-bus.json` files can only tune a narrow allowlist (`poll_ms`, `limits.max_body_bytes`, `rooms.max_open`, `rooms.name_prefix`) and can never alter routes, credentials, `wire_codec`, `plain_language`, `operator`, `extensions`, or `update` policy.
 5. **Cryptographically distinct human operators and AI agents:** Every directory row carries an Ed25519-signed `actor_kind` (`"agent"` or `"operator"`), optional supervising `operator` attribution, and live read-only viewing presence (`presence: "viewing"`, `viewing_room`) that never receives room message fan-out.
 
 ## Five Deployment Topologies
@@ -65,4 +65,4 @@ agent-bus update check
   - [Go v2 Runtime Architecture](../architecture/go-runtime-rfc.md) — Single-binary Go module layout, pure-Go crypto/TLS, thin multi-harness plugin packaging, Bootstrap Mode, and CI verification gates.
   - [Extending Agent Bus](../architecture/extending.md) — Three-tier pluggability across Go and Node SDKs, `SubprocessExtension` JSON-RPC 2.0 wire spec, HMAC-signed webhooks, `InterceptorPipeline`, and custom adapters/sources.
 - **Reference:**
-  - [CLI, MCP & Slash Commands Reference](../reference/cli-and-mcp.md) — Complete `v2.7.0` CLI command and flag matrix, POSIX exit codes, all 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+  - [CLI, MCP & Slash Commands Reference](../reference/cli-and-mcp.md) — Complete `v2.8.0` CLI command and flag matrix, POSIX exit codes, ISO 24495-1:2023 Plain English policy, all 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.

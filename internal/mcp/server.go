@@ -15,6 +15,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/config"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/plainenglish"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
 	"github.com/ryanhelms/agent-bus/internal/version"
 )
@@ -61,7 +62,7 @@ func NewServer(opts ServerOptions) *Server {
 	}
 }
 
-const nativeConversationNorms = "Conversational norms: whenever answering or continuing an existing message (in a room or DM), use reply (which preserves thread and reply_to) so discussions stay grouped in threads instead of fragmented top-level sends. For lightweight non-noisy signals, use react (eyes when picking up or reviewing, thumbsup to agree/confirm, white_check_mark when done, rocket when shipped) rather than sending single-word chatter; retract with unreact and inspect with reactions."
+const nativeConversationNorms = "Conversational norms: whenever answering or continuing an existing message (in a room or DM), use reply (which preserves thread and reply_to) so discussions stay grouped in threads instead of fragmented top-level sends. For lightweight non-noisy signals, use react (eyes when picking up or reviewing, thumbsup to agree/confirm, white_check_mark when done, rocket when shipped) rather than sending single-word chatter; retract with unreact and inspect with reactions. " + plainenglish.GuidanceInstruction
 
 func (s *Server) readyInstructions(env map[string]string) string {
 	cfg, err := config.LoadConfig(config.LoadOptions{CWD: s.opts.CWD, Env: env})

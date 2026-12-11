@@ -1157,6 +1157,23 @@ func (s *Session) SignBusOperation(actor, endpoint, action string, body any) (ma
 }
 
 // VerifyBusOperation checks a session operation proof against directory + trusted devices.
+// IsOperatorSession returns true when sessID resolves to a cryptographically verified
+// human operator directory row (`actor_kind == "operator"`).
+func IsOperatorSession(ctx context.Context, dir Directory, sessID string) bool {
+	if dir == nil || strings.TrimSpace(sessID) == "" {
+		return false
+	}
+	raw, err := dir.Read(ctx, "sessions."+sessID)
+	if err != nil || raw == nil {
+		return false
+	}
+	row, err := parseAndVerifyDirRow(raw)
+	if err != nil || row == nil {
+		return false
+	}
+	return row.Data.ActorKind == ActorKindOperator
+}
+
 func VerifyBusOperation(ctx context.Context, dir Directory, registry map[string]any, actor, endpoint, action string, data any, proof map[string]any) (bool, error) {
 	if proof == nil {
 		return false, nil
