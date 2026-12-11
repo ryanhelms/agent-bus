@@ -257,21 +257,64 @@ func (r *RecordSink) Write(_ context.Context, env *envelope.Envelope) (map[strin
 	}, nil
 }
 
+func isClaimLeaseExpired(doc map[string]any, now time.Time) bool {
+	if doc == nil {
+		return false
+	}
+	st, _ := doc["state"].(string)
+	if st == "" {
+		st, _ = doc["status"].(string)
+	}
+	if st != "claimed" {
+		return false
+	}
+	lu, _ := doc["lease_until"].(string)
+	if lu == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, lu)
+	return err == nil && !t.After(now)
+}
+
+func normalizeRecordReadView(doc map[string]any, now time.Time) map[string]any {
+	if doc == nil || !isClaimLeaseExpired(doc, now) {
+		return doc
+	}
+	cp := make(map[string]any, len(doc)+1)
+	for k, v := range doc {
+		cp[k] = v
+	}
+	cp["state"] = "pending"
+	cp["status"] = "pending"
+	cp["lease_expired"] = true
+	delete(cp, "lease")
+	delete(cp, "lease_until")
+	return cp
+}
+
 func (r *RecordSink) Get(_ context.Context, id string) (map[string]any, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	_, _, doc := r.findRecordLocked(id)
-	return doc, nil
+	return normalizeRecordReadView(doc, r.now()), nil
 }
 
 func (r *RecordSink) List(_ context.Context, status ...string) ([]map[string]any, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	states := RecordStates
-	if len(status) > 0 && status[0] != "" {
-		states = []string{status[0]}
+	now := r.now()
+	want := ""
+	if len(status) > 0 {
+		want = status[0]
 	}
-	var out []map[string]any
+	states := RecordStates
+	if want == "pending" {
+		// Expired leases still stored under claimed/ are reclaimable pending work.
+		states = []string{"pending", "claimed"}
+	} else if want != "" {
+		states = []string{want}
+	}
+	out := make([]map[string]any, 0)
 	for _, st := range states {
 		entries, err := os.ReadDir(filepath.Join(r.dir, st))
 		if err != nil {
@@ -287,7 +330,14 @@ func (r *RecordSink) List(_ context.Context, status ...string) ([]map[string]any
 			}
 			var doc map[string]any
 			if json.Unmarshal(raw, &doc) == nil {
-				out = append(out, doc)
+				view := normalizeRecordReadView(doc, now)
+				effState, _ := view["state"].(string)
+				if effState == "" {
+					effState, _ = view["status"].(string)
+				}
+				if want == "" || effState == want {
+					out = append(out, view)
+				}
 			}
 		}
 	}
@@ -516,7 +566,7 @@ func (k *KVRecordSink) Get(ctx context.Context, id string) (map[string]any, erro
 		return nil, err
 	}
 	m, _ := v.(map[string]any)
-	return m, nil
+	return normalizeRecordReadView(m, k.now()), nil
 }
 
 func (k *KVRecordSink) List(ctx context.Context, status ...string) ([]map[string]any, error) {
@@ -528,12 +578,18 @@ func (k *KVRecordSink) List(ctx context.Context, status ...string) ([]map[string
 	if len(status) > 0 {
 		want = status[0]
 	}
+	now := k.now()
 	vals := FetchKVValues(ctx, k.rows, keys)
-	var out []map[string]any
+	out := make([]map[string]any, 0)
 	for _, key := range keys {
 		if m, ok := vals[key].(map[string]any); ok {
-			if want == "" || m["state"] == want {
-				out = append(out, m)
+			view := normalizeRecordReadView(m, now)
+			effState, _ := view["state"].(string)
+			if effState == "" {
+				effState, _ = view["status"].(string)
+			}
+			if want == "" || effState == want {
+				out = append(out, view)
 			}
 		}
 	}

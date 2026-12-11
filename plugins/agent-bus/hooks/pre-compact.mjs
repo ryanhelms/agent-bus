@@ -110,11 +110,16 @@ async function main() {
   }
 
   let claimedRecords = 0;
+  const nowMs = Date.now();
   if (Array.isArray(recordRows)) {
     for (const row of recordRows) {
       if (!row || typeof row !== "object") continue;
       const st = String(row.state || row.status || "").toLowerCase();
       if (st === "claimed") {
+        if (typeof row.lease_until === "string" && row.lease_until.trim()) {
+          const untilMs = Date.parse(row.lease_until);
+          if (Number.isFinite(untilMs) && untilMs <= nowMs) continue;
+        }
         claimedRecords += 1;
       }
     }

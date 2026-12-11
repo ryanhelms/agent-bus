@@ -205,3 +205,74 @@ func TestFetchKVValuesBoundedConcurrency(t *testing.T) {
 		t.Fatalf("FetchKVValues took %v for 32 keys (expected bounded concurrent speedup)", elapsed)
 	}
 }
+
+func TestRecordSinkAndKVExpiredLeaseReadViews(t *testing.T) {
+	ctx := context.Background()
+	curTime := time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return curTime }
+
+	env, err := envelope.CreateEnvelope(envelope.CreateInput{
+		From: "alpha", To: "beta", Marker: "HANDOFF", Subject: "PROJ-901", Body: "Claim-check expiry check",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sinks := []struct {
+		name string
+		sink RecordSinkSPI
+	}{
+		{name: "filesystem", sink: NewRecordSink(t.TempDir(), "", clock)},
+		{name: "kv", sink: NewKVRecordSink(NewMemoryKVRows(), "", clock)},
+	}
+
+	for _, tc := range sinks {
+		t.Run(tc.name, func(t *testing.T) {
+			curTime = time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)
+			if _, err := tc.sink.Write(ctx, env); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			claimed, err := tc.sink.Claim(ctx, 1)
+			if err != nil || len(claimed) != 1 {
+				t.Fatalf("Claim: len=%d err=%v", len(claimed), err)
+			}
+
+			// While lease is still active (+5m < 15m TTL), List("claimed") returns it and List("pending") is empty non-nil [].
+			curTime = curTime.Add(5 * time.Minute)
+			activeClaimed, err := tc.sink.List(ctx, "claimed")
+			if err != nil || len(activeClaimed) != 1 || activeClaimed[0]["state"] != "claimed" {
+				t.Fatalf("expected 1 active claimed record, got %+v err=%v", activeClaimed, err)
+			}
+			activePending, err := tc.sink.List(ctx, "pending")
+			if err != nil || activePending == nil || len(activePending) != 0 {
+				t.Fatalf("expected non-nil empty pending slice while lease active, got %#v err=%v", activePending, err)
+			}
+
+			// Once lease_until passes (+16m > 15m TTL), read-only Get/List MUST expose it as pending (not zombie claimed)!
+			curTime = curTime.Add(12 * time.Minute)
+			got, err := tc.sink.Get(ctx, env.ID)
+			if err != nil || got == nil {
+				t.Fatalf("Get after expiry: got=%v err=%v", got, err)
+			}
+			if got["state"] != "pending" || got["status"] != "pending" || got["lease_expired"] != true {
+				t.Fatalf("Get after expiry should report pending + lease_expired=true, got %+v", got)
+			}
+			if _, hasLease := got["lease"]; hasLease {
+				t.Fatalf("Get after expiry should strip stale lease token, got %+v", got)
+			}
+
+			claimedAfter, err := tc.sink.List(ctx, "claimed")
+			if err != nil || claimedAfter == nil || len(claimedAfter) != 0 {
+				t.Fatalf("List(claimed) after expiry must return non-nil empty [], got %#v err=%v", claimedAfter, err)
+			}
+			pendingAfter, err := tc.sink.List(ctx, "pending")
+			if err != nil || len(pendingAfter) != 1 || pendingAfter[0]["id"] != env.ID || pendingAfter[0]["state"] != "pending" || pendingAfter[0]["lease_expired"] != true {
+				t.Fatalf("List(pending) after expiry must include reclaimable record, got %+v err=%v", pendingAfter, err)
+			}
+			allAfter, err := tc.sink.List(ctx)
+			if err != nil || len(allAfter) != 1 || allAfter[0]["state"] != "pending" || allAfter[0]["status"] != "pending" {
+				t.Fatalf("List() after expiry must report pending state/status, got %+v err=%v", allAfter, err)
+			}
+		})
+	}
+}

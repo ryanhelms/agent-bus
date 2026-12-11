@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.5.2",
+  "version": "2.6.0",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, Slack-style emoji reactions, protocol barriers, and 85 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.6.0",
+      "date": "2026-12-11",
+      "summary": "Ship durable Slack-style emoji reactions (internal/reactions with JetStream KV ABREACT_<ns> + atomic local fallback, CLI & MCP react/unreact/reactions bringing total to 85 MCP tools), self-authored threaded replies with MCP refs[], native conversational norms in MCP initialize.instructions/SessionStart/SKILL.md, and expired record lease read-view normalization (RecordSink & KVRecordSink Get/List present expired claimed leases as pending with lease_expired=true and return non-nil JSON [], plus PreCompact lease_until filtering)."
+    },
     {
       "version": "2.5.2",
       "date": "2026-12-11",
