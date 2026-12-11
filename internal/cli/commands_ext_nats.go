@@ -152,12 +152,22 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 		if flags.Has("env-vars") {
 			envVars = flags.CSV("env-vars")
 		}
+		var enabledSet, enabledVal bool
+		if flags.Has("enable") {
+			enabledSet = true
+			enabledVal = flags.Bool("enable")
+		} else if flags.Has("disabled") {
+			enabledSet = true
+			enabledVal = !flags.Bool("disabled")
+		}
 		res, err := pm.Upgrade(ctx, args[0], extensions.InstallPackageOptions{
-			Mode:    flags.Str("mode"),
-			Rooms:   rooms,
-			Markers: markersList,
-			EnvVars: envVars,
-			Env:     bc.Env,
+			Enabled:    enabledVal,
+			EnabledSet: enabledSet,
+			Mode:       flags.Str("mode"),
+			Rooms:      rooms,
+			Markers:    markersList,
+			EnvVars:    envVars,
+			Env:        bc.Env,
 		})
 		if err != nil {
 			return buserr.Classify(err).CLIExit, err
@@ -478,12 +488,26 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 		if _, err := js.KV(protoBucket, true); err != nil {
 			return err
 		}
-		out := map[string]any{
-			"namespace":    cc.Namespace,
-			"event_stream": evStream,
-			"nonce_stream": nonceStream,
+		extBuckets, err := natsutil.ExtensionPackageBuckets(cc.Namespace)
+		if err != nil {
+			return err
 		}
-		rt.print(flags, out, fmt.Sprintf("provisioned streams %s, %s", evStream, nonceStream))
+		if _, err := js.KV(extBuckets.Registry, true); err != nil {
+			return err
+		}
+		if _, err := js.ObjectStore(extBuckets.Blobs, true); err != nil {
+			return err
+		}
+		out := map[string]any{
+			"namespace":                 cc.Namespace,
+			"event_stream":              evStream,
+			"nonce_stream":              nonceStream,
+			"identity_bucket":           idBucket,
+			"protocol_bucket":           protoBucket,
+			"extension_registry_bucket": extBuckets.Registry,
+			"extension_blobs_bucket":    extBuckets.Blobs,
+		}
+		rt.print(flags, out, fmt.Sprintf("provisioned streams %s, %s and extension buckets %s, %s", evStream, nonceStream, extBuckets.Registry, extBuckets.Blobs))
 		return nil
 
 	case "provision-mailbox":
@@ -595,23 +619,36 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 
 		var extHost *extensions.ExtensionHost
 		if !flags.Bool("no-extensions") {
-			eh, eErr := bus.CreateExtensionHostWithPool(runCtx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, "")
-			if eErr != nil {
-				return eErr
+			errOut := rt.Stderr
+			if errOut == nil {
+				errOut = os.Stderr
 			}
-			if len(eh.Names()) > 0 {
-				if sErr := eh.Start(runCtx); sErr != nil {
-					_ = eh.Close(context.Background())
-					return sErr
-				}
-				extHost = eh
-				defer func() {
-					shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer shutCancel()
-					_ = extHost.Close(shutCtx)
-				}()
+			eh, failedExts, eErr := bus.CreateExtensionHostFaultIsolated(runCtx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool)
+			if eErr != nil {
+				_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: extension host skipped (authority continues serving): %s\n", secrets.ScrubText(eErr.Error()))
 			} else {
-				_ = eh.Close(context.Background())
+				for name, reason := range failedExts {
+					_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: skipped extension %s: %s\n", name, reason)
+				}
+				if len(eh.Names()) > 0 {
+					if sErr := eh.Start(runCtx); sErr != nil {
+						_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: extension host start failed (authority continues serving): %s\n", secrets.ScrubText(sErr.Error()))
+						_ = eh.Close(context.Background())
+					} else {
+						_, startFailed := eh.StartSummary()
+						for name, reason := range startFailed {
+							_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: extension %s failed to start: %s\n", name, reason)
+						}
+						extHost = eh
+						defer func() {
+							shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer shutCancel()
+							_ = extHost.Close(shutCtx)
+						}()
+					}
+				} else {
+					_ = eh.Close(context.Background())
+				}
 			}
 		}
 

@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,6 +32,7 @@ var (
 	baseAllowEnvKeys = []string{
 		"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ",
 		"TMPDIR", "TMP", "TEMP", "TERM", "SYSTEMROOT", "COMSPEC",
+		"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
 	}
 	interpretersSet = map[string]struct{}{
 		"node": {}, "python": {}, "python3": {}, "deno": {},
@@ -252,16 +254,25 @@ func verifySubprocessSHA256(filePath, expectedHex string) error {
 }
 
 func (s *SubprocessExtension) buildChildEnv() []string {
+	return buildSafeChildEnv(s.env, s.envVars)
+}
+
+func buildSafeChildEnv(env map[string]string, extraKeys []string) []string {
 	lookup := func(k string) (string, bool) {
-		if s.env != nil {
-			v, ok := s.env[k]
-			return v, ok
+		if env != nil {
+			if v, ok := env[k]; ok {
+				return v, true
+			}
+			if k == "PATH" {
+				return os.LookupEnv(k)
+			}
+			return "", false
 		}
 		return os.LookupEnv(k)
 	}
 	var out []string
 	seen := map[string]struct{}{}
-	for _, k := range append(slices.Clone(baseAllowEnvKeys), s.envVars...) {
+	for _, k := range append(slices.Clone(baseAllowEnvKeys), extraKeys...) {
 		if _, ok := seen[k]; ok {
 			continue
 		}
@@ -324,9 +335,17 @@ func (s *SubprocessExtension) Start(ctx context.Context, extCtx ExtensionContext
 	s.exitCh = exitCh
 	s.mu.Unlock()
 
-	go s.readStdout(stdout)
-	go s.readStderr(stderr)
-	go s.waitChild(cmd, exitCh)
+	var pipesWG sync.WaitGroup
+	pipesWG.Add(2)
+	go func() {
+		defer pipesWG.Done()
+		s.readStdout(stdout)
+	}()
+	go func() {
+		defer pipesWG.Done()
+		s.readStderr(stderr)
+	}()
+	go s.waitChild(cmd, exitCh, &pipesWG)
 
 	bb := extCtx.Backbone
 	if bb == "" {
@@ -440,7 +459,11 @@ func (s *SubprocessExtension) readStdout(r io.Reader) {
 		}
 	}
 	if err := sc.Err(); err != nil {
-		s.rejectAllPending(buserr.New("frame_too_large", fmt.Sprintf("subprocess extension %q frame exceeded %d bytes", s.name, s.maxFrameBytes)))
+		if stderrors.Is(err, bufio.ErrTooLong) {
+			s.rejectAllPending(buserr.New("frame_too_large", fmt.Sprintf("subprocess extension %q frame exceeded %d bytes", s.name, s.maxFrameBytes)))
+		} else {
+			s.rejectAllPending(buserr.New("process_exited", fmt.Sprintf("subprocess extension %q stdout error: %s", s.name, secrets.ScrubText(err.Error()))))
+		}
 	}
 }
 
@@ -460,7 +483,10 @@ func (s *SubprocessExtension) readStderr(r io.Reader) {
 	}
 }
 
-func (s *SubprocessExtension) waitChild(cmd *exec.Cmd, exitCh chan struct{}) {
+func (s *SubprocessExtension) waitChild(cmd *exec.Cmd, exitCh chan struct{}, pipesWG *sync.WaitGroup) {
+	if pipesWG != nil {
+		pipesWG.Wait()
+	}
 	err := cmd.Wait()
 	s.mu.Lock()
 	s.alive = false
@@ -469,12 +495,21 @@ func (s *SubprocessExtension) waitChild(cmd *exec.Cmd, exitCh chan struct{}) {
 	} else {
 		s.exitDetail = "exited with code 0"
 	}
+	lastErrLine := ""
+	if len(s.stderrLines) > 0 {
+		lastErrLine = s.stderrLines[len(s.stderrLines)-1]
+	}
 	stopping := s.stopping
+	detail := s.exitDetail
 	s.mu.Unlock()
 	if stopping {
 		s.rejectAllPending(buserr.New("process_exited", fmt.Sprintf("subprocess extension %q stopped", s.name)))
 	} else {
-		s.rejectAllPending(buserr.New("process_exited", fmt.Sprintf("subprocess extension %q exited unexpectedly (%s)", s.name, s.exitDetail)))
+		msg := fmt.Sprintf("subprocess extension %q exited unexpectedly (%s)", s.name, detail)
+		if lastErrLine != "" {
+			msg += ": " + lastErrLine
+		}
+		s.rejectAllPending(buserr.New("process_exited", msg))
 	}
 	close(exitCh)
 }

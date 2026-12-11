@@ -687,49 +687,123 @@ func compareSemverTriple(a, b [3]int) int {
 	return 0
 }
 
-// ResolveRuntimeCommand locates `command` via PATH, env["PATH"], or standard user/Homebrew bin directories
-// so daemonized services under macOS launchd/GUI minimal PATH still resolve runtimes like `node` cleanly.
-func ResolveRuntimeCommand(command string, env map[string]string) (string, error) {
+func runtimeCandidatePaths(command string, env map[string]string) ([]string, error) {
 	cmd := strings.TrimSpace(command)
 	if cmd == "" {
-		return "", buserr.New("bad_package", "runtime.command is empty")
+		return nil, buserr.New("bad_package", "runtime.command is empty")
 	}
 	if strings.ContainsAny(cmd, `/\`) {
 		if st, err := os.Stat(cmd); err == nil && !st.IsDir() {
-			return cmd, nil
+			return []string{cmd}, nil
 		}
-		return "", buserr.New("runtime_missing", fmt.Sprintf("required extension runtime %q not found", cmd))
-	}
-	if p, err := exec.LookPath(cmd); err == nil && p != "" {
-		return p, nil
+		return nil, buserr.New("runtime_missing", fmt.Sprintf("required extension runtime %q not found", cmd))
 	}
 	var dirs []string
-	if envPath := strings.TrimSpace(envGet(env, "PATH")); envPath != "" {
-		dirs = append(dirs, filepath.SplitList(envPath)...)
+	if env != nil {
+		if envPath := strings.TrimSpace(env["PATH"]); envPath != "" {
+			dirs = append(dirs, filepath.SplitList(envPath)...)
+		}
+	}
+	if osPath := strings.TrimSpace(os.Getenv("PATH")); osPath != "" {
+		dirs = append(dirs, filepath.SplitList(osPath)...)
 	}
 	home := strings.TrimSpace(envGet(env, "HOME"))
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
+	dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")
 	if home != "" {
 		dirs = append(dirs,
 			filepath.Join(home, ".local", "bin"),
 			filepath.Join(home, ".volta", "bin"),
-			filepath.Join(home, ".asdf", "shims"),
+			filepath.Join(home, ".local", "share", "mise", "shims"),
 			filepath.Join(home, ".mise", "shims"),
+			filepath.Join(home, ".asdf", "shims"),
 		)
 	}
-	dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")
+	seen := map[string]struct{}{}
+	var out []string
 	for _, dir := range dirs {
 		if dir == "" {
 			continue
 		}
-		cand := filepath.Join(dir, cmd)
+		cand := filepath.Clean(filepath.Join(dir, cmd))
+		if _, dup := seen[cand]; dup {
+			continue
+		}
 		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
-			return cand, nil
+			seen[cand] = struct{}{}
+			out = append(out, cand)
 		}
 	}
-	return "", buserr.New("runtime_missing", fmt.Sprintf("required extension runtime %q not found on PATH", cmd))
+	if len(out) == 0 {
+		return nil, buserr.New("runtime_missing", fmt.Sprintf("required extension runtime %q not found on PATH", cmd))
+	}
+	return out, nil
+}
+
+// ResolveRuntimeCommand locates `command` via PATH, env["PATH"], or standard user/Homebrew bin directories
+// so daemonized services under macOS launchd/GUI minimal PATH still resolve runtimes like `node` cleanly.
+func ResolveRuntimeCommand(command string, env map[string]string) (string, error) {
+	cands, err := runtimeCandidatePaths(command, env)
+	if err != nil {
+		return "", err
+	}
+	return cands[0], nil
+}
+
+// ResolveVerifiedRuntimeCommand locates the first executable candidate for `command` that actually runs
+// under the safe subprocess child environment (skipping broken version-manager shims such as `mise`/`asdf`
+// under isolated HOME or minimal launchd PATH) and satisfies `minVer` when specified.
+func ResolveVerifiedRuntimeCommand(ctx context.Context, command, minVer string, env map[string]string) (string, error) {
+	cands, err := runtimeCandidatePaths(command, env)
+	if err != nil {
+		return "", err
+	}
+	var want [3]int
+	checkMin := strings.TrimSpace(minVer) != ""
+	if checkMin {
+		var ok bool
+		want, ok = parseSemverTriple(minVer)
+		if !ok {
+			return "", buserr.New("bad_package", fmt.Sprintf("invalid runtime.min_version %q", minVer))
+		}
+	}
+	childEnv := buildSafeChildEnv(env, nil)
+	var lastErr error
+	for _, cand := range cands {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		c := exec.CommandContext(probeCtx, cand, "--version")
+		c.Env = childEnv
+		out, pErr := c.CombinedOutput()
+		if pErr != nil {
+			c2 := exec.CommandContext(probeCtx, cand, "-v")
+			c2.Env = childEnv
+			out, pErr = c2.CombinedOutput()
+		}
+		cancel()
+		if pErr != nil {
+			lastErr = buserr.New("runtime_incompatible", fmt.Sprintf("unable to determine version of runtime %q", command))
+			continue
+		}
+		if !checkMin {
+			return cand, nil
+		}
+		got, ok := parseSemverTriple(string(out))
+		if !ok {
+			lastErr = buserr.New("runtime_incompatible", fmt.Sprintf("could not parse version from %q output %q", command, strings.TrimSpace(string(out))))
+			continue
+		}
+		if compareSemverTriple(got, want) < 0 {
+			lastErr = buserr.New("runtime_incompatible", fmt.Sprintf("runtime %q version %d.%d.%d is older than required min_version %s", command, got[0], got[1], got[2], minVer))
+			continue
+		}
+		return cand, nil
+	}
+	if !checkMin {
+		return cands[0], nil
+	}
+	return "", lastErr
 }
 
 // VerifyRuntimeMinVersion validates that `command` is available and satisfies `minVer` (if set).
@@ -738,34 +812,8 @@ func VerifyRuntimeMinVersion(ctx context.Context, command, minVer string, env ..
 	if len(env) > 0 {
 		envMap = env[0]
 	}
-	resolved, err := ResolveRuntimeCommand(command, envMap)
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(minVer) == "" {
-		return nil
-	}
-	want, ok := parseSemverTriple(minVer)
-	if !ok {
-		return buserr.New("bad_package", fmt.Sprintf("invalid runtime.min_version %q", minVer))
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(probeCtx, resolved, "--version").CombinedOutput()
-	if err != nil {
-		out, err = exec.CommandContext(probeCtx, resolved, "-v").CombinedOutput()
-		if err != nil {
-			return buserr.New("runtime_incompatible", fmt.Sprintf("unable to determine version of runtime %q", command))
-		}
-	}
-	got, ok := parseSemverTriple(string(out))
-	if !ok {
-		return buserr.New("runtime_incompatible", fmt.Sprintf("could not parse version from %q output %q", command, strings.TrimSpace(string(out))))
-	}
-	if compareSemverTriple(got, want) < 0 {
-		return buserr.New("runtime_incompatible", fmt.Sprintf("runtime %q version %d.%d.%d is older than required min_version %s", command, got[0], got[1], got[2], minVer))
-	}
-	return nil
+	_, err := ResolveVerifiedRuntimeCommand(ctx, command, minVer, envMap)
+	return err
 }
 
 // BuildSubprocessOptionsFromRecord translates an installed package record + unpacked extDir into
@@ -791,7 +839,9 @@ func BuildSubprocessOptionsFromRecord(rec *InstalledExtensionRecord, stateDir st
 	}
 
 	cmdStr := expand(rec.Manifest.Runtime.Command)
-	if resolved, rErr := ResolveRuntimeCommand(cmdStr, env); rErr == nil && resolved != "" {
+	if resolved, rErr := ResolveVerifiedRuntimeCommand(context.Background(), cmdStr, rec.Manifest.Runtime.MinVersion, env); rErr == nil && resolved != "" {
+		cmdStr = resolved
+	} else if resolved, rErr := ResolveRuntimeCommand(cmdStr, env); rErr == nil && resolved != "" {
 		cmdStr = resolved
 	}
 	hasExplicitEntrypoint := false

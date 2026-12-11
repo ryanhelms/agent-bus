@@ -93,9 +93,10 @@ type Descriptor struct {
 	StartedAt     string   `json:"started_at"`
 	UpdatedAt     string   `json:"updated_at"`
 	StoppedAt     string   `json:"stopped_at,omitempty"`
-	LastError        string   `json:"last_error,omitempty"`
-	Hosts            []string `json:"hosts,omitempty"`
-	LoadedExtensions []string `json:"loaded_extensions,omitempty"`
+	LastError        string            `json:"last_error,omitempty"`
+	Hosts            []string          `json:"hosts,omitempty"`
+	LoadedExtensions []string          `json:"loaded_extensions,omitempty"`
+	FailedExtensions map[string]string `json:"failed_extensions,omitempty"`
 }
 
 func probeTCPPort(host string, port int) error {
@@ -859,25 +860,43 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 	protoRT := protocol.OpenRuntime(protoReg, "service-authority")
 
 	evBus := events.NewBus()
-	extHost, err := bus.CreateExtensionHost(ctx, svcCfg, opts.Env, nil, protoRT, evBus, "")
-	if err != nil {
-		if embeddedSrv != nil {
-			embeddedSrv.Shutdown()
+	var loadedExts []string
+	extHost, failedExts, extErr := bus.CreateExtensionHostFaultIsolated(ctx, svcCfg, opts.Env, nil, protoRT, evBus, nil)
+	if extErr != nil {
+		logLine("WARNING: extension host setup skipped (authority continues serving): %s", secrets.ScrubText(extErr.Error()))
+		if failedExts == nil {
+			failedExts = map[string]string{}
 		}
-		return err
-	}
-	if err := extHost.Start(ctx); err != nil {
-		_ = extHost.Close(context.Background())
-		if embeddedSrv != nil {
-			embeddedSrv.Shutdown()
-		}
-		return err
-	}
-	loadedExts := extHost.Names()
-	if len(loadedExts) > 0 {
-		logLine("extension host started (loaded=%d: %s)", len(loadedExts), strings.Join(loadedExts, ", "))
+		failedExts["_host"] = secrets.ScrubText(extErr.Error())
+		extHost = nil
 	} else {
-		logLine("extension host started")
+		for name, reason := range failedExts {
+			logLine("WARNING: skipped extension %s: %s", name, reason)
+		}
+		if sErr := extHost.Start(ctx); sErr != nil {
+			logLine("WARNING: extension host start failed (authority continues serving): %s", secrets.ScrubText(sErr.Error()))
+			if failedExts == nil {
+				failedExts = map[string]string{}
+			}
+			failedExts["_host"] = secrets.ScrubText(sErr.Error())
+			_ = extHost.Close(context.Background())
+			extHost = nil
+		} else {
+			var startFailed map[string]string
+			loadedExts, startFailed = extHost.StartSummary()
+			for name, reason := range startFailed {
+				if failedExts == nil {
+					failedExts = map[string]string{}
+				}
+				failedExts[name] = reason
+				logLine("WARNING: extension %s failed to start: %s", name, reason)
+			}
+			if len(loadedExts) > 0 {
+				logLine("extension host started (loaded=%d: %s)", len(loadedExts), strings.Join(loadedExts, ", "))
+			} else {
+				logLine("extension host started")
+			}
+		}
 	}
 
 	descPath := filepath.Join(opts.Root, "service.json")
@@ -907,6 +926,7 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		StartedAt:        startedAt,
 		UpdatedAt:        startedAt,
 		LoadedExtensions: loadedExts,
+		FailedExtensions: failedExts,
 	}
 	if tlsBundle != nil {
 		desc.Hosts = tlsBundle.SANs
@@ -949,7 +969,9 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		},
 	})
 	if err != nil {
-		_ = extHost.Close(context.Background())
+		if extHost != nil {
+			_ = extHost.Close(context.Background())
+		}
 		if embeddedSrv != nil {
 			embeddedSrv.Shutdown()
 		}
@@ -982,7 +1004,9 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		}
 	}
 
-	_ = extHost.Close(context.Background())
+	if extHost != nil {
+		_ = extHost.Close(context.Background())
+	}
 	if embeddedSrv != nil {
 		embeddedSrv.Shutdown()
 		embeddedSrv.WaitForShutdown()

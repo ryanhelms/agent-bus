@@ -24,6 +24,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/cli"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/extensions"
+	"github.com/ryanhelms/agent-bus/internal/natsutil"
 )
 
 func TestServiceEmbeddedTLSProvisionProfileAndInterop(t *testing.T) {
@@ -694,6 +695,217 @@ rl.on("line", (line) => {
 	markerFile := filepath.Join(extensions.PackageDataDir(filepath.Join(root, "state"), "boot-bridge"), "booted.json")
 	if _, err := os.Stat(markerFile); err != nil {
 		t.Fatalf("expected auto-loaded extension to initialize and write %s: %v", markerFile, err)
+	}
+	svcCancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("service stop error: %v", err)
+	}
+}
+
+func TestServiceIsolatesBrokenInstalledExtensionAndLoadsHealthyPeers(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	ctx := context.Background()
+
+	workerSrc := []byte(`
+import readline from "node:readline";
+import fs from "node:fs";
+const idx = process.argv.indexOf("--marker-file");
+const markerFile = idx >= 0 ? process.argv[idx + 1] : "";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const s = line.trim();
+  if (!s) return;
+  const req = JSON.parse(s);
+  if (req.method === "initialize") {
+    if (markerFile) fs.writeFileSync(markerFile, JSON.stringify({ booted: true }));
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocol_version: 1, capabilities: { replicate: true, rooms: true, tap: true } } }) + "\n");
+  } else if (req.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\n");
+    process.exit(0);
+  } else {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\n");
+  }
+});
+`)
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: "scripts/healthy.mjs", Mode: 0o644, Size: int64(len(workerSrc))})
+	_, _ = tw.Write(workerSrc)
+	_ = tw.Close()
+	_ = gz.Close()
+	tarBytes := tarBuf.Bytes()
+	tarSum := fmt.Sprintf("%x", sha256.Sum256(tarBytes))
+	epSum := fmt.Sprintf("%x", sha256.Sum256(workerSrc))
+
+	nsrv, err := natsserver.NewServer(&natsserver.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go nsrv.Start()
+	if !nsrv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("test nats not ready")
+	}
+	defer nsrv.Shutdown()
+
+	store, err := extensions.NewNatsPackageStore(ctx, natsutil.ClientConfig{
+		Servers:   []string{nsrv.ClientURL()},
+		Namespace: "isoext",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// Seed one healthy package and one package requiring a missing runtime binary.
+	healthyRec := &extensions.InstalledExtensionRecord{
+		SchemaVersion:    1,
+		Name:             "healthy-bridge",
+		Version:          "0.1.0",
+		Repository:       "example/healthy",
+		ReleaseTag:       "v0.1.0",
+		BlobKey:          extensions.PackageBlobKey("healthy-bridge", "0.1.0", tarSum),
+		TarballSHA256:    tarSum,
+		EntrypointSHA256: epSum,
+		Enabled:          true,
+		Mode:             extensions.ModeTap,
+		Manifest: extensions.ExtensionManifest{
+			SchemaVersion:   1,
+			Name:            "healthy-bridge",
+			Version:         "0.1.0",
+			ProtocolVersion: extensions.SubprocessProtocolVersion,
+			Repository:      "example/healthy",
+			ReleaseTag:      "v0.1.0",
+			Type:            "subprocess",
+			DefaultMode:     extensions.ModeTap,
+			Runtime: extensions.ExtensionRuntimeSpec{
+				Command:    "node",
+				MinVersion: "18.0.0",
+				Entrypoint: "scripts/healthy.mjs",
+				Args:       []string{"--marker-file", "${EXTENSION_DATA_DIR}/booted.json"},
+			},
+			Capabilities: extensions.Capabilities{Replicate: true, Rooms: true, Tap: true},
+			Artifact: extensions.ExtensionArtifactSpec{
+				Filename:         "healthy-bridge-v0.1.0.tar.gz",
+				SHA256:           tarSum,
+				EntrypointSHA256: epSum,
+			},
+		},
+	}
+	if err := store.PutPackage(ctx, healthyRec, tarBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	brokenRec := &extensions.InstalledExtensionRecord{
+		SchemaVersion:    1,
+		Name:             "missing-rt-bridge",
+		Version:          "0.1.0",
+		Repository:       "example/broken",
+		ReleaseTag:       "v0.1.0",
+		BlobKey:          extensions.PackageBlobKey("missing-rt-bridge", "0.1.0", tarSum),
+		TarballSHA256:    tarSum,
+		EntrypointSHA256: epSum,
+		Enabled:          true,
+		Mode:             extensions.ModeTap,
+		Manifest: extensions.ExtensionManifest{
+			SchemaVersion:   1,
+			Name:            "missing-rt-bridge",
+			Version:         "0.1.0",
+			ProtocolVersion: extensions.SubprocessProtocolVersion,
+			Repository:      "example/broken",
+			ReleaseTag:      "v0.1.0",
+			Type:            "subprocess",
+			DefaultMode:     extensions.ModeTap,
+			Runtime: extensions.ExtensionRuntimeSpec{
+				Command:    "nonexistent-runtime-xyz-999",
+				MinVersion: "1.0.0",
+				Entrypoint: "scripts/healthy.mjs",
+			},
+			Capabilities: extensions.Capabilities{Tap: true},
+			Artifact: extensions.ExtensionArtifactSpec{
+				Filename:         "missing-rt-bridge-v0.1.0.tar.gz",
+				SHA256:           tarSum,
+				EntrypointSHA256: epSum,
+			},
+		},
+	}
+	if err := store.PutPackage(ctx, brokenRec, tarBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	root := filepath.Join(tmp, "root")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	cfgBytes, _ := json.MarshalIndent(map[string]any{
+		"root":   root,
+		"routes": []string{"nats"},
+		"adapters": map[string]any{
+			"nats": map[string]any{
+				"type":      "nats",
+				"servers":   []string{nsrv.ClientURL()},
+				"namespace": "isoext",
+				"provision": true,
+			},
+		},
+	}, "", "  ")
+	_ = os.WriteFile(filepath.Join(cfgDir, "config.json"), cfgBytes, 0o600)
+	env := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_ROOT":  root,
+	}
+
+	readyCh := make(chan map[string]any, 1)
+	svcCtx, svcCancel := context.WithCancel(ctx)
+	defer svcCancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(svcCtx, Options{
+			CWD:          tmp,
+			Env:          env,
+			Root:         root,
+			ExternalNATS: nsrv.ClientURL(),
+			Namespace:    "isoext",
+			OnReady:      func(desc map[string]any) { readyCh <- desc },
+		}, nil)
+	}()
+
+	select {
+	case d := <-readyCh:
+		loaded, _ := d["loaded_extensions"].([]any)
+		foundHealthy := false
+		for _, x := range loaded {
+			if x == "healthy-bridge" {
+				foundHealthy = true
+			}
+		}
+		if !foundHealthy {
+			t.Fatalf("expected healthy-bridge loaded despite broken peer, desc=%+v", d)
+		}
+		failedMap, _ := d["failed_extensions"].(map[string]any)
+		if failedMap == nil || failedMap["missing-rt-bridge"] == nil || failedMap["missing-rt-bridge"] == "" {
+			t.Fatalf("expected missing-rt-bridge recorded in failed_extensions, desc=%+v", d)
+		}
+	case e := <-errCh:
+		t.Fatalf("service crashed instead of isolating broken extension: %v", e)
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for fault-isolated service ready")
+	}
+
+	markerFile := filepath.Join(extensions.PackageDataDir(filepath.Join(root, "state"), "healthy-bridge"), "booted.json")
+	if _, err := os.Stat(markerFile); err != nil {
+		logBytes, _ := os.ReadFile(filepath.Join(root, "logs", "service.log"))
+		t.Fatalf("expected healthy-bridge to boot and write %s: %v\nservice.log:\n%s", markerFile, err, string(logBytes))
 	}
 	svcCancel()
 	if err := <-errCh; err != nil {

@@ -29,6 +29,7 @@ type PackageStore interface {
 	GetRecord(ctx context.Context, name string) (*InstalledExtensionRecord, error)
 	ListRecords(ctx context.Context) ([]*InstalledExtensionRecord, error)
 	GetBlob(ctx context.Context, blobKey string) ([]byte, error)
+	DeleteBlob(ctx context.Context, blobKey string) error
 	DeletePackage(ctx context.Context, name string) error
 	SetEnabled(ctx context.Context, name string, enabled bool) (*InstalledExtensionRecord, error)
 	Close() error
@@ -200,6 +201,23 @@ func (s *NatsPackageStore) GetBlob(_ context.Context, blobKey string) ([]byte, e
 	return data, nil
 }
 
+func (s *NatsPackageStore) DeleteBlob(_ context.Context, blobKey string) error {
+	if strings.TrimSpace(blobKey) == "" {
+		return nil
+	}
+	obj, err := s.js.ObjectStore(s.blobsBucket, false)
+	if err != nil {
+		if isNatsBucketNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if err := obj.Delete(blobKey); err != nil && !stderrors.Is(err, nats.ErrObjectNotFound) {
+		return buserr.Wrap("network", "delete extension archive blob from JetStream Object Store", err)
+	}
+	return nil
+}
+
 func (s *NatsPackageStore) DeletePackage(ctx context.Context, name string) error {
 	rec, err := s.GetRecord(ctx, name)
 	if err != nil {
@@ -357,6 +375,16 @@ func (f *FilePackageStore) GetBlob(_ context.Context, blobKey string) ([]byte, e
 	return data, nil
 }
 
+func (f *FilePackageStore) DeleteBlob(_ context.Context, blobKey string) error {
+	if strings.TrimSpace(blobKey) == "" {
+		return nil
+	}
+	if err := os.Remove(f.blobPath(blobKey)); err != nil && !os.IsNotExist(err) {
+		return buserr.Wrap("io", "delete extension blob", err)
+	}
+	return nil
+}
+
 func (f *FilePackageStore) DeletePackage(ctx context.Context, name string) error {
 	rec, err := f.GetRecord(ctx, name)
 	if err != nil {
@@ -435,16 +463,18 @@ func HydratePackage(ctx context.Context, store PackageStore, rec *InstalledExten
 
 // InstallPackageOptions parameterizes PackageManager.Install / Upgrade.
 type InstallPackageOptions struct {
-	Spec       string
-	Enabled    bool
-	Mode       string
-	Rooms      []string
-	Markers    []string
-	EnvVars    []string
-	APIBaseURL string
-	Env        map[string]string
-	HTTPClient *http.Client
-	AllowHTTP  bool
+	Spec             string
+	Enabled          bool
+	EnabledSet       bool
+	PreserveExisting bool
+	Mode             string
+	Rooms            []string
+	Markers          []string
+	EnvVars          []string
+	APIBaseURL       string
+	Env              map[string]string
+	HTTPClient       *http.Client
+	AllowHTTP        bool
 }
 
 // InstallPackageResult summarizes a completed install or upgrade.
@@ -488,14 +518,6 @@ func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOption
 		return nil, err
 	}
 
-	mode := opts.Mode
-	if mode == "" {
-		mode = fetched.Manifest.DefaultMode
-	}
-	if !slices.Contains(ValidModes, mode) {
-		return nil, buserr.New("bad_config", fmt.Sprintf("invalid extension mode %q", mode))
-	}
-
 	prev, _ := pm.Store.GetRecord(ctx, fetched.Manifest.Name)
 	nowStr := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	installedAt := nowStr
@@ -507,18 +529,47 @@ func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOption
 		prevVer = prev.Version
 	}
 
+	enabled := opts.Enabled
+	mode := opts.Mode
 	rooms := opts.Rooms
+	markersList := opts.Markers
+	envVars := opts.EnvVars
+	if opts.PreserveExisting {
+		if prev != nil {
+			if !opts.EnabledSet {
+				enabled = prev.Enabled
+			}
+			if mode == "" {
+				mode = prev.Mode
+			}
+			if rooms == nil {
+				rooms = slices.Clone(prev.Rooms)
+			}
+			if markersList == nil {
+				markersList = slices.Clone(prev.Markers)
+			}
+			if envVars == nil {
+				envVars = slices.Clone(prev.EnvVars)
+			}
+		} else if !opts.EnabledSet {
+			enabled = true
+		}
+	}
+	if mode == "" {
+		mode = fetched.Manifest.DefaultMode
+	}
+	if !slices.Contains(ValidModes, mode) {
+		return nil, buserr.New("bad_config", fmt.Sprintf("invalid extension mode %q", mode))
+	}
 	if rooms == nil {
 		rooms = slices.Clone(fetched.Manifest.DefaultFilters.Rooms)
 	}
-	markersList := opts.Markers
 	if markersList == nil {
 		markersList = slices.Clone(fetched.Manifest.DefaultFilters.Markers)
 	}
 	for i, m := range markersList {
 		markersList[i] = strings.ToUpper(strings.TrimSpace(m))
 	}
-	envVars := opts.EnvVars
 	if envVars == nil {
 		envVars = slices.Clone(fetched.Manifest.EnvVars)
 	}
@@ -533,7 +584,7 @@ func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOption
 		BlobKey:          blobKey,
 		TarballSHA256:    fetched.Manifest.Artifact.SHA256,
 		EntrypointSHA256: fetched.Manifest.Artifact.EntrypointSHA256,
-		Enabled:          opts.Enabled,
+		Enabled:          enabled,
 		Mode:             mode,
 		Rooms:            rooms,
 		Markers:          markersList,
@@ -550,6 +601,18 @@ func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOption
 	}
 	if err := pm.Store.PutPackage(ctx, rec, fetched.Tarball); err != nil {
 		return nil, err
+	}
+	// Clean up superseded blob & unpacked version directory after the new KV pointer commits.
+	if prev != nil {
+		if prev.BlobKey != "" && prev.BlobKey != rec.BlobKey {
+			_ = pm.Store.DeleteBlob(ctx, prev.BlobKey)
+		}
+		if prev.Version != "" && prev.TarballSHA256 != "" {
+			oldDir := PackageInstallDir(pm.StateDir, prev.Name, prev.Version, prev.TarballSHA256)
+			if oldDir != extDir {
+				_ = os.RemoveAll(oldDir)
+			}
+		}
 	}
 	dataDir := PackageDataDir(pm.StateDir, rec.Name)
 	_ = os.MkdirAll(dataDir, 0o700)
@@ -599,6 +662,7 @@ func (pm *PackageManager) Upgrade(ctx context.Context, nameOrSpec string, opts I
 		}
 	}
 	opts.Spec = spec
+	opts.PreserveExisting = true
 	if prev != nil {
 		if opts.Mode == "" {
 			opts.Mode = prev.Mode
@@ -612,7 +676,10 @@ func (pm *PackageManager) Upgrade(ctx context.Context, nameOrSpec string, opts I
 		if opts.EnvVars == nil {
 			opts.EnvVars = slices.Clone(prev.EnvVars)
 		}
-		opts.Enabled = prev.Enabled
+		if !opts.EnabledSet {
+			opts.Enabled = prev.Enabled
+			opts.EnabledSet = true
+		}
 	}
 	res, err := pm.Install(ctx, opts)
 	if err != nil {

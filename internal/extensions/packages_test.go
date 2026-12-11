@@ -353,3 +353,149 @@ func TestFilePackageStoreOfflineFallback(t *testing.T) {
 	}
 	_ = ext.Stop(ctx)
 }
+
+func TestUpgradeByRepoSpecPreservesEnabledOverridesAndCleansOldBlobAndDir(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not available")
+	}
+	ctx := context.Background()
+	nsrv, err := natsserver.NewServer(&natsserver.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go nsrv.Start()
+	if !nsrv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("test nats not ready")
+	}
+	defer nsrv.Shutdown()
+	stateDir := t.TempDir()
+
+	store, err := NewNatsPackageStore(ctx, natsutil.ClientConfig{
+		Servers:   []string{nsrv.ClientURL()},
+		Namespace: "upgkeep",
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewNatsPackageStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	pm := &PackageManager{Store: store, StateDir: stateDir}
+
+	srvV1 := startMockExtensionReleaseServer(t, "example/demo-ext", "v0.1.0", "0.1.0", "demo-bridge", []byte(testNodeWorkerScript), false)
+	defer srvV1.Close()
+
+	resV1, err := pm.Install(ctx, InstallPackageOptions{
+		Spec:       "example/demo-ext@v0.1.0",
+		Enabled:    true,
+		Mode:       ModeTap,
+		Rooms:      []string{"roadmap"},
+		Markers:    []string{"HANDOFF"},
+		EnvVars:    []string{"DEMO_TOKEN"},
+		APIBaseURL: srvV1.URL,
+		AllowHTTP:  true,
+	})
+	if err != nil {
+		t.Fatalf("Install v1: %v", err)
+	}
+	oldBlobKey := resV1.Record.BlobKey
+	oldDir := resV1.InstallDir
+
+	srvV2 := startMockExtensionReleaseServer(t, "example/demo-ext", "v0.2.0", "0.2.0", "demo-bridge", []byte(testNodeWorkerScript+"\n// v2\n"), false)
+	defer srvV2.Close()
+
+	// Upgrade using <owner>/<repo>@v0.2.0 (matching CLI/MCP repo-spec upgrade).
+	upRes, err := pm.Upgrade(ctx, "example/demo-ext@v0.2.0", InstallPackageOptions{
+		APIBaseURL: srvV2.URL,
+		AllowHTTP:  true,
+	})
+	if err != nil {
+		t.Fatalf("Upgrade by repo spec failed: %v", err)
+	}
+	if !upRes.Upgraded || upRes.PreviousVer != "0.1.0" || upRes.Record.Version != "0.2.0" {
+		t.Fatalf("unexpected upgrade metadata: %+v", upRes)
+	}
+	if !upRes.Record.Enabled {
+		t.Fatalf("expected repo-spec upgrade to preserve Enabled=true, got false")
+	}
+	if upRes.Record.Mode != ModeTap {
+		t.Fatalf("expected repo-spec upgrade to preserve Mode=%q, got %q", ModeTap, upRes.Record.Mode)
+	}
+	if len(upRes.Record.Rooms) != 1 || upRes.Record.Rooms[0] != "roadmap" {
+		t.Fatalf("expected repo-spec upgrade to preserve Rooms=[roadmap], got %+v", upRes.Record.Rooms)
+	}
+	if len(upRes.Record.Markers) != 1 || upRes.Record.Markers[0] != "HANDOFF" {
+		t.Fatalf("expected repo-spec upgrade to preserve Markers=[HANDOFF], got %+v", upRes.Record.Markers)
+	}
+	if len(upRes.Record.EnvVars) != 1 || upRes.Record.EnvVars[0] != "DEMO_TOKEN" {
+		t.Fatalf("expected repo-spec upgrade to preserve EnvVars=[DEMO_TOKEN], got %+v", upRes.Record.EnvVars)
+	}
+	if _, err := store.GetBlob(ctx, oldBlobKey); err == nil || !buserr.HasCode(err, "not_found") {
+		t.Fatalf("expected old blob %q garbage-collected from JetStream Object Store after upgrade, got err=%v", oldBlobKey, err)
+	}
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("expected old unpacked cache dir %s removed after upgrade, stat err=%v", oldDir, err)
+	}
+}
+
+func TestSubprocessFastExitReportsProcessExitedWithStderrNotFrameTooLarge(t *testing.T) {
+	nodeBin, err := ResolveVerifiedRuntimeCommand(context.Background(), "node", "18.0.0", nil)
+	if err != nil {
+		t.Skip("node not available")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "crash.mjs")
+	src := []byte("console.error('boom: intentional startup crash'); process.exit(2);\n")
+	if err := os.WriteFile(script, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ext, err := NewSubprocessExtension(SubprocessOptions{
+		Name:       "crash-ext",
+		Mode:       ModeTap,
+		Command:    nodeBin,
+		Args:       []string{script},
+		Cwd:        dir,
+		SHA256:     shaHex(src),
+		SHA256File: script,
+	})
+	if err != nil {
+		t.Fatalf("NewSubprocessExtension: %v", err)
+	}
+	startErr := ext.Start(context.Background(), ExtensionContext{Backbone: "nats"})
+	if startErr == nil {
+		_ = ext.Stop(context.Background())
+		t.Fatal("expected Start to fail for crashing subprocess")
+	}
+	if !buserr.HasCode(startErr, "process_exited") {
+		t.Fatalf("expected process_exited (NOT frame_too_large), got code=%s err=%v", buserr.Classify(startErr).Code, startErr)
+	}
+	if !strings.Contains(startErr.Error(), "boom: intentional startup crash") {
+		t.Fatalf("expected stderr detail surfaced in error, got: %v", startErr)
+	}
+}
+
+func TestResolveVerifiedRuntimeCommandSkipsBrokenShim(t *testing.T) {
+	realNode, err := ResolveVerifiedRuntimeCommand(context.Background(), "node", "18.0.0", nil)
+	if err != nil {
+		t.Skip("node not available")
+	}
+	shimDir := t.TempDir()
+	badShim := filepath.Join(shimDir, "node")
+	if err := os.WriteFile(badShim, []byte("#!/bin/sh\necho 'shim failed' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"HOME": t.TempDir(),
+		"PATH": shimDir + string(os.PathListSeparator) + filepath.Dir(realNode),
+	}
+	got, err := ResolveVerifiedRuntimeCommand(context.Background(), "node", "18.0.0", env)
+	if err != nil {
+		t.Fatalf("ResolveVerifiedRuntimeCommand failed to fall back past broken shim: %v", err)
+	}
+	if filepath.Clean(got) == filepath.Clean(badShim) {
+		t.Fatalf("expected broken shim %s to be skipped, got %s", badShim, got)
+	}
+}

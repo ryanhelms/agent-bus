@@ -5,14 +5,14 @@ description: Three-tier pluggability model across the Go v2.3 runtime and Node S
 status: stable
 tags: [extending, plugins, webhooks, subprocess, wiretap, interceptors, v2.3]
 generated:
-  by: antigravity/2.4.0
+  by: antigravity/2.4.1
   at: "2026-12-11T03:15:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
 # Extending `agent-bus`
 
-This guide covers every supported extension seam in `agent-bus` (`v2.4.0`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations, deployable GitHub Release extension packages persisted in NATS JetStream, and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
+This guide covers every supported extension seam in `agent-bus` (`v2.4.1`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations, deployable GitHub Release extension packages persisted in NATS JetStream, and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
 
 ---
 
@@ -378,8 +378,8 @@ Each release publishes three assets:
   - `${EXTENSION_DATA_DIR}` — persistent writable per-extension data directory (`<state>/extensions/data/<name>`, created `0700`).
   - `${EXTENSION_ENTRYPOINT}` — absolute path `${EXTENSION_DIR}/${runtime.entrypoint}` (automatically prepended for interpreter commands such as `node`/`python3` when omitted from `args`).
 - **JetStream persistence**: `agent-bus extension install <owner/repo>[@vX.Y.Z]` verifies `checksums.txt`, `extension.json`, `artifact.sha256`, `artifact.entrypoint_sha256`, every entry in `artifact.files_sha256`, and `runtime.min_version` fail-closed, then writes the verified tarball to JetStream Object Store **`ABEXT_BLOBS_<ns>`** before writing the manifest record to JetStream KV **`ABEXT_REGISTRY_<ns>`**.
-- **Offline startup hydration**: On `agent-bus service` or `agent-bus nats serve` start, `ExtensionHost` reconciles `ABEXT_REGISTRY_<ns>`, hydrates any missing or tampered local cache offline from `ABEXT_BLOBS_<ns>` (re-verifying SHA-256 fail-closed), resolves interpreter paths across standard Homebrew/user directories even under minimal macOS `launchd` `PATH`, and starts all enabled extensions cleanly.
-- **Lifecycle commands**: `extension install`, `extension installed`, `extension upgrade`, `extension uninstall [--purge-data]`, `extension enable`, `extension disable` (plus matching MCP tools `extension_install`, `extension_installed`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`).
+- **Offline startup hydration & fault isolation**: On `agent-bus service` or `agent-bus nats serve` start, `ExtensionHost` reconciles `ABEXT_REGISTRY_<ns>` via `CreateExtensionHostFaultIsolated`, hydrates any missing or tampered local cache offline from `ABEXT_BLOBS_<ns>` (re-verifying SHA-256 fail-closed), resolves working interpreter paths across Homebrew/user directories while skipping broken version-manager shims (e.g., `mise`/`asdf` under isolated `HOME` or minimal macOS `launchd` `PATH`), isolates any missing-runtime or startup failures into `service.json` `failed_extensions` (with scrubbed stderr detail) without crashing the Messaging Authority or blocking healthy extensions, and starts all healthy enabled extensions cleanly.
+- **Lifecycle commands & upgrades**: `extension install`, `extension installed`, `extension upgrade` (preserving `enabled`, `mode`, `rooms`, `markers`, and `env_vars` overrides across both `<name>[@tag]` and `<owner>/<repo>[@tag]` specs while garbage-collecting superseded Object Store blobs and local cache dirs), `extension uninstall [--purge-data]`, `extension enable`, `extension disable` (plus matching MCP tools `extension_install`, `extension_installed`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`). `nats provision` / MCP `nats_provision` also pre-provisions `ABEXT_REGISTRY_<ns>` and `ABEXT_BLOBS_<ns>`.
 
 ---
 

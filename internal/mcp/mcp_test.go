@@ -1315,7 +1315,8 @@ func TestNatsGrantsAndProvisioning(t *testing.T) {
 	}
 	var provOut map[string]any
 	_ = json.Unmarshal([]byte(txt), &provOut)
-	if provOut["event_stream"] != "ABUS_team" || provOut["nonce_stream"] != "ABNONCE_team" {
+	if provOut["event_stream"] != "ABUS_team" || provOut["nonce_stream"] != "ABNONCE_team" ||
+		provOut["extension_registry_bucket"] != "ABEXT_REGISTRY_team" || provOut["extension_blobs_bucket"] != "ABEXT_BLOBS_team" {
 		t.Fatalf("unexpected nats_provision result: %+v", provOut)
 	}
 	// Idempotent second call succeeds cleanly
