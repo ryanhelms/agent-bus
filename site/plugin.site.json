@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.8",
+  "version": "2.3.9",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.9",
+      "date": "2026-12-11",
+      "summary": "Fix one-shot extension health / MCP extension_health for SHA-256-pinned subprocess extensions (ephemeral pin verification + initialize + health probe + clean shutdown when host is not running) and resolve active auto-session identity in MCP nats_grants for role=agent and role=mailbox when config.agent is unset."
+    },
     {
       "version": "2.3.8",
       "date": "2026-12-11",
