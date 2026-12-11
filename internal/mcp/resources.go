@@ -427,7 +427,9 @@ func (m *subManager) Subscribe(ctx context.Context, uri string, env map[string]s
 			pollDur = cfgPoll
 		}
 
+		done := make(chan struct{})
 		go func() {
+			defer close(done)
 			ticker := time.NewTicker(pollDur)
 			defer ticker.Stop()
 			var hbTicker *time.Ticker
@@ -493,7 +495,10 @@ func (m *subManager) Subscribe(ctx context.Context, uri string, env map[string]s
 		}()
 
 		m.mu.Lock()
-		m.cancels[uri] = cancel
+		m.cancels[uri] = func() {
+			cancel()
+			<-done
+		}
 		m.mu.Unlock()
 		return nil
 

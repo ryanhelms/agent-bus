@@ -336,3 +336,57 @@ func TestEnsureIdentity_SteadyStateRenewalHeartbeatAndVerifyAreO1WithoutFullList
 		t.Fatalf("expected exactly 1 lazy Directory.List for uncached alias lookup, got %d", dir.listCalls)
 	}
 }
+
+func TestLookupRejectsUntrustedPrincipalSpoofAndAllowsSharedMailbox(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	dir := NewFileDirectory(filepath.Join(base, "dir"))
+
+	// Create an untrusted spoof session claiming Principal "alice" and a trusted viewer session.
+	spoof, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "spoof"), CWD: work, Host: "claude", Session: "sp1",
+		Principal: "alice", Directory: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := map[string]any{
+		"agents": map[string]any{
+			"alice": map[string]any{"may_send": "*", "identity_devices": []string{"trusted-device-only"}},
+		},
+	}
+	viewer, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "viewer"), CWD: work, Host: "codex", Session: "v1",
+		Registry: reg, Directory: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = viewer.Refresh(ctx, false)
+	if got, err := viewer.Lookup("alice"); err != nil || got != nil {
+		t.Fatalf("Lookup(alice) must reject untrusted spoof device %s, got %+v err=%v", spoof.Device, got, err)
+	}
+
+	// Two active sessions sharing one mailbox under shared policy must resolve without ambiguous_address.
+	shDir := NewFileDirectory(filepath.Join(base, "shdir"))
+	sh1, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "sh1"), CWD: work, Host: "claude", Session: "s1",
+		CollisionPolicy: "shared", Title: "team-shared", Directory: shDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "sh2"), CWD: work, Host: "codex", Session: "s2",
+		CollisionPolicy: "shared", Join: sh1.Address, Directory: shDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sh1.Refresh(ctx, false)
+	found, err := sh1.Lookup("team-shared")
+	if err != nil || found == nil || found.Mailbox != sh1.Mailbox {
+		t.Fatalf("Lookup(team-shared) for shared mailbox failed: found=%+v err=%v", found, err)
+	}
+}

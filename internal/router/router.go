@@ -457,6 +457,19 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 			roomPtr = &to
 		}
 	}
+	if r.Identity != nil && (roomPtr == nil || to != *roomPtr) {
+		target, lErr := r.Identity.Lookup(to)
+		if lErr != nil {
+			return nil, lErr
+		}
+		if target != nil {
+			if target.Legacy && target.Principal != "" {
+				to = target.Principal
+			} else if target.Mailbox != "" {
+				to = target.Mailbox
+			}
+		}
+	}
 
 	var env *envelope.Envelope
 	var err error

@@ -1399,3 +1399,148 @@ func TestPrincipalResolutionForMaySendApproverAndRoomRoles(t *testing.T) {
 		t.Fatalf("untrusted spoof device must NOT pass maySend, got %v", err)
 	}
 }
+
+func TestSendResolvesLegacyAliasSharedMailboxAndAmbiguousTargets(t *testing.T) {
+	ctx := context.Background()
+	hub := adapters.NewFakeHub()
+	now := time.Date(2026, 12, 11, 2, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	nowMS := func() int64 { return now.UnixMilli() }
+
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	dir := identity.NewFileDirectory(filepath.Join(base, "dir"))
+
+	// 1. Standalone legacy principal session: Address is repo-claude-<hash>, live endpoint is "legacy-alice".
+	sessAlice, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "alice"), CWD: work, Host: "claude",
+		Principal: "legacy-alice", Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sessAlice.Legacy || sessAlice.Address == "legacy-alice" {
+		t.Fatalf("expected standalone legacy session with distinct address, got legacy=%v addr=%s", sessAlice.Legacy, sessAlice.Address)
+	}
+
+	// 2. Renamed alias session ("api-captain").
+	sessCarol, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "carol"), CWD: work, Host: "codex", Session: "c1",
+		Rename: "api-captain", Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Shared-policy session joined to a shared mailbox.
+	sessShared1, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "sh1"), CWD: work, Host: "claude", Session: "sh1",
+		CollisionPolicy: "shared", Title: "shared-desk", Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessShared2, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "sh2"), CWD: work, Host: "codex", Session: "sh2",
+		CollisionPolicy: "shared", Join: sessShared1.Address, Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Two separate active sessions with identical alias ("same-desk") -> ambiguous!
+	if _, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "amb1"), CWD: work, Host: "claude", Session: "amb1",
+		Title: "same-desk", Directory: dir, Now: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "amb2"), CWD: work, Host: "codex", Session: "amb2",
+		Title: "same-desk", Directory: dir, Now: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sender Bob.
+	sessBob, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "bob"), CWD: work, Host: "codex", Session: "b1",
+		Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sessBob.Refresh(ctx, false)
+	_ = sessAlice.Refresh(ctx, false)
+	_ = sessCarol.Refresh(ctx, false)
+	_ = sessShared1.Refresh(ctx, false)
+
+	makeR := func(sess *identity.Session, endpoint string) *Router {
+		sub := t.TempDir()
+		ad := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: endpoint, Hub: hub})
+		return New(Options{
+			RawConfig: map[string]any{"rooms": map[string]any{"create_by": "*", "max_open": 10}},
+			Adapters:  map[string]adapters.Adapter{"fake": ad},
+			Routes:    []string{"fake"},
+			Self:      endpoint,
+			Identity:  sess,
+			State:     state.NewFileState(filepath.Join(sub, "state"), clock),
+			Sink:      state.NewRecordSink(filepath.Join(sub, "records"), "", clock),
+			Now:       clock,
+		})
+	}
+	alice := makeR(sessAlice, "legacy-alice")
+	carol := makeR(sessCarol, sessCarol.Mailbox)
+	sharedR := makeR(sessShared1, sessShared1.Mailbox)
+	bob := makeR(sessBob, sessBob.Mailbox)
+
+	// A. Send to standalone legacy session's reported Address must deliver into "legacy-alice" mailbox!
+	dmLegacy, err := bob.Send(ctx, SendRequest{To: sessAlice.Address, Marker: "HANDOFF", Subject: "legacy-dm", Body: "hi legacy"})
+	if err != nil {
+		t.Fatalf("Send to legacy address: %v", err)
+	}
+	if dmLegacy.Envelope.To != "legacy-alice" {
+		t.Fatalf("expected legacy DM resolved to legacy-alice, got %q", dmLegacy.Envelope.To)
+	}
+	rcvAlice, err := alice.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil || len(rcvAlice.Messages) != 1 || rcvAlice.Messages[0].Envelope.ID != dmLegacy.Envelope.ID {
+		t.Fatalf("legacy-alice did not receive DM sent to its reported Address: msgs=%+v err=%v", rcvAlice.Messages, err)
+	}
+
+	// B. Send to human alias ("api-captain") must deliver into Carol's mailbox!
+	dmAlias, err := bob.Send(ctx, SendRequest{To: "api-captain", Marker: "HANDOFF", Subject: "alias-dm", Body: "hi carol"})
+	if err != nil {
+		t.Fatalf("Send to alias: %v", err)
+	}
+	if dmAlias.Envelope.To != sessCarol.Mailbox {
+		t.Fatalf("expected alias DM resolved to %q, got %q", sessCarol.Mailbox, dmAlias.Envelope.To)
+	}
+	rcvCarol, err := carol.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil || len(rcvCarol.Messages) != 1 || rcvCarol.Messages[0].Envelope.ID != dmAlias.Envelope.ID {
+		t.Fatalf("carol did not receive DM sent to alias: msgs=%+v err=%v", rcvCarol.Messages, err)
+	}
+
+	// C. Send to shared-policy peer's session address must deliver into the shared mailbox!
+	dmShared, err := bob.Send(ctx, SendRequest{To: sessShared2.Address, Marker: "HANDOFF", Subject: "shared-dm", Body: "hi shared"})
+	if err != nil {
+		t.Fatalf("Send to shared peer address: %v", err)
+	}
+	if dmShared.Envelope.To != sessShared1.Mailbox {
+		t.Fatalf("expected shared DM resolved to %q, got %q", sessShared1.Mailbox, dmShared.Envelope.To)
+	}
+	rcvShared, err := sharedR.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil || len(rcvShared.Messages) != 1 || rcvShared.Messages[0].Envelope.ID != dmShared.Envelope.ID {
+		t.Fatalf("shared mailbox did not receive DM sent to joined peer address: msgs=%+v err=%v", rcvShared.Messages, err)
+	}
+
+	// D. Send and Invite to ambiguous alias ("same-desk") must return ambiguous_address!
+	if _, err := bob.Send(ctx, SendRequest{To: "same-desk", Marker: "PROGRESS", Subject: "amb", Body: "amb"}); !buserr.HasCode(err, "ambiguous_address") {
+		t.Fatalf("expected ambiguous_address on Send to same-desk, got %v", err)
+	}
+	if _, err := bob.Rooms.Create(ctx, adapters.CreateRoomInput{Name: "amb-room"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bob.Rooms.Invite(ctx, "amb-room", []string{"same-desk"}); !buserr.HasCode(err, "ambiguous_address") {
+		t.Fatalf("expected ambiguous_address on Invite to same-desk, got %v", err)
+	}
+}

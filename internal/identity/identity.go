@@ -739,7 +739,7 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 		if r.Data.Alias == target || r.Data.Alias == slug {
 			exactAlias = append(exactAlias, r)
 		}
-		if r.Cert.Principal != nil && *r.Cert.Principal == target {
+		if r.Cert.Principal != nil && *r.Cert.Principal == target && s.trustedForPrincipalLookup(*r.Cert.Principal, r.DeviceID) {
 			principalMatches = append(principalMatches, r)
 		}
 	}
@@ -751,14 +751,17 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 		if len(candidates) == 1 {
 			return copyRowData(candidates[0]), nil
 		}
-		// If all have identical non-name policy mailbox? Wait: for `name` policy, shared mailbox is not ambiguous!
+		// Shared or name-policy sessions backed by one identical mailbox are never ambiguous.
 		mailboxes := map[string]struct{}{}
+		allSharedOrName := true
 		for _, c := range candidates {
-			if c.Data.Policy == "name" {
-				mailboxes[c.Data.Mailbox] = struct{}{}
+			if c.Data.Mailbox == "" || (c.Data.Policy != "name" && c.Data.Policy != "shared") {
+				allSharedOrName = false
+				break
 			}
+			mailboxes[c.Data.Mailbox] = struct{}{}
 		}
-		if len(mailboxes) == 1 && len(candidates) > 0 && candidates[0].Data.Policy == "name" {
+		if allSharedOrName && len(mailboxes) == 1 {
 			return copyRowData(candidates[0]), nil
 		}
 		active := []*DirRow{}
@@ -789,7 +792,24 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 	if res, err := pickOne(exactAlias); err != nil || res != nil {
 		return res, err
 	}
+	for _, c := range principalMatches {
+		if c.Data.Legacy {
+			return copyRowData(c), nil
+		}
+	}
 	return pickOne(principalMatches)
+}
+
+func (s *Session) trustedForPrincipalLookup(principal, deviceID string) bool {
+	if principal == "" {
+		return false
+	}
+	if s.registry != nil {
+		if agents, _ := s.registry["agents"].(map[string]any); len(agents) > 0 {
+			return s.trustedDeviceFor(principal, deviceID)
+		}
+	}
+	return true
 }
 
 // OwnerOf verifies whether address is cryptographically bound to a trusted device in Registry (returns principal or "").

@@ -256,7 +256,11 @@ func (rm *RoomManager) Invite(ctx context.Context, roomName string, targets []st
 	for _, rawT := range targets {
 		t := rm.router.resolveTarget(rawT)
 		if rm.router.Identity != nil {
-			if d, err := rm.router.Identity.Lookup(t); err == nil && d != nil {
+			d, lErr := rm.router.Identity.Lookup(t)
+			if lErr != nil {
+				return nil, lErr
+			}
+			if d != nil {
 				if d.Legacy && d.Principal != "" {
 					t = d.Principal
 				} else if d.Mailbox != "" {

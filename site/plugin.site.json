@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.11",
+  "version": "2.3.12",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.12",
+      "date": "2026-12-11",
+      "summary": "Resolve DM targets through Identity.Lookup in Router.Send so sends to standalone legacy addresses, human aliases, and shared-policy peers deliver to the live mailbox instead of black-holing, propagate ambiguous_address in Send/Invite, reject untrusted principal spoofing in Session.Lookup, and wait cleanly for inbox subscription goroutine shutdown on MCP Unsubscribe/CloseAll."
+    },
     {
       "version": "2.3.11",
       "date": "2026-12-11",
