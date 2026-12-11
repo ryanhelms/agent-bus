@@ -3,7 +3,7 @@
   "displayName": "Agent Bus",
   "version": "2.5.2",
   "headline": "Transport-only agent messaging on NATS JetStream",
-  "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, protocol barriers, and 82 in-process MCP tools across agent harnesses.",
+  "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, Slack-style emoji reactions, protocol barriers, and 85 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
   "marketplaceAlias": "ryanhelms",
   "repository": "https://github.com/ryanhelms/agent-bus",
@@ -33,7 +33,7 @@
     {
       "kind": "mcp",
       "name": "agent-bus",
-      "summary": "In-process stdio MCP server exposing 82 tools, 2 subscribable push resources (protocol/active, inbox/unread), and 4 URI templates."
+      "summary": "In-process stdio MCP server exposing 85 tools, 2 subscribable push resources (protocol/active, inbox/unread), and 4 URI templates."
     },
     {
       "kind": "skill",

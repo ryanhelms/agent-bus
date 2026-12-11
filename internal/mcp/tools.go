@@ -887,13 +887,14 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 
 	reg.Register(ToolDef{
 		Name:        "reply",
-		Description: "Answer one message by its ID: same sender, thread and subject, marker ANSWER unless you give one. The original is marked handled unless keep is set.",
+		Description: "Post a threaded reply to an existing message by its ID (or unique prefix): preserves the same room/recipient, thread, and subject while setting reply_to so conversations stay grouped in a thread. Prefer reply over top-level send whenever answering or following up on an existing message (including your own prior message). Marker defaults to ANSWER unless specified; inbound originals are marked handled unless keep is set.",
 		InputSchema: objSchema(map[string]any{
-			"id":            strProp("Message ID (or unique prefix) to answer."),
+			"id":            strProp("Message ID (or unique prefix) to answer or follow up on in-thread."),
 			"body":          strProp("Reply message body text."),
 			"marker":        strProp("Optional uppercase marker (defaults to ANSWER)."),
 			"needs":         needsProp("Optional response expectation for the reply."),
 			"keep":          boolProp("Leave the original message unhandled after replying."),
+			"refs":          map[string]any{"type": "array", "maxItems": 32, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 2048}, "description": "Optional opaque Claim Check reference URIs."},
 			"submission_id": strProp("Optional idempotency key for safe retries."),
 		}, "id", "body"),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
@@ -911,6 +912,7 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 				Marker:       strVal(args["marker"]),
 				Needs:        strVal(args["needs"]),
 				Keep:         boolArg(args["keep"]),
+				Refs:         strSliceFromAny(args["refs"]),
 				SubmissionID: strVal(args["submission_id"]),
 			})
 			if err != nil {
@@ -922,8 +924,88 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 	})
 
 	reg.Register(ToolDef{
+		Name:        "react",
+		Description: "Add a Slack-style emoji reaction to a message by ID (or unique prefix) without creating inbox chatter or waking unread counters. Use natively for lightweight signals: eyes (seen/reviewing), thumbsup (agree/confirm), white_check_mark (completed), rocket (shipped). Accepts shortcodes (thumbsup, :eyes:, +1) and Unicode emoji (👍, 👀, ✅, 🚀). Idempotent per actor.",
+		InputSchema: objSchema(map[string]any{
+			"id":    strProp("Target message ID (or unique prefix from inbox/outbox)."),
+			"emoji": strProp("Slack shortcode (e.g. thumbsup, eyes, white_check_mark, rocket) or Unicode emoji (e.g. 👍)."),
+			"room":  strProp("Optional room name hint if the target message is not in local inbox/outbox."),
+		}, "id", "emoji"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.React(ctx, bus.ReactOptions{
+				TargetID: strVal(args["id"]),
+				Emoji:    strVal(args["emoji"]),
+				Room:     strVal(args["room"]),
+			})
+			return res, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "unreact",
+		Description: "Remove your previous Slack-style emoji reaction from a message by ID (or unique prefix). Idempotent.",
+		InputSchema: objSchema(map[string]any{
+			"id":    strProp("Target message ID (or unique prefix)."),
+			"emoji": strProp("Slack shortcode or Unicode emoji previously added by this session."),
+		}, "id", "emoji"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			res, err := bc.Unreact(ctx, bus.ReactOptions{
+				TargetID: strVal(args["id"]),
+				Emoji:    strVal(args["emoji"]),
+			})
+			return res, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "reactions",
+		Description: "Inspect aggregated Slack-style emoji reactions (counts and reacting peers/operators) for one message ID, a room, or all reacted messages.",
+		InputSchema: objSchema(map[string]any{
+			"id":          strProp("Optional target message ID (or unique prefix)."),
+			"room":        strProp("Optional room name filter."),
+			"actor":       strProp("Optional reacting actor address filter."),
+			"limit":       map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum number of message reaction summaries to return."},
+			"no_register": boolProp("Passive read-only lookup without registering a directory session."),
+		}),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			noReg := boolArg(args["no_register"])
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = true
+				o.NoRegister = noReg
+				o.SkipIdentity = noReg
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			limit := 0
+			if l, ok := strictSafeInt(args["limit"]); ok && l > 0 {
+				limit = l
+			}
+			res, err := bc.Reactions(ctx, bus.ReactionsListOptions{
+				TargetID: strVal(args["id"]),
+				Room:     strVal(args["room"]),
+				Actor:    strVal(args["actor"]),
+				Limit:    limit,
+			})
+			return res, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
 		Name:        "send",
-		Description: "Send through the configured routes. To answer a message, prefer reply. Room broadcasts deliver only to currently joined members (returning delivered: [] if no other members have joined yet; pre-join messages are not retroactively delivered on room_join). A submission ID is optional: give one, and reuse it, to make a retry of the same message safe.",
+		Description: "Send a new message through the configured routes. Prefer reply whenever answering or continuing an existing message so replies stay grouped in a thread, and prefer react (eyes, thumbsup, white_check_mark, rocket) for lightweight acknowledgments instead of single-word messages. Room broadcasts deliver only to currently joined members (returning delivered: [] if no other members have joined yet; pre-join messages are not retroactively delivered on room_join). A submission ID is optional: give one, and reuse it, to make a retry of the same message safe.",
 		InputSchema: objSchema(map[string]any{
 			"to":            strProp("Recipient agent id, role name, or room name."),
 			"marker":        strProp("Uppercase message marker (e.g. PROGRESS, QUESTION, HANDOFF)."),

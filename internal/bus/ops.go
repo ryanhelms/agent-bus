@@ -22,6 +22,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
+	"github.com/ryanhelms/agent-bus/internal/reactions"
 	"github.com/ryanhelms/agent-bus/internal/router"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
 )
@@ -314,13 +315,53 @@ func (c *Context) Reply(ctx context.Context, opts ReplyOptions) (map[string]any,
 			hits = append(hits, m)
 		}
 	}
+	fromOutbox := false
+	if len(hits) == 0 {
+		// Fall back to sender's outbox so peers can cleanly thread follow-ups onto their own messages.
+		seen := map[string]struct{}{}
+		for adName, ad := range c.Adapters {
+			if ad == nil || !ad.Capabilities().History {
+				continue
+			}
+			hist, hErr := ad.History(ctx, adapters.HistoryFilter{
+				Address: c.Router.Self,
+				Box:     "outbox",
+				DryRun:  true,
+			})
+			if hErr != nil {
+				continue
+			}
+			for _, m := range hist {
+				if m.Envelope == nil {
+					continue
+				}
+				if m.Envelope.ID != opts.ID && !strings.HasPrefix(m.Envelope.ID, opts.ID) {
+					continue
+				}
+				if _, dup := seen[m.Envelope.ID]; dup {
+					continue
+				}
+				seen[m.Envelope.ID] = struct{}{}
+				hits = append(hits, router.InboxItem{
+					Adapter:  adName,
+					Cursor:   m.Cursor,
+					Envelope: m.Envelope,
+					Handled:  true,
+				})
+			}
+		}
+		fromOutbox = len(hits) > 0
+	}
 	if len(hits) != 1 {
-		return nil, buserr.New("usage", fmt.Sprintf("%s matches %d messages in your inbox", opts.ID, len(hits)))
+		return nil, buserr.New("usage", fmt.Sprintf("%s matches %d messages in your inbox or outbox", opts.ID, len(hits)))
 	}
 	orig := hits[0]
 	e := orig.Envelope
-	inRoom := e.Room != nil && e.To == *e.Room
+	inRoom := e.Room != nil && (e.To == *e.Room || strings.TrimSpace(*e.Room) != "")
 	target := e.From
+	if fromOutbox && e.From == c.Router.Self && !inRoom {
+		target = e.To
+	}
 	var roomPtr *string
 	if inRoom {
 		target = *e.Room
@@ -331,7 +372,7 @@ func (c *Context) Reply(ctx context.Context, opts ReplyOptions) (map[string]any,
 	if opts.Marker != "" {
 		marker = strings.ToUpper(opts.Marker)
 	}
-	open := !orig.Handled && !opts.Keep
+	open := !fromOutbox && !orig.Handled && !opts.Keep
 
 	var out map[string]any
 	work := func(held []*envelope.Envelope) error {
@@ -621,6 +662,270 @@ func OpenPackageManager(ctx context.Context, cfg *config.Config, env map[string]
 	}
 	st := extensions.NewFilePackageStore(stateDir)
 	return &extensions.PackageManager{Store: st, StateDir: stateDir}, func() { _ = st.Close() }, nil
+}
+
+// OpenReactionStore constructs a durable ReactionStore backed by NATS JetStream KV (`ABREACT_<ns>`)
+// when NATS is configured, or atomic local filesystem storage under `<root>/state/reactions/`.
+func OpenReactionStore(ctx context.Context, cfg *config.Config, env map[string]string, pool *natsutil.ConnectionPool) (reactions.ReactionStore, func(), error) {
+	stateDir := filepath.Join(cfg.Root(), "state")
+	if _, cc, ok := FindNatsAdapterConfig(cfg); ok {
+		if pool != nil {
+			js, rel, err := pool.Acquire(ctx, cc, env)
+			if err != nil {
+				return nil, nil, err
+			}
+			st, err := reactions.NewNatsReactionStoreWithClient(js, cc.Namespace)
+			if err != nil {
+				rel()
+				return nil, nil, err
+			}
+			return st, rel, nil
+		}
+		js, err := natsutil.OpenJetStream(ctx, cc, env)
+		if err != nil {
+			return nil, nil, err
+		}
+		st, err := reactions.NewNatsReactionStoreWithClient(js, cc.Namespace)
+		if err != nil {
+			js.Close()
+			return nil, nil, err
+		}
+		return st, func() { js.Close() }, nil
+	}
+	st := reactions.NewFileReactionStore(stateDir)
+	return st, func() { _ = st.Close() }, nil
+}
+
+// ReactOptions parameterizes Context.React and Context.Unreact.
+type ReactOptions struct {
+	TargetID string
+	Emoji    string
+	Room     string
+}
+
+// ReactionsListOptions parameterizes Context.Reactions.
+type ReactionsListOptions struct {
+	TargetID string
+	Room     string
+	Actor    string
+	Limit    int
+}
+
+func (c *Context) resolveReactionTarget(ctx context.Context, idOrPrefix, roomHint string) (targetID, room, thread string, err error) {
+	q := strings.TrimSpace(idOrPrefix)
+	if q == "" {
+		return "", "", "", buserr.New("usage", "reaction requires a target message id")
+	}
+	room = strings.TrimSpace(roomHint)
+	if c.Router != nil {
+		var matched []*envelope.Envelope
+		seen := map[string]struct{}{}
+		addMatch := func(env *envelope.Envelope) {
+			if env == nil {
+				return
+			}
+			if env.ID != q && !strings.HasPrefix(env.ID, q) {
+				return
+			}
+			if _, dup := seen[env.ID]; dup {
+				return
+			}
+			seen[env.ID] = struct{}{}
+			matched = append(matched, env)
+		}
+		if rcv, rErr := c.Router.Receive(ctx, router.ReceiveFilter{IncludeHandled: true, DryRun: true}); rErr == nil {
+			for _, m := range rcv.Messages {
+				addMatch(m.Envelope)
+			}
+		}
+		for _, ad := range c.Adapters {
+			if ad == nil || !ad.Capabilities().History {
+				continue
+			}
+			if hist, hErr := ad.History(ctx, adapters.HistoryFilter{Address: c.Router.Self, Box: "outbox", DryRun: true}); hErr == nil {
+				for _, m := range hist {
+					addMatch(m.Envelope)
+				}
+			}
+		}
+		if len(matched) > 1 {
+			return "", "", "", buserr.New("usage", fmt.Sprintf("%s matches %d messages; supply a longer prefix or full message id", q, len(matched)))
+		}
+		if len(matched) == 1 {
+			env := matched[0]
+			if room == "" && env.Room != nil {
+				room = *env.Room
+			}
+			return env.ID, room, env.Thread, nil
+		}
+	}
+	if !envelope.IDRe.MatchString(q) {
+		return "", "", "", buserr.New("invalid_id", fmt.Sprintf("invalid target message id %q", q))
+	}
+	return q, room, "", nil
+}
+
+func (c *Context) reactionActor() (actor, actorKind string, op *identity.OperatorInfo) {
+	if c.Identity != nil {
+		actor = c.Identity.Address
+		actorKind = c.Identity.ActorKind
+		op = identity.CloneOperator(c.Identity.Operator)
+	}
+	if actor == "" && c.Router != nil {
+		actor = c.Router.Self
+	}
+	if actor == "" {
+		actor = c.Agent
+	}
+	if actorKind == "" {
+		actorKind = identity.ActorKindAgent
+	}
+	return actor, actorKind, op
+}
+
+func (c *Context) mutateReaction(ctx context.Context, opts ReactOptions, add bool) (map[string]any, error) {
+	if c.State != nil {
+		if paused, _ := c.State.IsPaused(ctx, "ALL"); paused {
+			return nil, buserr.New("paused", "all adapters are paused; cannot update reactions")
+		}
+	}
+	targetID, room, thread, err := c.resolveReactionTarget(ctx, opts.TargetID, opts.Room)
+	if err != nil {
+		return nil, err
+	}
+	actor, actorKind, op := c.reactionActor()
+	if actor == "" {
+		return nil, buserr.New("bad_identity", "no active session identity for reaction")
+	}
+	store, closeStore, err := OpenReactionStore(ctx, c.Config, c.Env, c.Pool)
+	if err != nil {
+		return nil, err
+	}
+	defer closeStore()
+
+	in := reactions.MutateInput{
+		TargetID:  targetID,
+		Room:      room,
+		Thread:    thread,
+		Emoji:     opts.Emoji,
+		Actor:     actor,
+		ActorKind: actorKind,
+		Operator:  op,
+	}
+	var res *reactions.MutateResult
+	if add {
+		res, err = store.Add(ctx, in)
+	} else {
+		res, err = store.Remove(ctx, in)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if res.Changed && c.Events != nil {
+		evType := "reaction.added"
+		action := "add"
+		if !add {
+			evType = "reaction.removed"
+			action = "remove"
+		}
+		actorCopy := actor
+		_, _ = c.Events.Emit(events.CreateInput{
+			Type:   evType,
+			Tier:   "info",
+			Source: "reactions",
+			Actor:  &actorCopy,
+			Data: map[string]any{
+				"action":     action,
+				"target_id":  res.TargetID,
+				"room":       res.Room,
+				"thread":     res.Thread,
+				"emoji":      res.Emoji,
+				"unicode":    res.Unicode,
+				"actor":      actor,
+				"actor_kind": actorKind,
+				"operator":   op,
+			},
+		})
+	}
+
+	actionKey := "added"
+	if !add {
+		actionKey = "removed"
+	}
+	return map[string]any{
+		"ok":              true,
+		actionKey:         res.Changed,
+		"target_id":       res.TargetID,
+		"room":            res.Room,
+		"thread":          res.Thread,
+		"emoji":           res.Emoji,
+		"unicode":         res.Unicode,
+		"actor":           res.Actor,
+		"storage_backend": store.Backend(),
+		"bucket":          store.Bucket(),
+		"summary":         res.Summary,
+	}, nil
+}
+
+// React adds an idempotent Slack-style emoji reaction to a target message without polluting inbox unread counts.
+func (c *Context) React(ctx context.Context, opts ReactOptions) (map[string]any, error) {
+	return c.mutateReaction(ctx, opts, true)
+}
+
+// Unreact removes the caller's emoji reaction from a target message (idempotent).
+func (c *Context) Unreact(ctx context.Context, opts ReactOptions) (map[string]any, error) {
+	return c.mutateReaction(ctx, opts, false)
+}
+
+// Reactions lists aggregated reactions for one target message, a room, or all reacted messages.
+func (c *Context) Reactions(ctx context.Context, opts ReactionsListOptions) (map[string]any, error) {
+	store, closeStore, err := OpenReactionStore(ctx, c.Config, c.Env, c.Pool)
+	if err != nil {
+		return nil, err
+	}
+	defer closeStore()
+
+	targetID := strings.TrimSpace(opts.TargetID)
+	if targetID != "" {
+		resolved, _, _, rErr := c.resolveReactionTarget(ctx, targetID, opts.Room)
+		if rErr != nil {
+			return nil, rErr
+		}
+		sum, gErr := store.Get(ctx, resolved)
+		if gErr != nil {
+			return nil, gErr
+		}
+		list := []reactions.ReactionSummary{}
+		if sum != nil && sum.Total > 0 {
+			list = []reactions.ReactionSummary{*sum}
+		}
+		return map[string]any{
+			"storage_backend": store.Backend(),
+			"bucket":          store.Bucket(),
+			"target_id":       resolved,
+			"summary":         sum,
+			"reactions":       list,
+		}, nil
+	}
+
+	items, err := store.List(ctx, reactions.ListFilter{
+		Room:  strings.TrimSpace(opts.Room),
+		Actor: strings.TrimSpace(opts.Actor),
+		Limit: opts.Limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		items = []reactions.ReactionSummary{}
+	}
+	return map[string]any{
+		"storage_backend": store.Backend(),
+		"bucket":          store.Bucket(),
+		"room":            strings.TrimSpace(opts.Room),
+		"reactions":       items,
+	}, nil
 }
 
 // CreateExtensionHost wires an ExtensionHost over the configured NATS backbone, File/Memory

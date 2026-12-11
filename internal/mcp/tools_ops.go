@@ -1474,7 +1474,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 	// ---- Shared NATS Broker Provisioning & Grants ----
 	reg.Register(ToolDef{
 		Name:        "nats_provision",
-		Description: "Idempotently provision namespace JetStream streams (ABUS_<ns>, ABNONCE_<ns>), identity/protocol KV buckets, and all 6 extension supervisor buckets (ABEXT_REGISTRY/BLOBS/STATE/LEASES/CHECKPOINT/DLQ_<ns>) on the configured NATS broker.",
+		Description: "Idempotently provision namespace JetStream streams (ABUS_<ns>, ABNONCE_<ns>), identity/protocol/reaction KV buckets (AGENT_BUS_IDENTITIES, AGENT_BUS_PROTOCOL, ABREACT_<ns>), and all 6 extension supervisor buckets (ABEXT_REGISTRY/BLOBS/STATE/LEASES/CHECKPOINT/DLQ_<ns>) on the configured NATS broker.",
 		InputSchema: objSchema(map[string]any{
 			"namespace":       strProp("Optional JetStream namespace override (defaults to configured NATS adapter namespace or bus).", nsPat),
 			"identity_bucket": strProp("Optional identity directory KV bucket override (default AGENT_BUS_IDENTITIES).", bucketPat),
@@ -1523,12 +1523,17 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 			if err != nil {
 				return nil, false, err
 			}
+			reactBucket, err := js.ProvisionReactionBucket(ns)
+			if err != nil {
+				return nil, false, err
+			}
 			return map[string]any{
 				"namespace":                   ns,
 				"event_stream":                evStream,
 				"nonce_stream":                nonceStream,
 				"identity_bucket":             idBucket,
 				"protocol_bucket":             protoBucket,
+				"reaction_bucket":             reactBucket,
 				"extension_registry_bucket":   extBuckets.Registry,
 				"extension_blobs_bucket":      extBuckets.Blobs,
 				"extension_state_bucket":      extBuckets.State,

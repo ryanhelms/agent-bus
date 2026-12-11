@@ -399,6 +399,18 @@ func (c *JSClient) ProvisionExtensionBuckets(namespace string) (ExtensionPackage
 	return b, nil
 }
 
+// ProvisionReactionBucket idempotently ensures the `ABREACT_<ns>` JetStream KV bucket exists.
+func (c *JSClient) ProvisionReactionBucket(namespace string) (string, error) {
+	bucket, err := ReactionBucket(namespace)
+	if err != nil {
+		return "", err
+	}
+	if _, err := c.KV(bucket, true); err != nil {
+		return "", err
+	}
+	return bucket, nil
+}
+
 // ObjectStore opens or provisions a JetStream Object Store bucket cleanly.
 func (c *JSClient) ObjectStore(bucket string, create bool) (nats.ObjectStore, error) {
 	obj, err := c.JS.ObjectStore(bucket)

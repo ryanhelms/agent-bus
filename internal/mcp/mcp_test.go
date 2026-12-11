@@ -2080,3 +2080,122 @@ rl.on("line", (line) => {
 		t.Fatalf("expected dlq-sup-2 purged from ABEXT_DLQ, still got %s", afterListTxt)
 	}
 }
+
+func TestMCPReactionsSelfReplyAndNativeInstructions(t *testing.T) {
+	cwd, _, env := setupMCPEnv(t)
+	srv := NewServer(ServerOptions{CWD: cwd})
+
+	// 1. Initialize instructions MUST teach native threading (reply) and reactions (react) automatically.
+	initResp := srv.HandleRequest(context.Background(), RPCRequest{
+		JSONRPC: "2.0",
+		ID:      1,
+		Method:  "initialize",
+		Params:  map[string]any{"protocolVersion": "2025-11-25"},
+	}, env, nil)
+	instr, _ := initResp["result"].(map[string]any)["instructions"].(string)
+	for _, needle := range []string{"reply", "reply_to", "react", "unreact", "reactions", "eyes", "thumbsup", "white_check_mark"} {
+		if !strings.Contains(instr, needle) {
+			t.Fatalf("expected readyInstructions to include %q, got %q", needle, instr)
+		}
+	}
+
+	// 2. Verify reactions tool has readOnlyHint=true and send a top-level message.
+	listResp := srv.HandleRequest(context.Background(), RPCRequest{JSONRPC: "2.0", ID: 2, Method: "tools/list"}, env, nil)
+	tools := listResp["result"].(map[string]any)["tools"].([]ToolDef)
+	foundReact, foundUnreact, foundReactions := false, false, false
+	for _, td := range tools {
+		switch td.Name {
+		case "react":
+			foundReact = true
+		case "unreact":
+			foundUnreact = true
+		case "reactions":
+			foundReactions = true
+			if td.Annotations["readOnlyHint"] != true {
+				t.Fatalf("reactions tool expected readOnlyHint=true, got %+v", td.Annotations)
+			}
+		}
+	}
+	if !foundReact || !foundUnreact || !foundReactions {
+		t.Fatalf("expected react/unreact/reactions MCP tools registered (got %v/%v/%v)", foundReact, foundUnreact, foundReactions)
+	}
+
+	sendTxt, isErr, rpcErr := callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      "agent-beta",
+		"marker":  "PROGRESS",
+		"subject": "Thread root check",
+		"body":    "Initial update",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("send failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, sendTxt)
+	}
+	var sendMap map[string]any
+	_ = json.Unmarshal([]byte(sendTxt), &sendMap)
+	rootEnv, _ := sendMap["envelope"].(map[string]any)
+	rootID, _ := rootEnv["id"].(string)
+	rootThread, _ := rootEnv["thread"].(string)
+	if rootID == "" || rootThread == "" {
+		t.Fatalf("expected root envelope id and thread, got %s", sendTxt)
+	}
+
+	// 3. Self-authored threaded reply via outbox fallback preserves thread + reply_to + recipient!
+	replyTxt, isErr, rpcErr := callToolJSON(t, srv, env, "reply", map[string]any{
+		"id":     rootID[:8],
+		"body":   "Threaded follow-up on my own message",
+		"marker": "PROGRESS",
+		"refs":   []any{"doc:thread-check"},
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("self-reply failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, replyTxt)
+	}
+	var replyMap map[string]any
+	_ = json.Unmarshal([]byte(replyTxt), &replyMap)
+	rEnv, _ := replyMap["envelope"].(map[string]any)
+	if rEnv["reply_to"] != rootID || rEnv["thread"] != rootThread || rEnv["to"] != "agent-beta" {
+		t.Fatalf("expected reply to preserve reply_to=%s thread=%s to=agent-beta, got %+v", rootID, rootThread, rEnv)
+	}
+
+	// 4. React with Unicode + duplicate shortcode alias -> idempotent & zero inbox pollution!
+	react1Txt, isErr, rpcErr := callToolJSON(t, srv, env, "react", map[string]any{"id": rootID[:8], "emoji": "👍"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("react 1 failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, react1Txt)
+	}
+	var r1 map[string]any
+	_ = json.Unmarshal([]byte(react1Txt), &r1)
+	if r1["added"] != true || r1["emoji"] != "thumbsup" || r1["unicode"] != "👍" || r1["target_id"] != rootID {
+		t.Fatalf("unexpected react 1 payload: %s", react1Txt)
+	}
+
+	reactDupTxt, isErr, rpcErr := callToolJSON(t, srv, env, "react", map[string]any{"id": rootID, "emoji": ":+1:"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("react dup failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, reactDupTxt)
+	}
+	var rDup map[string]any
+	_ = json.Unmarshal([]byte(reactDupTxt), &rDup)
+	if rDup["added"] != false {
+		t.Fatalf("expected duplicate react to be idempotent added=false, got %s", reactDupTxt)
+	}
+
+	// Verify passive read-only reactions query works and returns count=1.
+	listTxt, isErr, rpcErr := callToolJSON(t, srv, env, "reactions", map[string]any{"id": rootID, "no_register": true})
+	if rpcErr != nil || isErr || !strings.Contains(listTxt, `"emoji":"thumbsup"`) || !strings.Contains(listTxt, `"total":1`) {
+		t.Fatalf("unexpected reactions list output: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, listTxt)
+	}
+
+	// Verify reactions NEVER pollute inbox unread!
+	inboxTxt, isErr, rpcErr := callToolJSON(t, srv, env, "inbox", map[string]any{"peek": true})
+	if rpcErr != nil || isErr || strings.TrimSpace(inboxTxt) != "[]" {
+		t.Fatalf("expected reactions not to pollute inbox, got %s", inboxTxt)
+	}
+
+	// Unreact removes cleanly.
+	unreactTxt, isErr, rpcErr := callToolJSON(t, srv, env, "unreact", map[string]any{"id": rootID, "emoji": "thumbsup"})
+	if rpcErr != nil || isErr {
+		t.Fatalf("unreact failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, unreactTxt)
+	}
+	var ur map[string]any
+	_ = json.Unmarshal([]byte(unreactTxt), &ur)
+	if ur["removed"] != true {
+		t.Fatalf("expected removed=true, got %s", unreactTxt)
+	}
+}

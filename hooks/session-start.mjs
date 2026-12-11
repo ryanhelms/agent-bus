@@ -78,7 +78,9 @@ try {
   const name = id.mailbox && id.mailbox !== id.address && id.mailbox === id.principal
     ? ` You are ${id.mailbox} on the bus: messages sent to ${id.mailbox} reach you, and yours are sent as ${id.mailbox}.`
     : '';
-  context(`Agent Bus session address: ${id.address}.${name}${note}${protocol}`);
+  context(
+    `Agent Bus session address: ${id.address}.${name}${note} Use reply (preserving thread and reply_to) when answering or following up so conversations stay grouped, and react (eyes, thumbsup, white_check_mark, rocket) for lightweight non-noisy signals.${protocol}`,
+  );
 } catch {
   // Forward only a bounded diagnostic code, never a path, key or unverified instructions.
   context(`Agent Bus startup failed (${failure}). Verified bus instructions are unavailable. Run agent-bus identity ensure or identity_ensure before using the bus.`);
