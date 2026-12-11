@@ -1,16 +1,16 @@
 ---
 type: Reference
 title: CLI, MCP & Slash Commands Reference
-description: Complete v2.3.1 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 71 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+description: Complete v2.4.0 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 77 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
 status: stable
-tags: [reference, cli, mcp, tools, resources, commands, env, v2.3]
+tags: [reference, cli, mcp, tools, resources, commands, env, v2.4]
 generated:
-  by: antigravity/2.3.0
-  at: "2026-12-10T22:35:00Z"
+  by: antigravity/2.4.0
+  at: "2026-12-11T03:15:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# CLI, MCP & Slash Commands Reference (`v2.3.1`)
+# CLI, MCP & Slash Commands Reference (`v2.4.0`)
 
 Every operation in `agent-bus` is implemented natively in the single Go binary (`cmd/agent-bus`) and exposed across the **CLI**, the **in-process stdio MCP server** (`agent-bus mcp`), and the **9 harness slash commands** shipped in `plugins/agent-bus/commands/`.
 
@@ -77,8 +77,8 @@ Common session & operator overrides accepted across bus commands:
 | --- | --- |
 | `protocol` | `show`, `reload`, `versions`, `export [--source markdown\|confluence]`, `init`, `status [--agents]`, `compile --title T --markdown FILE\|- [--source markdown\|confluence] [--url URL] [--page-id ID] [--page-version N] [--id SLUG] [--out FILE]`, `validate --in FILE\|-`, `publish --in FILE\|- [--expected REV]`, `switch <route...> \| --clear \| --wire protobuf-v2\|json-v1\|auto \| --clear-wire`, `rollback <rev> [--expected REV]`, `resume [--expected REV]` |
 | `enroll` | `key`, `request [--to A] [--adapters a,b] [--out FILE\|-] [--post] [--replace] [--approver-key HEX]`, `pending`, `approve <words> [--in FILE\|-] [--out FILE\|-] [--adapters a,b] [--role R] [--may-send ...]`, `approve --auto --in FILE\|- --authenticated-as <src>:<id> [--where W]`, `accept [--in FILE\|-] [--timeout SEC] [--approver-key HEX]`, `revoke <agent>`, `auto-status`, `auto --pause\|--resume`, `auto-release <agent>`, `auto-rule-template <agent> --identity <src>:<id> --adapters a,b`, `exec -- <cmd...>` |
-| `extension` | `list [name]`, `status [name]`, `health [name]`, `run [name] [--once] [--timeout SEC]`, `pause <name\|ALL>`, `resume <name\|ALL>`, `dlq list [name]`, `dlq replay <name> [id]`, `dlq purge <name>` |
-| `nats` | `serve [adapter] [--namespace NS]`, `provision [--namespace NS]`, `provision-mailbox <agent>` |
+| `extension` | `list [name]`, `status [name]`, `health [name]`, `install <owner/repo>[@vX.Y.Z] [--enable\|--disabled] [--mode M] [--rooms a,b] [--markers A,B] [--env-vars K1,K2]`, `installed`, `upgrade <name\|repo[@tag]>`, `uninstall <name> [--purge-data]`, `enable <name>`, `disable <name>`, `run [name] [--once] [--timeout SEC]`, `pause <name\|ALL>`, `resume <name\|ALL>`, `dlq list [name]`, `dlq replay <name> [id]`, `dlq purge <name>` |
+| `nats` | `serve [adapter] [--namespace NS] [--no-extensions]`, `provision [--namespace NS]`, `provision-mailbox <agent>` |
 
 ### Operations, Setup, Service & Updates
 
@@ -116,7 +116,7 @@ Common session & operator overrides accepted across bus commands:
 | `agent-bus://threads/{thread}` | Metadata-only unread messages for one conversation thread (non-consuming peek). |
 | `agent-bus://extensions/{name}` | Mode, capabilities, pause state, sequence checkpoint, and DLQ count for one extension. |
 
-### Complete Live MCP Tool Catalog (71 Tools)
+### Complete Live MCP Tool Catalog (77 Tools)
 
 | Category | Tools (`internal/mcp/tools.go` & `tools_ops.go`) |
 | --- | --- |
@@ -126,11 +126,11 @@ Common session & operator overrides accepted across bus commands:
 | **Records (1)** | `records` (`action`: `list` \| `next` \| `claim` \| `show` \| `done` \| `skip` \| `fail`) |
 | **Protocol Governance (12)** | `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch`, `protocol_rollback`, `protocol_resume` |
 | **Setup, Service, Config & Updates (11)** | `status`, `doctor`, `config_explain`, `setup_status`, `setup_configure` *(Bootstrap Mode exposes `setup_status` + `setup_install`)*, `service_status`, `service_control`, `service_logs`, `update_status`, `update_check`, `update_apply` |
-| **Backbone Extensions (7)** | `extension_list`, `extension_status`, `extension_health`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq` (`list` \| `replay` \| `purge`) |
+| **Backbone Extensions (13)** | `extension_list`, `extension_status`, `extension_health`, `extension_install`, `extension_installed`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq` (`list` \| `replay` \| `purge`) |
 | **Safe Non-Approving Enrollment (5)** | `enroll_key`, `enroll_request`, `enroll_pending`, `enroll_accept`, `enroll_auto_status` *(Note: `enroll approve`, `enroll revoke`, and `enroll auto-release` are intentionally CLI-only and human-gated)* |
 | **NATS Provisioning & Grants (3)** | `nats_provision`, `nats_provision_mailbox`, `nats_grants` (`role`: `agent` \| `authority` \| `extension` \| `mailbox` \| `directory`) |
 
-> Total registered tools in `RegisterDefaultTools`: **71** live tools (plus Bootstrap Mode's `setup_install` fallback before the Go binary is installed).
+> Total registered tools in `RegisterDefaultTools`: **77** live tools (plus Bootstrap Mode's `setup_install` fallback before the Go binary is installed).
 
 ---
 
@@ -160,6 +160,6 @@ The `plugins/agent-bus/.mcp.json` manifest passes the following environment vari
 | **Session & Harness Identity** | `AGENT_BUS_AGENT`, `AGENT_BUS_HOST`, `AGENT_BUS_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID` |
 | **Human Operator & Presence (`v2.3.0+`)** | `AGENT_BUS_ACTOR_KIND`, `AGENT_BUS_OPERATOR_HANDLE`, `AGENT_BUS_OPERATOR_NAME`, `AGENT_BUS_OPERATOR_EMAIL`, `AGENT_BUS_PRESENCE`, `AGENT_BUS_VIEWING_ROOM` |
 | **Wire Codec & Transport Auth** | `AGENT_BUS_WIRE_CODEC`, `AGENT_BUS_NATS_TOKEN`, `AGENT_BUS_NATS_USER`, `AGENT_BUS_NATS_PASS`, `AGENT_BUS_NATS_PASSWORD`, `AGENT_BUS_CA_FILE`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` |
-| **Plugin Bootstrap & Updates** | `AGENT_BUS_PLUGIN_ROOT`, `AGENT_BUS_BIN`, `AGENT_BUS_AUTO_SETUP`, `AGENT_BUS_NO_AUTO_SETUP`, `AGENT_BUS_SETUP_MODE`, `AGENT_BUS_NO_UPDATE`, `AGENT_BUS_VERSION` |
+| **Plugin Bootstrap & Updates** | `AGENT_BUS_PLUGIN_ROOT`, `AGENT_BUS_BIN`, `AGENT_BUS_AUTO_SETUP`, `AGENT_BUS_NO_AUTO_SETUP`, `AGENT_BUS_SETUP_MODE`, `AGENT_BUS_NO_UPDATE`, `AGENT_BUS_VERSION`, `AGENT_BUS_EXTENSION_API_BASE` |
 
 See also [Agent Bus Overview](../getting-started/overview.md), [Service Lifecycle, Setup & Security](../backbone/service-and-security.md), [Session Names, Operators & Shared Protocol](../protocol/session-and-protocol.md), and [Typed Protobuf v2 Wire Protocol](../protocol/wire-protocol-v2.md).

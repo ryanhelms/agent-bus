@@ -3,6 +3,7 @@ package bus
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -342,5 +343,105 @@ func TestWatchInboxAutoReceiptSendsAckAndLeavesOriginalUnhandled(t *testing.T) {
 	}
 	if len(bInboxAfter) != 1 || bInboxAfter[0]["id"] != qID || bInboxAfter[0]["handled"] == true {
 		t.Fatalf("expected original QUESTION %s to remain unhandled in beta inbox, got %+v", qID, bInboxAfter)
+	}
+}
+
+func TestWatchInboxSkipsHeldQuietHoursMessagesAndWakesOnUrgent(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	sharedRoot := filepath.Join(tmp, "bus-root")
+	cfgA := filepath.Join(tmp, "alpha", "config.json")
+	cfgB := filepath.Join(tmp, "beta", "config.json")
+	// Choose a 1-hour UTC window 3 hours in the future so now is always outside beta's active hours.
+	now := time.Now().UTC()
+	sH := (now.Hour() + 3) % 24
+	eH := (now.Hour() + 4) % 24
+	writeCfg := func(path, agent string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw := map[string]any{
+			"agent":  agent,
+			"root":   sharedRoot,
+			"routes": []string{"local"},
+			"adapters": map[string]any{
+				"local": map[string]any{"type": "local"},
+			},
+			"registry": map[string]any{
+				"agents": map[string]any{
+					"alpha": map[string]any{"may_send": "*"},
+					"beta": map[string]any{
+						"may_send": "*",
+						"hours": map[string]any{
+							"tz":    "UTC",
+							"start": fmt.Sprintf("%02d:00", sH),
+							"end":   fmt.Sprintf("%02d:00", eH),
+						},
+					},
+				},
+			},
+		}
+		b, _ := json.MarshalIndent(raw, "", "  ")
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg(cfgA, "alpha")
+	writeCfg(cfgB, "beta")
+
+	bcA, err := Open(ctx, OpenOptions{CWD: tmp, Env: map[string]string{"AGENT_BUS_CONFIG": cfgA}, NeedProtocol: true})
+	if err != nil {
+		t.Fatalf("Open A: %v", err)
+	}
+	defer func() { _ = bcA.Close() }()
+	bcB, err := Open(ctx, OpenOptions{CWD: tmp, Env: map[string]string{"AGENT_BUS_CONFIG": cfgB}, NeedProtocol: true})
+	if err != nil {
+		t.Fatalf("Open B: %v", err)
+	}
+	defer func() { _ = bcB.Close() }()
+
+	// 1. Non-urgent PROGRESS sent during beta's quiet hours must NOT wake WatchInbox.
+	progRes, err := bcA.Send(ctx, SendOptions{
+		To:      "beta",
+		Marker:  "PROGRESS",
+		Subject: "Held update",
+		Body:    "Wait until morning",
+	})
+	if err != nil {
+		t.Fatalf("Send PROGRESS: %v", err)
+	}
+	progID := progRes["envelope"].(*envelope.Envelope).ID
+	var seen1 []router.InboxItem
+	cnt1, err := WatchInbox(ctx, bcB.Router, WatchOptions{
+		Once:     true,
+		Deadline: time.Now().Add(250 * time.Millisecond),
+		Interval: 40 * time.Millisecond,
+		OnBatch:  func(items []router.InboxItem) { seen1 = append(seen1, items...) },
+	})
+	if err != nil || cnt1 != 0 || len(seen1) != 0 {
+		t.Fatalf("WatchInbox woke on held quiet-hours PROGRESS: cnt=%d seen=%+v err=%v", cnt1, seen1, err)
+	}
+
+	// 2. Urgent BLOCKED must bypass quiet hours and wake WatchInbox WITHOUT leaking the held PROGRESS message!
+	urgRes, err := bcA.Send(ctx, SendOptions{
+		To:      "beta",
+		Marker:  "BLOCKED",
+		Subject: "Urgent outage",
+		Body:    "Wake immediately",
+	})
+	if err != nil {
+		t.Fatalf("Send BLOCKED: %v", err)
+	}
+	urgID := urgRes["envelope"].(*envelope.Envelope).ID
+	var seen2 []router.InboxItem
+	cnt2, err := WatchInbox(ctx, bcB.Router, WatchOptions{
+		Once:     true,
+		Deadline: time.Now().Add(2 * time.Second),
+		Interval: 40 * time.Millisecond,
+		OnBatch:  func(items []router.InboxItem) { seen2 = append(seen2, items...) },
+	})
+	if err != nil || cnt2 != 1 || len(seen2) != 1 || seen2[0].Envelope.ID != urgID || seen2[0].Envelope.ID == progID {
+		t.Fatalf("expected WatchInbox to return ONLY urgent BLOCKED %s (skipping held %s), got cnt=%d seen=%+v err=%v", urgID, progID, cnt2, seen2, err)
 	}
 }

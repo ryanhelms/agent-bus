@@ -21,7 +21,7 @@ import (
 
 func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) (int, error) {
 	if len(rest) == 0 {
-		return ExitUsage, buserr.New("usage", "usage: agent-bus extension <list|status|health|pause|resume|dlq|run>")
+		return ExitUsage, buserr.New("usage", "usage: agent-bus extension <list|status|health|install|installed|upgrade|uninstall|enable|disable|pause|resume|dlq|run>")
 	}
 	sub := rest[0]
 	args := rest[1:]
@@ -37,7 +37,7 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 		if len(args) > 0 {
 			filter = args[0]
 		}
-		summary, err := bus.ExtensionSummary(ctx, bc.Config, filepath.Join(bc.Config.Root(), "state"), bc.Env, filter)
+		summary, err := bus.ExtensionSummaryWithPool(ctx, bc.Config, filepath.Join(bc.Config.Root(), "state"), bc.Env, bc.Pool, filter)
 		if err != nil {
 			return ExitError, err
 		}
@@ -47,6 +47,165 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 		}
 		out := map[string]any{"backbone": bus.BackboneSummary(bc.Config), "extensions": summary}
 		rt.print(flags, out, fmt.Sprintf("extension status (%d extension(s))", len(summary)))
+		return ExitOK, nil
+
+	case "install":
+		if len(args) == 0 {
+			return ExitUsage, buserr.New("usage", "usage: agent-bus extension install <owner/repo>[@vX.Y.Z] [--enable|--disabled] [--mode bridge|replicate|tap] [--rooms a,b] [--markers A,B] [--env-vars K1,K2]")
+		}
+		bc, err := rt.openBus(ctx, flags, false, false, true)
+		if err != nil {
+			return ExitError, err
+		}
+		defer func() { _ = bc.Close() }()
+		pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+		if err != nil {
+			return ExitError, err
+		}
+		defer pmClose()
+		enabled := !flags.Bool("disabled")
+		if flags.Has("enable") {
+			enabled = flags.Bool("enable")
+		}
+		var rooms, markersList, envVars []string
+		if flags.Has("rooms") {
+			rooms = flags.CSV("rooms")
+		}
+		if flags.Has("markers") {
+			markersList = flags.CSV("markers")
+		}
+		if flags.Has("env-vars") {
+			envVars = flags.CSV("env-vars")
+		}
+		res, err := pm.Install(ctx, extensions.InstallPackageOptions{
+			Spec:    args[0],
+			Enabled: enabled,
+			Mode:    flags.Str("mode"),
+			Rooms:   rooms,
+			Markers: markersList,
+			EnvVars: envVars,
+			Env:     bc.Env,
+		})
+		if err != nil {
+			return buserr.Classify(err).CLIExit, err
+		}
+		rt.print(flags, res, fmt.Sprintf("installed extension %s@%s (%s -> %s / %s, enabled=%v)", res.Record.Name, res.Record.Version, res.StorageBackend, res.RegistryBucket, res.BlobsBucket, res.Record.Enabled))
+		return ExitOK, nil
+
+	case "installed":
+		bc, err := rt.openBus(ctx, flags, true, false, true)
+		if err != nil {
+			return ExitError, err
+		}
+		defer func() { _ = bc.Close() }()
+		pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+		if err != nil {
+			return ExitError, err
+		}
+		defer pmClose()
+		recs, err := pm.Store.ListRecords(ctx)
+		if err != nil {
+			return ExitError, err
+		}
+		if recs == nil {
+			recs = []*extensions.InstalledExtensionRecord{}
+		}
+		regB, blobB := pm.Store.Buckets()
+		out := map[string]any{
+			"storage_backend": pm.Store.Backend(),
+			"registry_bucket": regB,
+			"blobs_bucket":    blobB,
+			"packages":        recs,
+		}
+		lines := make([]string, 0, len(recs))
+		for _, r := range recs {
+			lines = append(lines, fmt.Sprintf("%s@%s  enabled=%v  mode=%s  repo=%s", r.Name, r.Version, r.Enabled, r.Mode, r.Repository))
+		}
+		human := "no installed extension packages"
+		if len(lines) > 0 {
+			human = strings.Join(lines, "\n")
+		}
+		rt.print(flags, out, human)
+		return ExitOK, nil
+
+	case "upgrade":
+		if len(args) == 0 {
+			return ExitUsage, buserr.New("usage", "usage: agent-bus extension upgrade <name|owner/repo>[@vX.Y.Z] [--mode ...] [--rooms ...] [--markers ...] [--env-vars ...]")
+		}
+		bc, err := rt.openBus(ctx, flags, false, false, true)
+		if err != nil {
+			return ExitError, err
+		}
+		defer func() { _ = bc.Close() }()
+		pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+		if err != nil {
+			return ExitError, err
+		}
+		defer pmClose()
+		var rooms, markersList, envVars []string
+		if flags.Has("rooms") {
+			rooms = flags.CSV("rooms")
+		}
+		if flags.Has("markers") {
+			markersList = flags.CSV("markers")
+		}
+		if flags.Has("env-vars") {
+			envVars = flags.CSV("env-vars")
+		}
+		res, err := pm.Upgrade(ctx, args[0], extensions.InstallPackageOptions{
+			Mode:    flags.Str("mode"),
+			Rooms:   rooms,
+			Markers: markersList,
+			EnvVars: envVars,
+			Env:     bc.Env,
+		})
+		if err != nil {
+			return buserr.Classify(err).CLIExit, err
+		}
+		rt.print(flags, res, fmt.Sprintf("upgraded extension %s (%s -> %s)", res.Record.Name, res.PreviousVer, res.Record.Version))
+		return ExitOK, nil
+
+	case "uninstall":
+		if len(args) != 1 {
+			return ExitUsage, buserr.New("usage", "usage: agent-bus extension uninstall <name> [--purge-data]")
+		}
+		bc, err := rt.openBus(ctx, flags, false, false, true)
+		if err != nil {
+			return ExitError, err
+		}
+		defer func() { _ = bc.Close() }()
+		pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+		if err != nil {
+			return ExitError, err
+		}
+		defer pmClose()
+		res, err := pm.Uninstall(ctx, args[0], flags.Bool("purge-data"))
+		if err != nil {
+			return buserr.Classify(err).CLIExit, err
+		}
+		rt.print(flags, res, fmt.Sprintf("uninstalled extension %s", args[0]))
+		return ExitOK, nil
+
+	case "enable", "disable":
+		if len(args) != 1 {
+			return ExitUsage, buserr.New("usage", fmt.Sprintf("usage: agent-bus extension %s <name>", sub))
+		}
+		bc, err := rt.openBus(ctx, flags, false, false, true)
+		if err != nil {
+			return ExitError, err
+		}
+		defer func() { _ = bc.Close() }()
+		pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+		if err != nil {
+			return ExitError, err
+		}
+		defer pmClose()
+		on := sub == "enable"
+		rec, err := pm.Store.SetEnabled(ctx, args[0], on)
+		if err != nil {
+			return buserr.Classify(err).CLIExit, err
+		}
+		rt.print(flags, map[string]any{"name": rec.Name, "enabled": rec.Enabled, "version": rec.Version}, fmt.Sprintf("%s enabled=%v", rec.Name, rec.Enabled))
 		return ExitOK, nil
 
 	case "health":
@@ -59,7 +218,7 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 		if len(args) > 0 {
 			filter = args[0]
 		}
-		host, err := bus.CreateExtensionHost(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, filter)
+		host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, filter)
 		if err != nil {
 			return ExitError, err
 		}
@@ -114,11 +273,24 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 			}
 			extCfg, _ := bc.Config.Raw["extensions"].(map[string]any)
 			var names []string
+			seenNames := map[string]struct{}{}
 			if nameArg != "" {
 				names = []string{nameArg}
 			} else {
 				for n := range extCfg {
 					names = append(names, n)
+					seenNames[n] = struct{}{}
+				}
+				if pm, pmClose, pmErr := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool); pmErr == nil && pm != nil {
+					if recs, lErr := pm.Store.ListRecords(ctx); lErr == nil {
+						for _, r := range recs {
+							if _, dup := seenNames[r.Name]; !dup {
+								names = append(names, r.Name)
+								seenNames[r.Name] = struct{}{}
+							}
+						}
+					}
+					pmClose()
 				}
 			}
 			items := []extensions.DeadLetterRecord{}
@@ -144,7 +316,7 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 			if len(args) < 2 {
 				return ExitUsage, buserr.New("usage", "usage: agent-bus extension dlq replay <name> [id]")
 			}
-			host, err := bus.CreateExtensionHost(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, args[1])
+			host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, args[1])
 			if err != nil {
 				return ExitError, err
 			}
@@ -181,7 +353,7 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 			return ExitError, err
 		}
 		defer func() { _ = bc.Close() }()
-		host, err := bus.CreateExtensionHost(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, filter)
+		host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, filter)
 		if err != nil {
 			return ExitError, err
 		}
@@ -420,6 +592,28 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 			case <-runCtx.Done():
 			}
 		}()
+
+		var extHost *extensions.ExtensionHost
+		if !flags.Bool("no-extensions") {
+			eh, eErr := bus.CreateExtensionHostWithPool(runCtx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, "")
+			if eErr != nil {
+				return eErr
+			}
+			if len(eh.Names()) > 0 {
+				if sErr := eh.Start(runCtx); sErr != nil {
+					_ = eh.Close(context.Background())
+					return sErr
+				}
+				extHost = eh
+				defer func() {
+					shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer shutCancel()
+					_ = extHost.Close(shutCtx)
+				}()
+			} else {
+				_ = eh.Close(context.Background())
+			}
+		}
 
 		err = auth.Serve(runCtx)
 		if err != nil && runCtx.Err() != nil {

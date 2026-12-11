@@ -760,7 +760,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				return nil, false, err
 			}
 			defer func() { _ = bc.Close() }()
-			host, err := bus.CreateExtensionHost(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, strVal(args["name"]))
+			host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, strVal(args["name"]))
 			if err != nil {
 				return nil, false, err
 			}
@@ -789,7 +789,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				return nil, false, err
 			}
 			defer func() { _ = bc.Close() }()
-			host, err := bus.CreateExtensionHost(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, strVal(args["name"]))
+			host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, strVal(args["name"]))
 			if err != nil {
 				return nil, false, err
 			}
@@ -885,7 +885,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 					return nil, false, err
 				}
 				defer func() { _ = bc.Close() }()
-				host, err := bus.CreateExtensionHost(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, nameArg)
+				host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, nameArg)
 				if err != nil {
 					return nil, false, err
 				}
@@ -903,6 +903,221 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 			default:
 				return nil, false, buserr.New("usage", "unknown extension_dlq action: "+action)
 			}
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_install",
+		Description: "Download a GitHub Release extension package (<owner/repo>[@vX.Y.Z]), verify checksums and SHA-256 digests fail-closed, store it in NATS JetStream (ABEXT_REGISTRY_<ns> + ABEXT_BLOBS_<ns>) or local fallback, and hydrate locally.",
+		InputSchema: objSchema(map[string]any{
+			"spec":     strProp("GitHub repository spec (<owner>/<repo> or <owner>/<repo>@vX.Y.Z).", map[string]any{"minLength": 3, "maxLength": 200}),
+			"enabled":  boolProp("Enable extension for automatic startup on server boot (default true)."),
+			"mode":     map[string]any{"type": "string", "enum": []string{"bridge", "replicate", "tap"}, "description": "Optional mode override (defaults to manifest default_mode)."},
+			"rooms":    map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 80}, "description": "Optional room filter glob overrides."},
+			"markers":  map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional marker filter overrides."},
+			"env_vars": map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional allowlisted env var names forwarded to the subprocess."},
+		}, "spec"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = false
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+			if err != nil {
+				return nil, false, err
+			}
+			defer pmClose()
+			enabled := true
+			if v, ok := args["enabled"].(bool); ok {
+				enabled = v
+			}
+			var rooms, markersList, envVars []string
+			if _, ok := args["rooms"]; ok {
+				rooms = strSliceFromAny(args["rooms"])
+			}
+			if _, ok := args["markers"]; ok {
+				markersList = strSliceFromAny(args["markers"])
+			}
+			if _, ok := args["env_vars"]; ok {
+				envVars = strSliceFromAny(args["env_vars"])
+			}
+			res, err := pm.Install(ctx, extensions.InstallPackageOptions{
+				Spec:    strVal(args["spec"]),
+				Enabled: enabled,
+				Mode:    strVal(args["mode"]),
+				Rooms:   rooms,
+				Markers: markersList,
+				EnvVars: envVars,
+				Env:     bc.Env,
+			})
+			return res, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_installed",
+		Description: "List deployable extension packages persisted in NATS JetStream (ABEXT_REGISTRY_<ns> + ABEXT_BLOBS_<ns>) or local fallback.",
+		InputSchema: objSchema(map[string]any{}),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = true
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+			if err != nil {
+				return nil, false, err
+			}
+			defer pmClose()
+			recs, err := pm.Store.ListRecords(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+			if recs == nil {
+				recs = []*extensions.InstalledExtensionRecord{}
+			}
+			regB, blobB := pm.Store.Buckets()
+			return map[string]any{
+				"storage_backend": pm.Store.Backend(),
+				"registry_bucket": regB,
+				"blobs_bucket":    blobB,
+				"packages":        recs,
+			}, false, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_upgrade",
+		Description: "Upgrade an installed extension package (by name or <owner/repo>[@vX.Y.Z]) to a newer verified GitHub Release.",
+		InputSchema: objSchema(map[string]any{
+			"target":   strProp("Installed extension name (optionally name@tag) or <owner/repo>[@tag].", map[string]any{"minLength": 1, "maxLength": 200}),
+			"mode":     map[string]any{"type": "string", "enum": []string{"bridge", "replicate", "tap"}, "description": "Optional mode override."},
+			"rooms":    map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 80}},
+			"markers":  map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 64}},
+			"env_vars": map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 64}},
+		}, "target"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = false
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+			if err != nil {
+				return nil, false, err
+			}
+			defer pmClose()
+			var rooms, markersList, envVars []string
+			if _, ok := args["rooms"]; ok {
+				rooms = strSliceFromAny(args["rooms"])
+			}
+			if _, ok := args["markers"]; ok {
+				markersList = strSliceFromAny(args["markers"])
+			}
+			if _, ok := args["env_vars"]; ok {
+				envVars = strSliceFromAny(args["env_vars"])
+			}
+			res, err := pm.Upgrade(ctx, strVal(args["target"]), extensions.InstallPackageOptions{
+				Mode:    strVal(args["mode"]),
+				Rooms:   rooms,
+				Markers: markersList,
+				EnvVars: envVars,
+				Env:     bc.Env,
+			})
+			return res, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_uninstall",
+		Description: "Uninstall a persisted extension package from JetStream/local storage and clean up its unpacked cache (optionally purging data dir).",
+		InputSchema: objSchema(map[string]any{
+			"name":       strProp("Installed extension name.", extPat),
+			"purge_data": boolProp("Also delete ${EXTENSION_DATA_DIR} persistent state (default false)."),
+		}, "name"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = false
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+			if err != nil {
+				return nil, false, err
+			}
+			defer pmClose()
+			res, err := pm.Uninstall(ctx, strVal(args["name"]), boolArg(args["purge_data"]))
+			return res, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_enable",
+		Description: "Enable an installed extension package so it auto-loads on server start.",
+		InputSchema: objSchema(map[string]any{
+			"name": strProp("Installed extension name.", extPat),
+		}, "name"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = false
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+			if err != nil {
+				return nil, false, err
+			}
+			defer pmClose()
+			rec, err := pm.Store.SetEnabled(ctx, strVal(args["name"]), true)
+			if err != nil {
+				return nil, false, err
+			}
+			return map[string]any{"name": rec.Name, "enabled": rec.Enabled, "version": rec.Version}, false, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_disable",
+		Description: "Disable an installed extension package without uninstalling it so it will not auto-load on server start.",
+		InputSchema: objSchema(map[string]any{
+			"name": strProp("Installed extension name.", extPat),
+		}, "name"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = false
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+			if err != nil {
+				return nil, false, err
+			}
+			defer pmClose()
+			rec, err := pm.Store.SetEnabled(ctx, strVal(args["name"]), false)
+			if err != nil {
+				return nil, false, err
+			}
+			return map[string]any{"name": rec.Name, "enabled": rec.Enabled, "version": rec.Version}, false, nil
 		},
 	})
 

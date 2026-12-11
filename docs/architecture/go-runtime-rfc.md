@@ -5,14 +5,14 @@ description: Single-binary Go v2.3 module boundaries, pure-Go crypto and TLS, ty
 status: stable
 tags: [architecture, go, runtime, crypto, protobuf, mcp, plugin, v2.3]
 generated:
-  by: antigravity/2.3.12
-  at: "2026-12-11T02:50:00Z"
+  by: antigravity/2.4.0
+  at: "2026-12-11T03:15:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# Agent Bus Go v2 Runtime Architecture (`v2.3.12`)
+# Agent Bus Go v2 Runtime Architecture (`v2.4.0`)
 
-`agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/`. It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`71` tools + `2` subscribable resources + `4` resource templates), signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
+`agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/`. It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`77` tools + `2` subscribable resources + `4` resource templates), deployable GitHub Release extension packages persisted in JetStream KV + Object Store (`ABEXT_REGISTRY_<ns>` / `ABEXT_BLOBS_<ns>`), signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
 
 ## 1. Core Architectural Invariants
 
@@ -53,7 +53,7 @@ stale_after: "2027-06-10T00:00:00Z"
 | `internal/bus` | Runtime Assembly | `bus.Open` context assembly with shared `natsutil.ConnectionPool` across Directory, Mailbox/Records, Protocol Registry, and NATS adapter, concurrent `BuildStatus`, `RunDoctor` + Linux `/proc/<pid>/stat` zombie detection, `WatchInbox` (with lease heartbeat), `Outstanding` requests, `ExtensionSummary`. |
 | `internal/service` | Service & Setup Facade | Embedded `nats-server/v2` + Authority + `ExtensionHost`, `kardianos/service` + detached daemon fallback with preserved fallback ports, Linux zombie PID detection, profile CA/auth isolation (`WriteTrustedProfile`), idempotent `setup`. |
 | `internal/updater` | Signed Auto-Update | GitHub Releases manifest/checksum/Ed25519 verifier, ETag caching, CI/container auto-disable, preflight `--version --json`, graceful drain, atomic swap, 15s health check + rollback. |
-| `internal/mcp` | In-Process MCP Server | JSON-RPC 2.0 stdio server exposing 71 tools (`tools.go`, `tools_ops.go`), 2 subscribable push resources, and 4 parameterized URI templates (`resources.go`) with background lease renewal. |
+| `internal/mcp` | In-Process MCP Server | JSON-RPC 2.0 stdio server exposing 77 tools (`tools.go`, `tools_ops.go`), 2 subscribable push resources, and 4 parameterized URI templates (`resources.go`) with background lease renewal. |
 | `internal/cli` | CLI Command Registry | Declarative GNU flag parser (`parse.go`), secret-scrubbed JSON/human output, and all subcommands (`commands_*.go`). |
 
 ## 3. Thin Text-Only Marketplace Plugin (`plugins/agent-bus/`)

@@ -406,6 +406,8 @@ func TestOperationalToolsListAndSchemas(t *testing.T) {
 		"service_control", "service_logs", "update_check", "update_apply",
 		"wait", "retry", "retry_acks", "compact", "adapter_pause", "adapter_resume",
 		"extension_health", "extension_run", "extension_dlq",
+		"extension_install", "extension_installed", "extension_upgrade",
+		"extension_uninstall", "extension_enable", "extension_disable",
 		"enroll_key", "enroll_request", "enroll_pending", "enroll_accept", "enroll_auto_status",
 		"nats_provision", "nats_provision_mailbox", "nats_grants",
 	}
@@ -425,7 +427,7 @@ func TestOperationalToolsListAndSchemas(t *testing.T) {
 	// Verify readOnlyHint annotations on read-only operational tools.
 	for _, ro := range []string{
 		"setup_status", "config_explain", "service_logs", "update_check",
-		"wait", "extension_health", "enroll_pending", "enroll_auto_status", "nats_grants",
+		"wait", "extension_health", "extension_installed", "enroll_pending", "enroll_auto_status", "nats_grants",
 	} {
 		if byName[ro].Annotations["readOnlyHint"] != true {
 			t.Fatalf("tool %q expected readOnlyHint=true, got %+v", ro, byName[ro].Annotations)

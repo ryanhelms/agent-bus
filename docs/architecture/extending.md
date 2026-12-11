@@ -5,14 +5,14 @@ description: Three-tier pluggability model across the Go v2.3 runtime and Node S
 status: stable
 tags: [extending, plugins, webhooks, subprocess, wiretap, interceptors, v2.3]
 generated:
-  by: antigravity/2.3.0
-  at: "2026-12-10T22:35:00Z"
+  by: antigravity/2.4.0
+  at: "2026-12-11T03:15:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
 # Extending `agent-bus`
 
-This guide covers every supported extension seam in `agent-bus` (`v2.3.0`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
+This guide covers every supported extension seam in `agent-bus` (`v2.4.0`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations, deployable GitHub Release extension packages persisted in NATS JetStream, and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
 
 ---
 
@@ -328,6 +328,58 @@ export function verifyWebhookSignature(rawBody, timestamp, headerSig, signingKey
   }
 }
 ```
+
+---
+
+## 5.5. Deployable GitHub Release Extension Packages & JetStream Auto-Load (`v2.4.0+`)
+
+Out-of-process `SubprocessExtension` packages can be distributed directly via **GitHub Releases**, verified fail-closed, stored persistently in **NATS JetStream** (or local filesystem fallback for `routes: ["local"]`), and automatically hydrated and started whenever `agent-bus service` or `agent-bus nats serve` boots — with zero network access to GitHub required at server startup.
+
+### Required GitHub Release Assets (`extension.json` v1 Contract)
+
+Each release publishes three assets:
+
+1. `extension.json` (`schema_version: 1`, `protocol_version: 1`, `name` matching `^[a-z0-9][a-z0-9-]{0,31}$`, `type: "subprocess"`, `default_mode`, `runtime`, `capabilities`, `default_filters`, `env_vars`, and `artifact`).
+2. `<name>-v<version>.tar.gz` — flat relative-path archive (no leading `/`, no `..`, no symlinks/hardlinks/devices, no extra top-level wrapper folder) unpacking directly into `${EXTENSION_DIR}`.
+3. `checksums.txt` — standard `sha256sum` lines covering both `extension.json` and `<name>-v<version>.tar.gz`.
+
+```json
+{
+  "schema_version": 1,
+  "name": "example-bridge",
+  "version": "0.2.0",
+  "protocol_version": 1,
+  "repository": "owner/repo",
+  "release_tag": "v0.2.0",
+  "type": "subprocess",
+  "default_mode": "bridge",
+  "runtime": {
+    "command": "node",
+    "min_version": "22.18.0",
+    "entrypoint": "scripts/worker.mts",
+    "args": ["extension", "--spool", "${EXTENSION_DATA_DIR}/spool.json"]
+  },
+  "capabilities": { "replicate": true, "ingest": true, "rooms": true, "tap": true, "ui_enhance": false },
+  "default_filters": { "rooms": ["work-*"], "markers": ["PROGRESS", "DECISION"] },
+  "env_vars": ["CUSTOM_TOKEN"],
+  "artifact": {
+    "filename": "example-bridge-v0.2.0.tar.gz",
+    "sha256": "<64-hex-sha256-of-tarball>",
+    "entrypoint_sha256": "<64-hex-sha256-of-entrypoint>",
+    "files_sha256": { "scripts/worker.mts": "<64-hex-sha256>" }
+  }
+}
+```
+
+### Runtime Placeholders, Storage & Auto-Load Lifecycle
+
+- **Literal placeholders in `runtime.args`** (never shell-evaluated):
+  - `${EXTENSION_DIR}` — immutable unpacked package directory (`<state>/extensions/packages/<name>/<version>-<sha256[:12]>`).
+  - `${EXTENSION_DATA_DIR}` — persistent writable per-extension data directory (`<state>/extensions/data/<name>`, created `0700`).
+  - `${EXTENSION_ENTRYPOINT}` — absolute path `${EXTENSION_DIR}/${runtime.entrypoint}` (automatically prepended for interpreter commands such as `node`/`python3` when omitted from `args`).
+- **JetStream persistence**: `agent-bus extension install <owner/repo>[@vX.Y.Z]` verifies `checksums.txt`, `extension.json`, `artifact.sha256`, `artifact.entrypoint_sha256`, every entry in `artifact.files_sha256`, and `runtime.min_version` fail-closed, then writes the verified tarball to JetStream Object Store **`ABEXT_BLOBS_<ns>`** before writing the manifest record to JetStream KV **`ABEXT_REGISTRY_<ns>`**.
+- **Offline startup hydration**: On `agent-bus service` or `agent-bus nats serve` start, `ExtensionHost` reconciles `ABEXT_REGISTRY_<ns>`, hydrates any missing or tampered local cache offline from `ABEXT_BLOBS_<ns>` (re-verifying SHA-256 fail-closed), resolves interpreter paths across standard Homebrew/user directories even under minimal macOS `launchd` `PATH`, and starts all enabled extensions cleanly.
+- **Lifecycle commands**: `extension install`, `extension installed`, `extension upgrade`, `extension uninstall [--purge-data]`, `extension enable`, `extension disable` (plus matching MCP tools `extension_install`, `extension_installed`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`).
 
 ---
 

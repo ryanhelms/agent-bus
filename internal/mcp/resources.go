@@ -465,7 +465,7 @@ func (m *subManager) Subscribe(ctx context.Context, uri string, env map[string]s
 				curIDs := make(map[string]struct{}, len(rcv.Messages))
 				hasNew := false
 				for _, it := range rcv.Messages {
-					if it.Envelope == nil {
+					if it.Envelope == nil || it.Held {
 						continue
 					}
 					curIDs[it.Envelope.ID] = struct{}{}
