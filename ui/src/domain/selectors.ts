@@ -186,12 +186,32 @@ export function formatPeerFacts(identity: IdentityRecord | null): string | null 
   return `${who}, lease expired`;
 }
 
+export function sortRoomsByActivity(
+  rooms: readonly RoomRecord[],
+  envelopes: readonly EnvelopeRecord[],
+): readonly RoomRecord[] {
+  const lastByRoom = new Map<string, string>();
+  for (const env of envelopes) {
+    if (!env.room) continue;
+    const prev = lastByRoom.get(env.room);
+    if (!prev || env.ts > prev) {
+      lastByRoom.set(env.room, env.ts);
+    }
+  }
+  return [...rooms].sort((a, b) => {
+    const aTs = lastByRoom.get(a.name) ?? a.archivedAt ?? '';
+    const bTs = lastByRoom.get(b.name) ?? b.archivedAt ?? '';
+    if (aTs !== bTs) return bTs.localeCompare(aTs);
+    return a.name.localeCompare(b.name);
+  });
+}
+
 export function directPeers(
   envelopes: readonly EnvelopeRecord[],
   identities: readonly IdentityRecord[] = [],
-): readonly { readonly peer: string; readonly label: string; readonly unread: number }[] {
+): readonly { readonly peer: string; readonly label: string; readonly unread: number; readonly lastTs: string }[] {
   const idByAddr = new Map(identities.map((i) => [i.address, i]));
-  const counts = new Map<string, { input: ActorDisplayInput; unread: number }>();
+  const counts = new Map<string, { input: ActorDisplayInput; unread: number; lastTs: string }>();
 
   for (const env of envelopes) {
     if (env.room) continue;
@@ -200,6 +220,7 @@ export function directPeers(
     const existing = counts.get(addr);
     if (existing) {
       existing.unread += env.handled ? 0 : 1;
+      if (env.ts > existing.lastTs) existing.lastTs = env.ts;
     } else {
       counts.set(addr, {
         input: {
@@ -210,6 +231,7 @@ export function directPeers(
           agentName: matched?.agentName ?? null,
         },
         unread: env.handled ? 0 : 1,
+        lastTs: env.ts,
       });
     }
   }
@@ -222,8 +244,12 @@ export function directPeers(
       peer,
       label: labels.get(peer) ?? peer,
       unread: info.unread,
+      lastTs: info.lastTs,
     }))
-    .sort((a, b) => a.label.localeCompare(b.label));
+    .sort((a, b) => {
+      if (a.lastTs !== b.lastTs) return b.lastTs.localeCompare(a.lastTs);
+      return a.label.localeCompare(b.label);
+    });
 }
 
 export function filterEnvelopesByScope(

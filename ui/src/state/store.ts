@@ -1,6 +1,6 @@
 import { batch, computed, signal } from '@preact/signals';
 import { busApi } from '../api/client';
-import { buildHashRoute, parseHashRoute } from '../domain/selectors';
+import { buildHashRoute, parseHashRoute, sortRoomsByActivity } from '../domain/selectors';
 import type {
   AppRoute,
   AsyncStatus,
@@ -134,7 +134,8 @@ export function navigateTab(tab: NavTab): void {
     const snap = snapshotSignal.value;
     const cur = routeSignal.value;
     if (snap && !snap.status.identity) {
-      const firstOpen = snap.rooms.find((r) => r.state === 'open') ?? snap.rooms[0];
+      const ordered = sortRoomsByActivity(snap.rooms, snap.envelopes);
+      const firstOpen = ordered.find((r) => r.state === 'open') ?? ordered[0];
       if (firstOpen && (cur.trace.kind === 'inbox' || cur.trace.kind === 'requests' || cur.trace.kind === 'timeouts')) {
         navigate({ tab, trace: { kind: 'room', name: firstOpen.name }, selection: null, params: {} });
         return;
@@ -159,7 +160,8 @@ function applyIncomingSnapshot(snap: UiSnapshot): void {
       cur.tab === 'trace' &&
       (cur.trace.kind === 'inbox' || cur.trace.kind === 'requests' || cur.trace.kind === 'timeouts')
     ) {
-      const firstRoom = snap.rooms.find((r) => r.state === 'open') ?? snap.rooms[0];
+      const ordered = sortRoomsByActivity(snap.rooms, snap.envelopes);
+      const firstRoom = ordered.find((r) => r.state === 'open') ?? ordered[0];
       if (firstRoom) {
         const nextRoute: AppRoute = { ...cur, trace: { kind: 'room', name: firstRoom.name } };
         routeSignal.value = nextRoute;
