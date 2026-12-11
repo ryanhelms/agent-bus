@@ -7,7 +7,7 @@ export interface TopBarProps {
   readonly connection: ConnectionState;
   readonly mode: UiMode;
   readonly actingOperator: OperatorAttribution | null;
-  readonly dlqTotal: number;
+  readonly extensionAttentionCount: number;
   readonly pendingEnrollCount: number;
   readonly showRailToggle: boolean;
   readonly railOpen: boolean;
@@ -20,7 +20,7 @@ export function TopBar({
   connection,
   mode,
   actingOperator,
-  dlqTotal,
+  extensionAttentionCount,
   pendingEnrollCount,
   showRailToggle,
   railOpen,
@@ -32,7 +32,11 @@ export function TopBar({
     { id: 'peers', label: 'Peers' },
     { id: 'records', label: 'Records' },
     { id: 'protocol', label: 'Protocol' },
-    { id: 'extensions', label: 'Extensions', ...(dlqTotal > 0 ? { count: dlqTotal, countTone: 'bad' as const } : {}) },
+    {
+      id: 'extensions',
+      label: 'Extensions',
+      ...(extensionAttentionCount > 0 ? { count: extensionAttentionCount, countTone: 'bad' as const } : {}),
+    },
     {
       id: 'enrollment',
       label: 'Enrollment',

@@ -256,6 +256,7 @@ export function HealthPage() {
               <KeyValueList
                 items={[
                   { term: 'Service state', value: service?.state },
+                  { term: 'Supervisor', value: service?.supervisorId, mono: true },
                   { term: 'Started', value: service?.startedAt ? <Time iso={service.startedAt} /> : null },
                   { term: 'Uptime', value: service?.uptime },
                   { term: 'Current version', value: updates?.currentVersion ?? summary?.version, mono: true },
@@ -267,6 +268,20 @@ export function HealthPage() {
                         {updates.updateAvailable ? <Badge tone="warn">update available</Badge> : null}
                       </span>
                     ) : null,
+                  },
+                  {
+                    term: 'Failed extensions',
+                    value:
+                      service && service.failedExtensions.length > 0 ? (
+                        <ul className="failed-ext-list">
+                          {service.failedExtensions.map((item) => (
+                            <li key={item.name} className="failed-ext-list__item">
+                              <Mono value={item.name} />
+                              <span>{item.reason}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null,
                   },
                 ]}
               />

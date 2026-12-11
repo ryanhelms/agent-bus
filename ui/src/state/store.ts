@@ -8,6 +8,7 @@ import type {
   ConnectionState,
   DoctorReport,
   ExtensionDetailPayload,
+  ExtensionLogsPayload,
   NatsTopology,
   NavTab,
   SelectionTarget,
@@ -41,6 +42,7 @@ export const themeSignal = signal<ThemePreference>(readStoredTheme());
 export const railOpenSignal = signal<boolean>(false);
 export const paletteOpenSignal = signal<boolean>(false);
 export const actionErrorSignal = signal<string | null>(null);
+export const composerNoticesSignal = signal<readonly string[]>([]);
 export const replyTargetIdSignal = signal<string | null>(null);
 
 // On-demand domain resources (Health + Extension inspector)
@@ -68,6 +70,18 @@ export const extensionDetailSignal = signal<{
   error: string | null;
 }>({
   status: 'loading',
+  data: null,
+  error: null,
+});
+
+export const extensionLogsSignal = signal<{
+  name: string | null;
+  status: AsyncStatus;
+  data: ExtensionLogsPayload | null;
+  error: string | null;
+}>({
+  name: null,
+  status: 'ready',
   data: null,
   error: null,
 });
@@ -130,6 +144,7 @@ export function navigate(next: Partial<AppRoute>): void {
 }
 
 export function navigateTab(tab: NavTab): void {
+  composerNoticesSignal.value = [];
   if (tab === 'trace') {
     const snap = snapshotSignal.value;
     const cur = routeSignal.value;
@@ -174,6 +189,7 @@ function applyIncomingSnapshot(snap: UiSnapshot): void {
 }
 
 export function navigateTrace(trace: TraceScope): void {
+  composerNoticesSignal.value = [];
   navigate({ tab: 'trace', trace, selection: null });
 }
 
@@ -182,6 +198,9 @@ export function selectItem(selection: SelectionTarget | null): void {
 }
 
 export function setQueryParam(key: string, value: string): void {
+  if (key === 'thread') {
+    composerNoticesSignal.value = [];
+  }
   const nextParams: Record<string, string> = { ...routeSignal.value.params };
   if (value === '') {
     delete nextParams[key];
@@ -285,13 +304,44 @@ export async function loadExtensionDetail(name: string): Promise<void> {
   }
 }
 
+export async function loadExtensionLogs(name: string): Promise<void> {
+  extensionLogsSignal.value = { name, status: 'loading', data: null, error: null };
+  try {
+    const logs = await busApi.getExtensionLogs(name);
+    if (extensionLogsSignal.value.name !== name) return;
+    extensionLogsSignal.value = { name, status: 'ready', data: logs, error: null };
+  } catch (err: unknown) {
+    if (extensionLogsSignal.value.name !== name) return;
+    extensionLogsSignal.value = {
+      name,
+      status: 'error',
+      data: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export function resetExtensionLogs(): void {
+  extensionLogsSignal.value = { name: null, status: 'ready', data: null, error: null };
+}
+
 export async function runOperatorAction(
   action: string,
   payload: Readonly<Record<string, unknown>> = {},
 ): Promise<boolean> {
   actionErrorSignal.value = null;
+  const isCompose = action === 'send' || action === 'reply';
+  if (isCompose) {
+    composerNoticesSignal.value = [];
+  }
   try {
-    await busApi.executeAction(action, payload);
+    const res = await busApi.executeAction<Record<string, unknown> | undefined>(action, payload);
+    if (isCompose && res && Array.isArray(res['notices'])) {
+      const notices = res['notices'].filter(
+        (n): n is string => typeof n === 'string' && n.trim().length > 0,
+      );
+      composerNoticesSignal.value = notices;
+    }
     return true;
   } catch (err: unknown) {
     actionErrorSignal.value = err instanceof Error ? err.message : String(err);

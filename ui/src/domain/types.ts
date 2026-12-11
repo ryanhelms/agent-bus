@@ -4,7 +4,23 @@ export type SignatureState = 'none' | 'signed' | 'verified';
 export type PriorityClass = 'control' | 'actionable' | 'info';
 export type EnvelopeNeeds = 'none' | 'answer' | 'ack';
 export type RecordState = 'pending' | 'claimed' | 'done' | 'failed' | 'skipped';
-export type ExtensionState = 'running' | 'paused' | 'failing' | 'idle';
+export type ExtensionState =
+  | 'discovered'
+  | 'hydrating'
+  | 'verifying'
+  | 'starting'
+  | 'handshaking'
+  | 'ready'
+  | 'degraded'
+  | 'backoff'
+  | 'quarantined'
+  | 'draining'
+  | 'stopped'
+  | 'paused'
+  | 'unsupported'
+  | 'running'
+  | 'failing'
+  | 'idle';
 export type EnrollAutoState = 'off' | 'env_off' | 'paused' | 'on';
 export type DoctorLevel = 'ok' | 'warn' | 'fail';
 export type AsyncStatus = 'loading' | 'ready' | 'error';
@@ -123,6 +139,7 @@ export interface EnvelopeRecord {
   readonly protocol: EnvelopeProtocolMeta | null;
   readonly fields: Readonly<Record<string, string>>;
   readonly handled: boolean;
+  readonly held: boolean;
   readonly timedOut: boolean;
 }
 
@@ -175,11 +192,34 @@ export interface ProtocolAdoptionRow {
 export interface ExtensionRecord {
   readonly name: string;
   readonly type: string;
+  readonly runtime: string | null;
+  readonly driver: string | null;
   readonly mode: string;
   readonly state: ExtensionState;
+  readonly supervised: boolean;
+  readonly installed: boolean;
+  readonly enabled: boolean;
+  readonly version: string | null;
+  readonly releaseTag: string | null;
+  readonly repository: string | null;
+  readonly supervisorId: string | null;
+  readonly rooms: readonly string[];
+  readonly markers: readonly string[];
+  readonly restartsTotal: number;
+  readonly consecutiveFailures: number;
+  readonly nextRetryAt: string | null;
+  readonly lastError: string | null;
   readonly checkpoint: number;
-  readonly lag: number;
+  readonly lag: number | null;
   readonly dlqCount: number;
+}
+
+export interface SupervisorNodeRecord {
+  readonly supervisorId: string;
+  readonly version: string;
+  readonly runtimes: readonly string[];
+  readonly activeLeases: readonly string[];
+  readonly updatedAt: string | null;
 }
 
 export interface ExtensionDlqEntry {
@@ -194,6 +234,14 @@ export interface ExtensionDetailPayload {
   readonly name: string;
   readonly health: Readonly<Record<string, string>>;
   readonly dlq: readonly ExtensionDlqEntry[];
+}
+
+export interface ExtensionLogsPayload {
+  readonly name: string;
+  readonly supervisorId: string | null;
+  readonly fsmState: string | null;
+  readonly source: string | null;
+  readonly lines: readonly string[];
 }
 
 export interface EnrollRequest {
@@ -241,11 +289,18 @@ export interface ConfigExplainRow {
   readonly source: string;
 }
 
+export interface FailedExtensionRecord {
+  readonly name: string;
+  readonly reason: string;
+}
+
 export interface ServiceStatus {
   readonly state: string;
   readonly startedAt: string | null;
   readonly uptime: string | null;
   readonly healthy: boolean;
+  readonly supervisorId: string | null;
+  readonly failedExtensions: readonly FailedExtensionRecord[];
 }
 
 export interface UpdateStatus {
@@ -307,6 +362,7 @@ export interface UiSnapshot {
     readonly adoption: readonly ProtocolAdoptionRow[];
   };
   readonly extensions: readonly ExtensionRecord[];
+  readonly supervisors: readonly SupervisorNodeRecord[];
   readonly enrollment: {
     readonly autoApprove: EnrollAutoStatus;
     readonly pending: readonly EnrollRequest[];

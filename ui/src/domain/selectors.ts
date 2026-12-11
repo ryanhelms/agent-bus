@@ -2,6 +2,8 @@ import type {
   AdapterState,
   AppRoute,
   EnvelopeRecord,
+  ExtensionRecord,
+  ExtensionState,
   IdentityRecord,
   NavTab,
   OperatorAttribution,
@@ -9,6 +11,7 @@ import type {
   RoomRecord,
   SelectionTarget,
   TraceScope,
+  UiMode,
   UiSnapshot,
 } from './types';
 
@@ -71,9 +74,121 @@ export function unreadRoomCount(envelopes: readonly EnvelopeRecord[], roomName: 
   return count;
 }
 
-export function totalExtensionDlq(snapshot: UiSnapshot | null): number {
+const ATTENTION_EXTENSION_STATES: ReadonlySet<ExtensionState> = new Set([
+  'degraded',
+  'backoff',
+  'quarantined',
+  'unsupported',
+  'failing',
+]);
+
+const INTEGRITY_REASON_RE =
+  /(?:^|[^a-z0-9])(digest|sha256|sha-256|checksum|signature|sig|integrity|tamper|hash|mismatch|verify|verification|manifest)(?:$|[^a-z0-9])/i;
+
+export function extensionNeedsAttention(ext: Pick<ExtensionRecord, 'state' | 'dlqCount'>): boolean {
+  return ATTENTION_EXTENSION_STATES.has(ext.state) || ext.dlqCount > 0;
+}
+
+export function extensionAttentionCount(snapshot: Pick<UiSnapshot, 'extensions'> | null): number {
   if (!snapshot) return 0;
-  return snapshot.extensions.reduce((sum, ext) => sum + ext.dlqCount, 0);
+  return snapshot.extensions.filter(extensionNeedsAttention).length;
+}
+
+export function extensionMatchesFilter(
+  ext: Pick<ExtensionRecord, 'state' | 'dlqCount'>,
+  filter: string,
+): boolean {
+  if (!filter) return true;
+  if (filter === 'attention') return extensionNeedsAttention(ext);
+  if (filter === 'paused') return ext.state === 'paused' || ext.state === 'stopped';
+  if (filter === 'ready') return !extensionNeedsAttention(ext) && ext.state !== 'paused' && ext.state !== 'stopped';
+  return ext.state === filter;
+}
+
+export function canUnquarantineInUi(reason: string | null | undefined): boolean {
+  const trimmed = reason?.trim() ?? '';
+  if (!trimmed) return false;
+  return !INTEGRITY_REASON_RE.test(trimmed);
+}
+
+export interface ExtensionActionFlags {
+  readonly canPause: boolean;
+  readonly canResume: boolean;
+  readonly canRestart: boolean;
+  readonly showUnquarantine: boolean;
+}
+
+export function allowedExtensionActions(
+  ext: Pick<ExtensionRecord, 'state' | 'supervised' | 'enabled'>,
+): ExtensionActionFlags {
+  switch (ext.state) {
+    case 'ready':
+    case 'degraded':
+    case 'running':
+    case 'failing':
+    case 'idle':
+      return {
+        canPause: true,
+        canResume: false,
+        canRestart: ext.supervised && ext.enabled,
+        showUnquarantine: false,
+      };
+    case 'backoff':
+      return {
+        canPause: true,
+        canResume: false,
+        canRestart: false,
+        showUnquarantine: false,
+      };
+    case 'paused':
+      return {
+        canPause: false,
+        canResume: true,
+        canRestart: false,
+        showUnquarantine: false,
+      };
+    case 'quarantined':
+      return {
+        canPause: false,
+        canResume: false,
+        canRestart: false,
+        showUnquarantine: true,
+      };
+    case 'stopped':
+    case 'unsupported':
+    case 'discovered':
+    case 'hydrating':
+    case 'verifying':
+    case 'starting':
+    case 'handshaking':
+    case 'draining':
+    default:
+      return {
+        canPause: false,
+        canResume: false,
+        canRestart: false,
+        showUnquarantine: false,
+      };
+  }
+}
+
+export function isOwnMailboxEnvelope(
+  env: Pick<EnvelopeRecord, 'to' | 'room'>,
+  mode: UiMode,
+  selfIdentity: string | null,
+  operator: { readonly handle: string } | null,
+): boolean {
+  if (mode === 'readonly' || !selfIdentity || env.room) return false;
+  const target = env.to.trim().toLowerCase();
+  if (!target) return false;
+  if (target === selfIdentity.toLowerCase()) return true;
+  if (operator) {
+    const handle = operator.handle.trim().toLowerCase();
+    if (target === handle || target === `@${handle}` || target.startsWith(`${handle}-`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface ActorDisplayInput {

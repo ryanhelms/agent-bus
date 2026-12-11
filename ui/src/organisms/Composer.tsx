@@ -25,6 +25,7 @@ export interface ComposerProps {
   readonly markers: readonly string[];
   readonly replyingTo: EnvelopeRecord | null;
   readonly error: string | null;
+  readonly notices?: readonly string[];
   readonly onClearReply: () => void;
   readonly onSubmit: (payload: ComposerSubmitPayload) => Promise<boolean>;
 }
@@ -35,6 +36,7 @@ export function Composer({
   markers,
   replyingTo,
   error,
+  notices = [],
   onClearReply,
   onSubmit,
 }: ComposerProps) {
@@ -99,6 +101,12 @@ export function Composer({
         <span className="field__error" role="alert">
           {error}
         </span>
+      ) : notices.length > 0 ? (
+        <div className="composer__notice" role="status">
+          {notices.map((line, idx) => (
+            <div key={idx}>{line}</div>
+          ))}
+        </div>
       ) : null}
 
       <div className="composer__row">

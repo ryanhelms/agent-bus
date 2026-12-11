@@ -135,6 +135,12 @@ export function createUiHttpServer(config: UiConfig, facade: BusBridgeFacade): h
         return sendJson(res, 200, detail);
       }
 
+      const extLogsMatch = req.method === 'GET' ? /^\/api\/extensions\/([^/]+)\/logs$/.exec(pathname) : null;
+      if (extLogsMatch && extLogsMatch[1]) {
+        const logs = await facade.getExtensionLogs(decodeURIComponent(extLogsMatch[1]));
+        return sendJson(res, 200, logs);
+      }
+
       if (req.method === 'GET' && pathname === '/api/events') {
         const lastHeader = req.headers['last-event-id'];
         const lastRaw = Array.isArray(lastHeader) ? lastHeader[0] : lastHeader;

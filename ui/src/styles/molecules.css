@@ -183,6 +183,10 @@
   padding-top: var(--space-sm);
 }
 
+.disclosure:not([open]) > .disclosure__body {
+  display: none;
+}
+
 .tab-strip {
   display: flex;
   align-items: center;

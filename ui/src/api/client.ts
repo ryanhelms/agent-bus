@@ -2,6 +2,7 @@ import type {
   ConfigExplainRow,
   DoctorReport,
   ExtensionDetailPayload,
+  ExtensionLogsPayload,
   NatsTopology,
   RoomRecord,
   UiSnapshot,
@@ -68,6 +69,12 @@ export class BusApiClient {
     const res = await fetch(this.url(`/api/extensions/${encodeURIComponent(name)}/detail`), { cache: 'no-store' });
     if (!res.ok) throw new Error(await this.extractError(res));
     return (await res.json()) as ExtensionDetailPayload;
+  }
+
+  async getExtensionLogs(name: string): Promise<ExtensionLogsPayload> {
+    const res = await fetch(this.url(`/api/extensions/${encodeURIComponent(name)}/logs`), { cache: 'no-store' });
+    if (!res.ok) throw new Error(await this.extractError(res));
+    return (await res.json()) as ExtensionLogsPayload;
   }
 
   async executeAction<TResult = unknown>(

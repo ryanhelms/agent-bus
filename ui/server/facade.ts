@@ -2,7 +2,7 @@ import type { UiConfig } from './config.js';
 import type { BusSource } from './bus-source.js';
 import { createActionError, resolveAction } from './actions.js';
 import { SseEventHub, type SseSink } from './event-hub.js';
-import { scrubFilePath, scrubText, scrubValue, stripEndpointCredentials } from './scrub.js';
+import { scrubFilePath, scrubLogLine, scrubText, scrubValue, stripEndpointCredentials } from './scrub.js';
 import { WiretapTailer } from './wiretap.js';
 import type {
   AdapterState,
@@ -17,8 +17,10 @@ import type {
   EnvelopeRecord,
   ExtensionDetailPayload,
   ExtensionDlqEntry,
+  ExtensionLogsPayload,
   ExtensionRecord,
   ExtensionState,
+  FailedExtensionRecord,
   HealthPayload,
   IdentityRecord,
   NatsBucket,
@@ -35,6 +37,7 @@ import type {
   RoomViewer,
   ServiceStatus,
   StatusSummary,
+  SupervisorNodeRecord,
   UiSnapshot,
   UpdateStatus,
 } from './types.js';
@@ -65,6 +68,37 @@ function asNum(v: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+const VALID_FSM_STATES: ReadonlySet<ExtensionState> = new Set([
+  'discovered',
+  'hydrating',
+  'verifying',
+  'starting',
+  'handshaking',
+  'ready',
+  'degraded',
+  'backoff',
+  'quarantined',
+  'draining',
+  'stopped',
+  'paused',
+  'unsupported',
+]);
+
+const EXTENSION_BUCKET_LABELS: Readonly<Record<string, string>> = {
+  registry: 'extensions-registry',
+  blobs: 'extensions-blobs',
+  state: 'extensions-state',
+  leases: 'extensions-leases',
+  checkpoint: 'extensions-checkpoint',
+  dlq: 'extensions-dlq',
+};
+
+function parseFsmState(raw: unknown): ExtensionState | null {
+  const s = asStr(raw)?.toLowerCase() ?? null;
+  if (!s) return null;
+  return VALID_FSM_STATES.has(s as ExtensionState) ? (s as ExtensionState) : null;
+}
+
 export class BusBridgeFacade {
   private readonly config: UiConfig;
   private readonly source: BusSource;
@@ -89,7 +123,14 @@ export class BusBridgeFacade {
   private busStream: string | null = null;
   private archivedRoomsCount = 0;
   private readonly localPauseOverlay = new Map<string, { since: string; by: string | null; reason: string | null }>();
-  private service: ServiceStatus = { state: 'unknown', startedAt: null, uptime: null, healthy: false };
+  private service: ServiceStatus = {
+    state: 'unknown',
+    startedAt: null,
+    uptime: null,
+    healthy: false,
+    supervisorId: null,
+    failedExtensions: [],
+  };
   private updates: UpdateStatus = { currentVersion: null, latestVersion: null, updateAvailable: false };
   private identities: IdentityRecord[] = [];
   private readonly roomsMap = new Map<string, RoomRecord>();
@@ -101,6 +142,8 @@ export class BusBridgeFacade {
   private protocolVersions: ProtocolVersion[] = [];
   private protocolAdoption: ProtocolAdoptionRow[] = [];
   private extensions: ExtensionRecord[] = [];
+  private supervisors: SupervisorNodeRecord[] = [];
+  private extensionBuckets: NatsBucket[] = [];
   private enrollAuto: EnrollAutoStatus = { state: 'off', ruleCount: 0 };
   private enrollPending: EnrollRequest[] = [];
   private doctorReport: DoctorReport | null = null;
@@ -254,6 +297,7 @@ export class BusBridgeFacade {
         adoption: this.protocolAdoption,
       },
       extensions: this.extensions,
+      supervisors: this.supervisors,
       enrollment: {
         autoApprove: this.enrollAuto,
         pending: this.enrollPending,
@@ -287,6 +331,7 @@ export class BusBridgeFacade {
       this.source.callTool<unknown>('protocol_versions'),
       this.source.callTool<unknown>('protocol_status', { agents: true }),
       this.source.callTool<unknown>('extension_list'),
+      this.source.callTool<unknown>('extension_supervisor_status'),
       this.source.callTool<unknown>('enroll_pending'),
       this.source.callTool<unknown>('enroll_auto_status'),
       this.source.callTool<unknown>('service_status'),
@@ -305,6 +350,7 @@ export class BusBridgeFacade {
       protoVerRes,
       protoStatusRes,
       extRes,
+      extSupRes,
       enrollPendRes,
       enrollAutoRes,
       svcRes,
@@ -343,8 +389,18 @@ export class BusBridgeFacade {
     if (protoStatusRes?.status === 'fulfilled') {
       this.protocolAdoption = this.normalizeProtocolAdoption(protoStatusRes.value, this.protocolHead?.sequence ?? 0);
     }
-    if (extRes?.status === 'fulfilled') {
-      this.extensions = this.normalizeExtensions(extRes.value);
+    let supervisorExtMap: RawObj | null = null;
+    if (extSupRes?.status === 'fulfilled') {
+      const parsedSup = this.normalizeSupervisorStatus(extSupRes.value);
+      this.supervisors = parsedSup.nodes;
+      this.extensionBuckets = parsedSup.buckets;
+      supervisorExtMap = parsedSup.extMap;
+    }
+    if (extRes?.status === 'fulfilled' || supervisorExtMap !== null) {
+      this.extensions = this.normalizeExtensions(
+        extRes?.status === 'fulfilled' ? extRes.value : null,
+        supervisorExtMap,
+      );
     }
     if (enrollPendRes?.status === 'fulfilled') {
       this.enrollPending = this.normalizeEnrollPending(enrollPendRes.value);
@@ -479,10 +535,23 @@ export class BusBridgeFacade {
             (target['ok'] === false ? target['code'] : null),
         );
         if (lastErr) {
-          health['Last error'] = scrubText(lastErr);
+          health['Last error'] = scrubLogLine(lastErr);
         }
-        if (typeof target['written'] === 'number' && Number.isFinite(target['written'])) {
+        const hasDelivered = typeof target['delivered'] === 'number' && Number.isFinite(target['delivered']);
+        if (hasDelivered) {
+          health['Delivered'] = String(target['delivered']);
+        } else if (typeof target['written'] === 'number' && Number.isFinite(target['written'])) {
           health['Events written'] = String(target['written']);
+        }
+        if (typeof target['nacked'] === 'number' && Number.isFinite(target['nacked']) && target['nacked'] > 0) {
+          health['Nacked'] = String(target['nacked']);
+        }
+        if (
+          typeof target['queued_inbound'] === 'number' &&
+          Number.isFinite(target['queued_inbound']) &&
+          target['queued_inbound'] > 0
+        ) {
+          health['Queued inbound'] = String(target['queued_inbound']);
         }
       }
     }
@@ -513,6 +582,26 @@ export class BusBridgeFacade {
     }
 
     return { name, health, dlq };
+  }
+
+  async getExtensionLogs(name: string): Promise<ExtensionLogsPayload> {
+    if (this.config.mode !== 'operator') {
+      throw createActionError(403, 'readonly_mode', 'Extension logs require operator mode');
+    }
+    if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name)) {
+      throw createActionError(400, 'invalid_extension', 'Invalid extension name');
+    }
+    const raw = await this.source.callTool<unknown>('extension_logs', { name, lines: 100 });
+    const obj = asObj(raw) ?? {};
+    const rawLines = asArr(obj['lines']).filter((l): l is string => typeof l === 'string');
+    const lines = rawLines.slice(-100).map((line) => scrubLogLine(line));
+    return {
+      name,
+      supervisorId: asStr(obj['supervisor_id']),
+      fsmState: asStr(obj['fsm_state']),
+      source: asStr(obj['source']),
+      lines,
+    };
   }
 
   async executeAction(
@@ -883,7 +972,7 @@ export class BusBridgeFacade {
       const env = this.normalizeEnvelope(obj, ++seqCounter, asStr(obj['ts']) ?? new Date().toISOString());
       if (env) {
         const existing = this.envelopesMap.get(env.id);
-        this.envelopesMap.set(env.id, existing ? { ...existing, handled: env.handled } : env);
+        this.envelopesMap.set(env.id, existing ? { ...existing, handled: env.handled, held: env.held } : env);
       }
     }
   }
@@ -960,6 +1049,7 @@ export class BusBridgeFacade {
       protocol,
       fields,
       handled: Boolean(raw['handled']),
+      held: Boolean(raw['held']),
       timedOut: false,
     };
   }
@@ -1131,42 +1221,137 @@ export class BusBridgeFacade {
     return out;
   }
 
-  private normalizeExtensions(raw: unknown): ExtensionRecord[] {
-    const entries: Array<[string, RawObj]> = [];
+  private normalizeSupervisorStatus(raw: unknown): {
+    readonly nodes: SupervisorNodeRecord[];
+    readonly buckets: NatsBucket[];
+    readonly extMap: RawObj | null;
+  } {
+    const obj = asObj(raw);
+    if (!obj) return { nodes: [], buckets: [], extMap: null };
+
+    const nodes: SupervisorNodeRecord[] = [];
+    for (const item of asArr(obj['nodes'])) {
+      const n = asObj(item);
+      const supervisorId = asStr(n?.['supervisor_id']);
+      if (!n || !supervisorId) continue;
+      const runtimes: string[] = [];
+      for (const capItem of asArr(n['capabilities'])) {
+        const cap = asObj(capItem);
+        if (!cap || cap['available'] !== true) continue;
+        const rt = asStr(cap['runtime']) ?? asStr(cap['driver']);
+        if (!rt) continue;
+        const ver = asStr(cap['version']);
+        runtimes.push(ver ? `${rt} ${ver}` : rt);
+      }
+      const activeLeases = asArr(n['active_leases']).filter((l): l is string => typeof l === 'string' && l.trim().length > 0);
+      nodes.push({
+        supervisorId,
+        version: asStr(n['version']) ?? '',
+        runtimes,
+        activeLeases,
+        updatedAt: asStr(n['updated_at']),
+      });
+    }
+    nodes.sort((a, b) => a.supervisorId.localeCompare(b.supervisorId));
+
+    const buckets: NatsBucket[] = [];
+    const rawBuckets = asObj(obj['buckets']);
+    if (rawBuckets) {
+      for (const [key, val] of Object.entries(rawBuckets)) {
+        const bucketName = asStr(val);
+        if (!bucketName) continue;
+        buckets.push({
+          name: bucketName,
+          kind: EXTENSION_BUCKET_LABELS[key] ?? `extensions-${key}`,
+        });
+      }
+    }
+
+    const extMap = asObj(obj['extensions']);
+    return { nodes, buckets, extMap };
+  }
+
+  private normalizeExtensions(raw: unknown, supervisorExtMap: RawObj | null = null): ExtensionRecord[] {
+    const byName = new Map<string, RawObj>();
+    const addEntry = (name: string, obj: RawObj): void => {
+      const prev = byName.get(name);
+      byName.set(name, prev ? { ...prev, ...obj } : { ...obj });
+    };
+
     if (Array.isArray(raw)) {
       for (const item of raw) {
         const obj = asObj(item);
         const name = asStr(obj?.['name']);
-        if (obj && name) entries.push([name, obj]);
+        if (obj && name) addEntry(name, obj);
       }
-    } else {
+    } else if (raw) {
       const obj = asObj(raw);
       const nested = asObj(obj?.['extensions']) ?? obj;
       if (nested) {
         for (const [k, v] of Object.entries(nested)) {
           const vObj = asObj(v);
-          if (vObj) entries.push([k, vObj]);
+          if (vObj) addEntry(k, vObj);
         }
       }
     }
 
-    return entries.map(([name, obj]) => {
-      const paused = Boolean(obj['paused']);
-      const failing = Boolean(obj['failing']) || obj['healthy'] === false || Boolean(obj['last_error']);
-      const state: ExtensionState = paused ? 'paused' : failing ? 'failing' : 'running';
-      const cpObj = asObj(obj['checkpoint']);
-      const checkpoint = asNum(cpObj?.['seq'] ?? obj['checkpoint'] ?? obj['sequence']);
-      const head = asNum(obj['head'] ?? obj['stream_head'], checkpoint);
-      return {
-        name,
-        type: asStr(obj['type']) ?? 'extension',
-        mode: asStr(obj['mode']) ?? 'observe',
-        state,
-        checkpoint,
-        lag: Math.max(0, head - checkpoint),
-        dlqCount: asNum(obj['dlq_count'] ?? obj['dlq']),
-      };
-    });
+    if (supervisorExtMap) {
+      for (const [k, v] of Object.entries(supervisorExtMap)) {
+        const vObj = asObj(v);
+        if (vObj) addEntry(k, vObj);
+      }
+    }
+
+    // Bridge boundary: drop data_dir, install_dir, and env_vars completely — never exposed to the client.
+    return [...byName.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, obj]) => {
+        const fsmState = parseFsmState(obj['fsm_state']);
+        const paused = Boolean(obj['paused']);
+        const failing = Boolean(obj['failing']) || obj['healthy'] === false || Boolean(obj['last_error']);
+        const state: ExtensionState = fsmState ?? (paused ? 'paused' : failing ? 'failing' : 'running');
+
+        const cpObj = asObj(obj['checkpoint']);
+        const hasLastSeq = typeof obj['last_seq'] === 'number' && Number.isFinite(obj['last_seq']);
+        const checkpoint = hasLastSeq
+          ? Number(obj['last_seq'])
+          : asNum(cpObj?.['seq'] ?? obj['checkpoint'] ?? obj['sequence']);
+
+        const rawHead = obj['head'] ?? obj['stream_head'];
+        const hasHead = typeof rawHead === 'number' && Number.isFinite(rawHead);
+        const lag = hasHead ? Math.max(0, Number(rawHead) - checkpoint) : null;
+
+        const supervisorId = asStr(obj['supervisor_id']);
+        const repository = asStr(obj['repository']);
+        const installed = Boolean(obj['installed']) || obj['storage'] === 'nats-jetstream' || Boolean(repository);
+        const supervised = Boolean(fsmState || supervisorId || (supervisorExtMap && name in supervisorExtMap));
+        const lastErrorRaw = asStr(obj['last_error']);
+
+        return {
+          name,
+          type: asStr(obj['type']) ?? 'extension',
+          runtime: asStr(obj['runtime']),
+          driver: asStr(obj['driver']),
+          mode: asStr(obj['mode']) ?? 'observe',
+          state,
+          supervised,
+          installed,
+          enabled: obj['enabled'] === false ? false : true,
+          version: asStr(obj['version']),
+          releaseTag: asStr(obj['release_tag']),
+          repository,
+          supervisorId,
+          rooms: asArr(obj['rooms']).filter((r): r is string => typeof r === 'string' && r.trim().length > 0),
+          markers: asArr(obj['markers']).filter((m): m is string => typeof m === 'string' && m.trim().length > 0),
+          restartsTotal: asNum(obj['restarts_total']),
+          consecutiveFailures: asNum(obj['consecutive_failures']),
+          nextRetryAt: asStr(obj['next_retry_at']),
+          lastError: lastErrorRaw ? scrubLogLine(lastErrorRaw) : null,
+          checkpoint,
+          lag,
+          dlqCount: asNum(obj['dlq_count'] ?? obj['dlq']),
+        };
+      });
   }
 
   private normalizeEnrollPending(raw: unknown): EnrollRequest[] {
@@ -1220,15 +1405,31 @@ export class BusBridgeFacade {
 
   private normalizeServiceStatus(raw: unknown): ServiceStatus {
     const obj = asObj(raw);
-    if (!obj) return { state: 'unknown', startedAt: null, uptime: null, healthy: false };
+    if (!obj) {
+      return { state: 'unknown', startedAt: null, uptime: null, healthy: false, supervisorId: null, failedExtensions: [] };
+    }
     const rawStarted = asStr(obj['started_at']);
     const rawUptime = asStr(obj['uptime']);
     const uptimeIsIso = rawUptime !== null && /^\d{4}-\d{2}-\d{2}T/.test(rawUptime);
+    const failedObj = asObj(obj['failed_extensions']);
+    const failedExtensions: FailedExtensionRecord[] = [];
+    if (failedObj) {
+      for (const [name, reason] of Object.entries(failedObj).sort(([a], [b]) => a.localeCompare(b))) {
+        const cleanName = name.trim();
+        if (!cleanName) continue;
+        failedExtensions.push({
+          name: cleanName,
+          reason: scrubLogLine(reason),
+        });
+      }
+    }
     return {
       state: asStr(obj['effective_status'] ?? obj['status']) ?? (obj['running'] ? 'running' : 'stopped'),
       startedAt: rawStarted ?? (uptimeIsIso ? rawUptime : null),
       uptime: uptimeIsIso ? null : rawUptime,
       healthy: Boolean(obj['healthy']),
+      supervisorId: asStr(obj['supervisor_id']),
+      failedExtensions,
     };
   }
 
@@ -1335,6 +1536,17 @@ export class BusBridgeFacade {
         { name: `ABREC_${ns}`, kind: 'records' },
         { name: `ABNONCE_${ns}`, kind: 'nonces' },
       ];
+    }
+
+    // Append ABEXT_* buckets ONLY when actually reported by the server's supervisor snapshot.
+    if (this.extensionBuckets.length > 0) {
+      const seen = new Set(buckets.map((b) => b.name));
+      for (const b of this.extensionBuckets) {
+        if (!seen.has(b.name)) {
+          seen.add(b.name);
+          buckets.push(b);
+        }
+      }
     }
 
     const grants: NatsGrant[] = [];
