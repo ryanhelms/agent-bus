@@ -472,7 +472,12 @@ export class BusBridgeFacade {
         if (circuit && circuit.toLowerCase() !== 'closed') {
           health['Circuit'] = scrubText(circuit);
         }
-        const lastErr = asStr(target['last_error'] ?? target['error'] ?? target['detail']);
+        const lastErr = asStr(
+          target['last_error'] ??
+            target['error'] ??
+            target['detail'] ??
+            (target['ok'] === false ? target['code'] : null),
+        );
         if (lastErr) {
           health['Last error'] = scrubText(lastErr);
         }

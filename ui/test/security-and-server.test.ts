@@ -592,10 +592,27 @@ describe('server security & operator attribution', () => {
       updateAvailable: false,
     });
 
-    // Extension detail: reads SlackExtension detail error and preserves DLQ ids
+    // Extension detail: reads SlackExtension detail error, v2.3.9 subprocess code fallback, and preserves DLQ ids
     const extDetail = await facade.getExtensionDetail('slack');
     expect(extDetail.health['Last error']).toBe('socket token revoked');
     expect(extDetail.dlq.map((d) => d.id)).toEqual(['dlq-1', 'dlq-2']);
+
+    const subMock: BusSource = {
+      kind: 'mcp',
+      start: async () => {},
+      stop: async () => {},
+      onResourceUpdated: () => () => {},
+      callTool: vi.fn(async (name: string) => {
+        if (name === 'extension_health') {
+          return { ok: false, extensions: { 'sub-pin': { ok: false, code: 'digest_mismatch', circuit: 'closed' } } };
+        }
+        return [];
+      }) as BusSource['callTool'],
+      runCli: vi.fn(async () => ({})) as BusSource['runCli'],
+    };
+    const subFacade = new BusBridgeFacade(loadConfig({ AGENT_BUS_UI_MODE: 'readonly' }), subMock);
+    const subDetail = await subFacade.getExtensionDetail('sub-pin');
+    expect(subDetail.health['Last error']).toBe('digest_mismatch');
 
     // MCP isError structured reports for unhealthy extension_health and failing doctor are preserved
     expect(
