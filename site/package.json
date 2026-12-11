@@ -23,7 +23,7 @@
     "deploy": "npm run validate:deploy && npm run build && wrangler deploy"
   },
   "dependencies": {
-    "@ryanhelms/tokens": "^0.14.1",
+    "@ryanhelms/tokens": "^0.15.0",
     "@ryanhelms/ui": "^0.18.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
