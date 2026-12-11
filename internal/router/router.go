@@ -498,18 +498,35 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 	if subKey == "" {
 		subKey = env.ID
 	}
+	refsDigest := slices.Clone(env.Refs)
+	if refsDigest == nil {
+		refsDigest = []string{}
+	}
 	inputDigest := map[string]any{
-		"from":    req.From,
-		"to":      to,
-		"room":    env.Room,
-		"marker":  env.Marker,
-		"subject": env.Subject,
-		"body":    req.Body,
+		"from":     req.From,
+		"to":       to,
+		"room":     env.Room,
+		"thread":   env.Thread,
+		"marker":   env.Marker,
+		"subject":  env.Subject,
+		"body":     req.Body,
+		"reply_to": env.ReplyTo,
+		"needs":    env.Needs,
+		"refs":     refsDigest,
 	}
 
 	var receipts []*adapters.SendReceipt
 	var failures []RouteFailure
-	envMap := map[string]any{"id": env.ID, "from": env.From, "to": env.To, "marker": env.Marker, "envelope": env}
+	freshRoutes := map[string]*adapters.SendReceipt{}
+	envMap := map[string]any{
+		"id":         env.ID,
+		"from":       env.From,
+		"to":         env.To,
+		"marker":     env.Marker,
+		"recipients": slices.Clone(recipients),
+		"envelope":   env,
+	}
+	pureReplay := false
 
 	if r.State != nil {
 		ob := r.State.Outbox(r.Self)
@@ -532,7 +549,7 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 				failures = append(failures, RouteFailure{Adapter: route, Code: code, Error: sErr.Error()})
 				return nil, sErr
 			}
-			receipts = append(receipts, rcp)
+			freshRoutes[route] = rcp
 			return map[string]any{
 				"ok":         true,
 				"id":         rcp.ID,
@@ -541,14 +558,33 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 				"delivered":  slices.Clone(rcp.Delivered),
 			}, nil
 		})
-		_ = rec
-		if obErr != nil && len(receipts) == 0 && len(failures) == 1 && errors.HasCode(obErr, "network") {
-			// Still record authorized ticket locally for outage retry!
-			_ = r.maybeRecord(ctx, env, req.Record)
-			return nil, obErr
+		if obErr != nil {
+			if errors.HasCode(obErr, "submission_conflict") {
+				return nil, obErr
+			}
+			if len(freshRoutes) == 0 && len(failures) == 1 && errors.HasCode(obErr, "network") {
+				// Still record authorized ticket locally for outage retry!
+				_ = r.maybeRecord(ctx, env, req.Record)
+				return nil, obErr
+			}
+			if len(failures) == 0 {
+				return nil, obErr
+			}
 		}
-		if obErr != nil && !errors.HasCode(obErr, "submission_conflict") && len(failures) == 0 {
-			return nil, obErr
+		if rec != nil {
+			if pe := decodeStoredOutboxEnvelope(rec); pe != nil {
+				env = pe
+			}
+			for _, rn := range routeNames {
+				if rcp, ok := freshRoutes[rn]; ok {
+					receipts = append(receipts, rcp)
+				} else if dup := decodeStoredOutboxReceipt(rn, rec); dup != nil {
+					receipts = append(receipts, dup)
+				}
+			}
+			if obErr == nil && len(freshRoutes) == 0 && len(failures) == 0 && len(receipts) > 0 {
+				pureReplay = true
+			}
 		}
 	} else {
 		for _, rn := range routeNames {
@@ -565,11 +601,14 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		}
 	}
 
-	recorded := r.maybeRecord(ctx, env, req.Record)
-	if env.Room != nil {
-		_ = r.State.TouchRoom(ctx, *env.Room, r.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+	var recorded map[string]any
+	if !pureReplay {
+		recorded = r.maybeRecord(ctx, env, req.Record)
+		if r.State != nil && env.Room != nil {
+			_ = r.State.TouchRoom(ctx, *env.Room, r.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+		}
+		r.emit("message.sent", "router", map[string]any{"id": env.ID, "to": env.To, "marker": env.Marker})
 	}
-	r.emit("message.sent", "router", map[string]any{"id": env.ID, "to": env.To, "marker": env.Marker})
 
 	return &SendResult{
 		Envelope: env,
@@ -577,6 +616,36 @@ func (r *Router) Send(ctx context.Context, req SendRequest) (*SendResult, error)
 		Failed:   failures,
 		Recorded: recorded,
 	}, nil
+}
+
+func decodeStoredOutboxReceipt(route string, rec map[string]any) *adapters.SendReceipt {
+	if rec == nil {
+		return nil
+	}
+	dests, _ := rec["destinations"].(map[string]any)
+	if dests == nil {
+		return nil
+	}
+	d, _ := dests[route].(map[string]any)
+	if d == nil {
+		return nil
+	}
+	if okVal, _ := d["ok"].(bool); !okVal {
+		return nil
+	}
+	delivered := strSlice(d["delivered"])
+	if delivered == nil {
+		delivered = []string{}
+	}
+	id, _ := d["id"].(string)
+	ref, _ := d["ref"].(string)
+	return &adapters.SendReceipt{
+		Adapter:   route,
+		ID:        id,
+		Ref:       ref,
+		Duplicate: true,
+		Delivered: delivered,
+	}
 }
 
 func decodeStoredOutboxEnvelope(stored map[string]any) *envelope.Envelope {
@@ -631,22 +700,46 @@ func (r *Router) RetrySubmission(ctx context.Context, subKey string) (*SendResul
 	if len(routes) == 0 {
 		routes = r.effectiveRoutes()
 	}
+	recipients := strSlice(envObj["recipients"])
+	if len(recipients) == 0 {
+		recipients = []string{env.To}
+	}
 
 	var receipts []*adapters.SendReceipt
 	var failures []RouteFailure
-	_, _ = ob.Submit(ctx, subKey, stored["input"], envObj, routes, func(route string, _ map[string]any) (map[string]any, error) {
+	freshRoutes := map[string]*adapters.SendReceipt{}
+	rec, obErr := ob.Submit(ctx, subKey, stored["input"], envObj, routes, func(route string, _ map[string]any) (map[string]any, error) {
 		ad := r.Adapters[route]
 		if ad == nil {
 			return nil, errors.New("bad_config", "missing adapter "+route)
 		}
-		rcp, sErr := ad.Send(ctx, env, adapters.SendOptions{Recipients: []string{env.To}})
+		rcp, sErr := ad.Send(ctx, env, adapters.SendOptions{Recipients: recipients})
 		if sErr != nil {
 			failures = append(failures, RouteFailure{Adapter: route, Code: errors.Classify(sErr).Code, Error: sErr.Error()})
 			return nil, sErr
 		}
-		receipts = append(receipts, rcp)
-		return map[string]any{"ok": true, "id": rcp.ID, "ref": rcp.Ref}, nil
+		freshRoutes[route] = rcp
+		return map[string]any{
+			"ok":         true,
+			"id":         rcp.ID,
+			"ref":        rcp.Ref,
+			"recipients": slices.Clone(recipients),
+			"delivered":  slices.Clone(rcp.Delivered),
+		}, nil
 	})
+	if obErr != nil && len(failures) == 0 {
+		return nil, obErr
+	}
+	if rec == nil {
+		rec = stored
+	}
+	for _, rn := range routes {
+		if rcp, ok := freshRoutes[rn]; ok {
+			receipts = append(receipts, rcp)
+		} else if dup := decodeStoredOutboxReceipt(rn, rec); dup != nil {
+			receipts = append(receipts, dup)
+		}
+	}
 	return &SendResult{Envelope: env, Receipts: receipts, Failed: failures}, nil
 }
 

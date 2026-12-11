@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.6",
+  "version": "2.3.7",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.7",
+      "date": "2026-12-11",
+      "summary": "Fix idempotent --submission-id outbox deduplication in Router.Send and Router.RetrySubmission to return the original committed envelope with Duplicate=true receipts instead of newly generated IDs, stop swallowing submission_conflict errors on mutated retries, include reply_to/needs/refs/thread in the outbox digest, and skip duplicate side effects on pure replays."
+    },
     {
       "version": "2.3.6",
       "date": "2026-12-11",
