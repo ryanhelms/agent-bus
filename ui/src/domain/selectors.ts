@@ -249,13 +249,21 @@ export function filterEnvelopesByScope(
   return envelopes.filter((e) => !e.room && (e.from === scope.peer || e.fromAlias === scope.peer || e.to === scope.peer));
 }
 
-export function formatAbsoluteTime(iso: string | null | undefined): string {
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+export function formatAbsoluteTime(iso: string | null | undefined, now: Date = new Date()): string {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const mon = SHORT_MONTHS[d.getMonth()] ?? '';
+  return `${mon} ${d.getDate()}, ${hh}:${mm}`;
 }
 
 export function canOperatorAck(

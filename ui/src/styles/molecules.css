@@ -124,8 +124,13 @@
   width: 100%;
 }
 
+.copy-field > button {
+  flex-shrink: 0;
+}
+
 .copy-field__value {
   min-width: 0;
+  overflow: hidden;
   white-space: nowrap;
 }
 
@@ -435,6 +440,7 @@
   font-stretch: 87.5%;
   font-weight: 500;
   color: var(--text-200);
+  white-space: nowrap;
 }
 
 .envelope-row__subject {
@@ -631,5 +637,10 @@
     white-space: normal;
     overflow-wrap: anywhere;
     max-width: 100%;
+  }
+
+  .data-table td .mono--nowrap {
+    white-space: nowrap;
+    overflow-wrap: normal;
   }
 }

@@ -6,7 +6,7 @@ status: stable
 tags: [web-ui, architecture, security, deployment, sse, mcp]
 generated:
   by: agent-bus/ui
-  at: "2026-12-11T00:30:00Z"
+  at: "2026-12-11T01:25:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
@@ -25,10 +25,10 @@ The application separates browser presentation, bridge orchestration, and transp
 - **Client (`ui/src/`)**: Preact + `@preact/signals` + Vite + strict TypeScript (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride`, zero `any`).
   - Strictly organized into Atomic Design layers (`atoms/` -> `molecules/` -> `organisms/` -> `templates/` -> `pages/`). Presentational layers (`atoms/`, `molecules/`, `organisms/`, `templates/`) are pure and never import `state/` or `api/`.
   - All browser network traffic (`fetch` and `EventSource`) is isolated in `ui/src/api/client.ts`.
-  - Seven top-level views provide full read parity across `agent-bus` MCP/CLI domains: **Trace** (Inbox, Open requests, Timeouts, Rooms & `refs[]`, Direct threads, and `?thread=<slug>` thread focus), **Peers** (identities & active leases), **Records** (claim-check leases), **Protocol** (head, versions, adoption), **Extensions** (bridges, wiretaps, checkpoints, DLQ), **Enrollment** (pending out-of-band requests & auto-release status), and **Health** (adapters, pause kill-switch, doctor diagnostics, config explain, NATS topology/grants, service, and updates).
+  - Seven top-level views provide full read parity across `agent-bus` MCP/CLI domains: **Trace** (Inbox, Open requests, Timeouts, Rooms & `refs[]`, Direct threads, and `?thread=<slug>` thread focus), **Peers** (identities & active leases), **Records** (claim-check subject, marker, target, leases, and `ActorName` attribution), **Protocol** (head, versions, adoption), **Extensions** (bridges, wiretaps, checkpoints, structured health faults, and DLQ), **Enrollment** (pending out-of-band requests, standing auto-approve rule status, and non-prefilled CLI approval templates), and **Health** (adapters, pause kill-switch with signed operator attribution, doctor diagnostics, config explain, NATS topology/grants, service start time, and updates).
 - **Bridge Server (`ui/server/`)**: Strict TypeScript compiled to zero-dependency Node 22 ESM.
-  - **Facade (`BusBridgeFacade`)**: Aggregates read-only bus state, dynamically joins sender operator attribution at snapshot/read time, scrubs secret-shaped values, and exposes bounded JSON/SSE snapshots (`GET /api/health`, `GET /api/snapshot`, `GET /api/stream`, `POST /api/actions/<name>`).
-  - **Strategy (`BusSource`)**: Connects via in-process stdio JSON-RPC to `agent-bus mcp` (`McpBusSource`, subscribing to `agent-bus://inbox/unread` and `agent-bus://protocol/active`) with automatic fallback to `agent-bus <cmd> --json` (`CliBusSource`).
+  - **Facade (`BusBridgeFacade`)**: Aggregates read-only bus state, dynamically joins sender operator attribution at snapshot/read time, scrubs secret-shaped values, preserves structured `extension_health`/`doctor` JSON reports even when checks fail, and exposes bounded JSON/SSE snapshots (`GET /api/health`, `GET /api/snapshot`, `GET /api/stream`, `POST /api/actions/<name>`).
+  - **Strategy (`BusSource`)**: Connects via in-process stdio JSON-RPC to `agent-bus mcp` (`McpBusSource`, subscribing to `agent-bus://inbox/unread` and `agent-bus://protocol/active`) with automatic fallback to `agent-bus <cmd> --json` (`CliBusSource`). In `operator` mode, both MCP and CLI child processes align to the same signed operator session (`AGENT_BUS_ACTOR_KIND=operator` + `AGENT_BUS_SESSION_ID=ui-operator-<handle>`).
   - **Messaging Bridge / Wire Tap (`WiretapTailer`)**: Optional NDJSON tailer (`AGENT_BUS_UI_WIRETAP`) for shared backbone wiretap logs.
   - **Event Hub (`EventHub`)**: Monotonic SSE stream with `Last-Event-ID` ring-buffer replay and heartbeat frames.
   - **Network Boundary**: Only `ui/server/http.ts` imports `node:http`.

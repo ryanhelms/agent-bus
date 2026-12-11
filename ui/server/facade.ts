@@ -89,7 +89,7 @@ export class BusBridgeFacade {
   private busStream: string | null = null;
   private archivedRoomsCount = 0;
   private readonly localPauseOverlay = new Map<string, { since: string; by: string | null; reason: string | null }>();
-  private service: ServiceStatus = { state: 'unknown', uptime: null, healthy: false };
+  private service: ServiceStatus = { state: 'unknown', startedAt: null, uptime: null, healthy: false };
   private updates: UpdateStatus = { currentVersion: null, latestVersion: null, updateAvailable: false };
   private identities: IdentityRecord[] = [];
   private readonly roomsMap = new Map<string, RoomRecord>();
@@ -101,7 +101,7 @@ export class BusBridgeFacade {
   private protocolVersions: ProtocolVersion[] = [];
   private protocolAdoption: ProtocolAdoptionRow[] = [];
   private extensions: ExtensionRecord[] = [];
-  private enrollAuto: EnrollAutoStatus = { enabled: false, until: null };
+  private enrollAuto: EnrollAutoStatus = { state: 'off', ruleCount: 0 };
   private enrollPending: EnrollRequest[] = [];
   private doctorReport: DoctorReport | null = null;
   private doctorInFlight: Promise<DoctorReport> | null = null;
@@ -255,7 +255,7 @@ export class BusBridgeFacade {
       },
       extensions: this.extensions,
       enrollment: {
-        autoRelease: this.enrollAuto,
+        autoApprove: this.enrollAuto,
         pending: this.enrollPending,
       },
       doctor: this.doctorReport,
@@ -472,7 +472,7 @@ export class BusBridgeFacade {
         if (circuit && circuit.toLowerCase() !== 'closed') {
           health['Circuit'] = scrubText(circuit);
         }
-        const lastErr = asStr(target['last_error'] ?? target['error']);
+        const lastErr = asStr(target['last_error'] ?? target['error'] ?? target['detail']);
         if (lastErr) {
           health['Last error'] = scrubText(lastErr);
         }
@@ -498,6 +498,7 @@ export class BusBridgeFacade {
           asStr(obj['reason']) ??
           'unknown error';
         dlq.push({
+          id: asStr(obj['id']),
           seq: asNum(obj['seq'] ?? obj['sequence']),
           error: scrubText(errText),
           at: asStr(obj['at'] ?? obj['ts'] ?? obj['failed_at']),
@@ -984,9 +985,18 @@ export class BusBridgeFacade {
           ? stateRaw
           : 'pending';
       const rawRefs = Array.isArray(obj['refs']) ? obj['refs'] : asArr(envObj?.['refs']);
+      const targetObj = asObj(obj['target']);
+      const rawTargetIssue = asStr(targetObj?.['issue']) ?? (targetObj ? null : asStr(obj['target']));
+      const rawTargetFrom = asStr(targetObj?.['from']);
+      const rawSubject = asStr(obj['subject']) ?? asStr(envObj?.['subject']);
+      const marker = (asStr(obj['marker']) ?? asStr(envObj?.['marker']) ?? 'RECORD').toUpperCase();
       out.push({
         id,
-        sink: asStr(obj['sink']) ?? asStr(obj['target']) ?? 'default',
+        marker,
+        subject: rawSubject ? scrubText(rawSubject) : null,
+        from: asStr(obj['from']) ?? asStr(envObj?.['from']),
+        targetIssue: rawTargetIssue ? scrubText(rawTargetIssue) : null,
+        targetFrom: rawTargetFrom ? scrubText(rawTargetFrom) : null,
         state,
         claimedBy: asStr(obj['claimed_by'] ?? obj['claimer']),
         leaseUntil: asStr(obj['lease_until']),
@@ -1176,8 +1186,9 @@ export class BusBridgeFacade {
       out.push({
         id,
         requester: asStr(rec['requester'] ?? rec['agent'] ?? rec['from']) ?? 'unknown',
-        host: asStr(rec['host']) ?? 'cli',
+        host: asStr(rec['host']),
         fingerprint: asStr(rec['fingerprint'] ?? rec['words']) ?? '',
+        adapters: asArr(rec['adapters']).filter((a): a is string => typeof a === 'string' && a.trim().length > 0),
         requestedAt: asStr(rec['requested_at'] ?? rec['created_at'] ?? rec['ts']),
         expiresAt: asStr(rec['expires_at']),
       });
@@ -1187,21 +1198,31 @@ export class BusBridgeFacade {
 
   private normalizeEnrollAuto(raw: unknown): EnrollAutoStatus {
     const obj = asObj(raw);
-    if (!obj) return { enabled: false, until: null };
+    if (!obj) return { state: 'off', ruleCount: 0 };
     const rules = asArr(obj['rules']);
-    const enabled = !obj['env_off'] && !obj['paused'] && (Boolean(obj['enabled']) || rules.length > 0);
-    return {
-      enabled,
-      until: asStr(obj['until'] ?? obj['expires_at']),
-    };
+    const ruleCount = rules.length;
+    if (obj['env_off'] === true) {
+      return { state: 'env_off', ruleCount };
+    }
+    if (obj['paused'] === true) {
+      return { state: 'paused', ruleCount };
+    }
+    if (ruleCount > 0 || obj['enabled'] === true) {
+      return { state: 'on', ruleCount };
+    }
+    return { state: 'off', ruleCount: 0 };
   }
 
   private normalizeServiceStatus(raw: unknown): ServiceStatus {
     const obj = asObj(raw);
-    if (!obj) return { state: 'unknown', uptime: null, healthy: false };
+    if (!obj) return { state: 'unknown', startedAt: null, uptime: null, healthy: false };
+    const rawStarted = asStr(obj['started_at']);
+    const rawUptime = asStr(obj['uptime']);
+    const uptimeIsIso = rawUptime !== null && /^\d{4}-\d{2}-\d{2}T/.test(rawUptime);
     return {
       state: asStr(obj['effective_status'] ?? obj['status']) ?? (obj['running'] ? 'running' : 'stopped'),
-      uptime: asStr(obj['uptime'] ?? obj['started_at']),
+      startedAt: rawStarted ?? (uptimeIsIso ? rawUptime : null),
+      uptime: uptimeIsIso ? null : rawUptime,
       healthy: Boolean(obj['healthy']),
     };
   }
@@ -1209,10 +1230,15 @@ export class BusBridgeFacade {
   private normalizeUpdateStatus(raw: unknown): UpdateStatus {
     const obj = asObj(raw);
     if (!obj) return { currentVersion: null, latestVersion: null, updateAvailable: false };
+    const currentVersion = asStr(obj['version']);
+    const latestVersion = asStr(obj['latest_version'] ?? obj['staged_version']);
+    const updateAvailable =
+      Boolean(obj['update_available']) ||
+      Boolean(latestVersion && currentVersion && latestVersion !== currentVersion);
     return {
-      currentVersion: asStr(obj['version']),
-      latestVersion: asStr(obj['latest_version'] ?? obj['staged_version'] ?? obj['version']),
-      updateAvailable: Boolean(obj['update_available']),
+      currentVersion,
+      latestVersion,
+      updateAvailable,
     };
   }
 

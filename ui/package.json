@@ -1,6 +1,6 @@
 {
   "name": "@agent-bus/ui",
-  "version": "2.3.5",
+  "version": "2.3.7",
   "private": true,
   "type": "module",
   "description": "Portable Agent Bus Web UI — topology-agnostic Preact + Signals strict TypeScript client and zero-dependency Node 22 bridge",
@@ -8,6 +8,7 @@
     "node": ">=22"
   },
   "scripts": {
+    "dev": "vite",
     "dev:client": "vite",
     "dev:server": "npm run build:server && node dist/server/index.js",
     "build:client": "vite build",

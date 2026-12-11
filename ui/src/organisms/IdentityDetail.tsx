@@ -8,13 +8,13 @@ export interface IdentityDetailProps {
 
 export function IdentityDetail({ identity }: IdentityDetailProps) {
   const items: KeyValueItem[] = [
-    { term: 'Address', value: <CopyField value={identity.address} label="Copy address" truncate={22} /> },
+    { term: 'Address', value: <CopyField value={identity.address} label="Copy address" truncate={16} /> },
     { term: 'Collision policy', value: identity.collisionPolicy },
     { term: 'Repository', value: identity.repository, mono: Boolean(identity.repository) },
     {
       term: 'Session key',
       value: identity.sessionFingerprint ? (
-        <CopyField value={identity.sessionFingerprint} label="Copy session fingerprint" truncate={22} />
+        <CopyField value={identity.sessionFingerprint} label="Copy session fingerprint" truncate={16} />
       ) : null,
     },
   ];

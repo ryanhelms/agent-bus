@@ -227,12 +227,12 @@ export const ACTIONS: Readonly<Record<ActionName, ActionDefinition>> = {
   adapter_pause: {
     mode: 'operator',
     refreshAfter: true,
-    toArgs(payload) {
+    toArgs(payload, operator) {
       const adapter = reqStr(payload, 'adapter', 32);
       if (!ADAPTER_NAME_RE.test(adapter)) {
         throw createActionError(400, 'invalid_payload', 'Invalid adapter name (expected adapter name or ALL)');
       }
-      const args = ['pause', adapter];
+      const args = ['pause', ...operatorFlags(operator), adapter];
       const reason = optStr(payload, 'reason', 512);
       if (reason) args.push('--reason', reason);
       return args;
@@ -241,12 +241,12 @@ export const ACTIONS: Readonly<Record<ActionName, ActionDefinition>> = {
   adapter_resume: {
     mode: 'operator',
     refreshAfter: true,
-    toArgs(payload) {
+    toArgs(payload, operator) {
       const adapter = reqStr(payload, 'adapter', 32);
       if (!ADAPTER_NAME_RE.test(adapter)) {
         throw createActionError(400, 'invalid_payload', 'Invalid adapter name (expected adapter name or ALL)');
       }
-      const args = ['resume', adapter];
+      const args = ['resume', ...operatorFlags(operator), adapter];
       const reason = optStr(payload, 'reason', 512);
       if (reason) args.push('--reason', reason);
       return args;
@@ -255,30 +255,30 @@ export const ACTIONS: Readonly<Record<ActionName, ActionDefinition>> = {
   extension_pause: {
     mode: 'operator',
     refreshAfter: true,
-    toArgs(payload) {
+    toArgs(payload, operator) {
       const name = reqStr(payload, 'name', 32);
       if (!EXTENSION_NAME_RE.test(name)) {
         throw createActionError(400, 'invalid_payload', 'Invalid extension name');
       }
-      return ['extension', 'pause', name];
+      return ['extension', 'pause', ...operatorFlags(operator), name];
     },
   },
   extension_resume: {
     mode: 'operator',
     refreshAfter: true,
-    toArgs(payload) {
+    toArgs(payload, operator) {
       const name = reqStr(payload, 'name', 32);
       if (!EXTENSION_NAME_RE.test(name)) {
         throw createActionError(400, 'invalid_payload', 'Invalid extension name');
       }
-      return ['extension', 'resume', name];
+      return ['extension', 'resume', ...operatorFlags(operator), name];
     },
   },
   protocol_reload: {
     mode: 'operator',
     refreshAfter: true,
-    toArgs() {
-      return ['protocol', 'reload'];
+    toArgs(_payload, operator) {
+      return ['protocol', 'reload', ...operatorFlags(operator)];
     },
   },
 };
