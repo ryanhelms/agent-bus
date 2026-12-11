@@ -60,6 +60,12 @@ export function App({ config = siteConfig, meta, docs = docsBundle }: AppProps =
         isDocsView={isDocs}
         onNavigate={navigate}
         onSearchClick={hasDocs ? () => setSearchOpen(true) : undefined}
+        extraNavLinks={[{ label: 'Marketplace', href: '/marketplace', reload: true }]}
+        extraFooterLinks={[
+          { label: 'Extension Marketplace', href: '/marketplace', reload: true },
+          { label: 'Signed Extension Index', href: '/marketplace/index.json', reload: true },
+        ]}
+        heroExtraAction={{ label: 'Extension Marketplace', href: '/marketplace' }}
         docsView={
           <DocsBrowser
             manifest={docs.manifest}
