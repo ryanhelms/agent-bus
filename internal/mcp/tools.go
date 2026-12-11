@@ -1417,20 +1417,20 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 	})
 	reg.Register(ToolDef{
 		Name:        "extension_pause",
-		Description: "Pause a configured NATS backbone extension (kill switch).",
+		Description: "Pause a configured or supervised NATS backbone extension (kill switch).",
 		InputSchema: objSchema(map[string]any{"name": strProp("Extension name to pause.", extPat)}, "name"),
 		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			cfg, err := config.LoadConfig(config.LoadOptions{CWD: opts.CWD, Env: env})
 			if err != nil {
 				return nil, false, err
 			}
-			host, err := bus.CreateExtensionHost(ctx, cfg, env, nil, nil, nil, "")
-			if err != nil {
-				return nil, false, err
-			}
-			defer func() { _ = host.Close(ctx) }()
 			name := strVal(args["name"])
-			if _, err := host.Pause(ctx, name); err != nil {
+			if name != "ALL" {
+				if _, err := bus.ExtensionSummary(ctx, cfg, filepath.Join(cfg.Root(), "state"), env, name); err != nil {
+					return nil, false, err
+				}
+			}
+			if err := bus.SetExtensionPaused(ctx, cfg, env, nil, name, true); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"extension": name, "paused": true}, false, nil
@@ -1445,13 +1445,13 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 			if err != nil {
 				return nil, false, err
 			}
-			host, err := bus.CreateExtensionHost(ctx, cfg, env, nil, nil, nil, "")
-			if err != nil {
-				return nil, false, err
-			}
-			defer func() { _ = host.Close(ctx) }()
 			name := strVal(args["name"])
-			if _, err := host.Resume(ctx, name); err != nil {
+			if name != "ALL" {
+				if _, err := bus.ExtensionSummary(ctx, cfg, filepath.Join(cfg.Root(), "state"), env, name); err != nil {
+					return nil, false, err
+				}
+			}
+			if err := bus.SetExtensionPaused(ctx, cfg, env, nil, name, false); err != nil {
 				return nil, false, err
 			}
 			return map[string]any{"extension": name, "paused": false}, false, nil

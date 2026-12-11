@@ -160,21 +160,53 @@ func MailboxBuckets(baseBucket, agent string) MailboxBucketNames {
 }
 
 // ExtensionPackageBucketNames holds JetStream KV and Object Store bucket names
-// for persisted deployable extension packages.
+// for persisted deployable extension packages and ExtensionSupervisor coordination.
 type ExtensionPackageBucketNames struct {
-	Registry string `json:"registry"`
-	Blobs    string `json:"blobs"`
+	Registry   string `json:"registry"`
+	Blobs      string `json:"blobs"`
+	State      string `json:"state"`
+	Leases     string `json:"leases"`
+	Checkpoint string `json:"checkpoint"`
+	DLQ        string `json:"dlq"`
 }
 
 // ExtensionPackageBuckets computes canonical JetStream KV and Object Store bucket names
-// (`ABEXT_REGISTRY_<ns>` and `ABEXT_BLOBS_<ns>`) for deployable extension packages.
+// (`ABEXT_REGISTRY_<ns>`, `ABEXT_BLOBS_<ns>`, `ABEXT_STATE_<ns>`, `ABEXT_LEASES_<ns>`,
+// `ABEXT_CHECKPOINT_<ns>`, `ABEXT_DLQ_<ns>`) for deployable extensions and supervisor state.
 func ExtensionPackageBuckets(namespace string) (ExtensionPackageBucketNames, error) {
 	ns, err := ValidateNamespace(namespace)
 	if err != nil {
 		return ExtensionPackageBucketNames{}, err
 	}
 	return ExtensionPackageBucketNames{
-		Registry: "ABEXT_REGISTRY_" + ns,
-		Blobs:    "ABEXT_BLOBS_" + ns,
+		Registry:   "ABEXT_REGISTRY_" + ns,
+		Blobs:      "ABEXT_BLOBS_" + ns,
+		State:      "ABEXT_STATE_" + ns,
+		Leases:     "ABEXT_LEASES_" + ns,
+		Checkpoint: "ABEXT_CHECKPOINT_" + ns,
+		DLQ:        "ABEXT_DLQ_" + ns,
 	}, nil
+}
+
+// ExtensionControlSubject returns the Control Bus Request-Reply subject `<ns>.ext.ctrl.<name>.<op>`.
+func ExtensionControlSubject(namespace, name, op string) (string, error) {
+	ns, err := ValidateNamespace(namespace)
+	if err != nil {
+		return "", err
+	}
+	n := strings.TrimSpace(name)
+	o := strings.TrimSpace(op)
+	if n == "" || strings.ContainsAny(n, " \t\r\n.*>") || o == "" || strings.ContainsAny(o, " \t\r\n.*>") {
+		return "", errors.New("usage", "invalid extension control subject segment")
+	}
+	return fmt.Sprintf("%s.ext.ctrl.%s.%s", ns, n, o), nil
+}
+
+// ExtensionControlWildcard returns the Control Bus subscription wildcard `<ns>.ext.ctrl.*.*`.
+func ExtensionControlWildcard(namespace string) (string, error) {
+	ns, err := ValidateNamespace(namespace)
+	if err != nil {
+		return "", err
+	}
+	return ns + ".ext.ctrl.*.*", nil
 }

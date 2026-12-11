@@ -1121,6 +1121,153 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 		},
 	})
 
+	reg.Register(ToolDef{
+		Name:        "extension_supervisor_status",
+		Description: "Inspect live ExtensionSupervisor nodes, detected host runtimes, held distributed leases, and observed extension FSM states from ABEXT_STATE_<ns>.",
+		InputSchema: objSchema(map[string]any{}),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, _ map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = true
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			snap, err := bus.SupervisorStatusSnapshot(ctx, bc.Config, bc.Env, bc.Pool)
+			return snap, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_restart",
+		Description: "Send a Control Bus RPC (<ns>.ext.ctrl.<name>.restart) to gracefully drain, reset backoff counters, and restart a supervised extension.",
+		InputSchema: objSchema(map[string]any{
+			"name": strProp("Installed extension name.", extPat),
+		}, "name"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = false
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			js, cc, rel, err := bus.OpenNatsJS(ctx, bc.Config, bc.Env, bc.Pool)
+			if err != nil {
+				return nil, false, err
+			}
+			defer rel()
+			resp, err := extensions.ControlExtension(ctx, js, cc.Namespace, strVal(args["name"]), "restart", nil)
+			if err != nil {
+				return nil, false, err
+			}
+			okVal, _ := resp["ok"].(bool)
+			return resp, !okVal, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_unquarantine",
+		Description: "Send a Control Bus RPC (<ns>.ext.ctrl.<name>.unquarantine) to clear crash-loop quarantine/backoff and immediately reconcile a supervised extension.",
+		InputSchema: objSchema(map[string]any{
+			"name": strProp("Installed extension name.", extPat),
+		}, "name"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = false
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			js, cc, rel, err := bus.OpenNatsJS(ctx, bc.Config, bc.Env, bc.Pool)
+			if err != nil {
+				return nil, false, err
+			}
+			defer rel()
+			resp, err := extensions.ControlExtension(ctx, js, cc.Namespace, strVal(args["name"]), "unquarantine", nil)
+			if err != nil {
+				return nil, false, err
+			}
+			okVal, _ := resp["ok"].(bool)
+			return resp, !okVal, nil
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_logs",
+		Description: "Fetch secret-scrubbed stderr ring-buffer log lines from a supervised extension over the NATS Control Bus (or ABEXT_STATE_<ns> snapshot when stopped/quarantined).",
+		InputSchema: objSchema(map[string]any{
+			"name":  strProp("Installed extension name.", extPat),
+			"lines": map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of trailing log lines to return (default 100)."},
+		}, "name"),
+		Annotations: map[string]any{"readOnlyHint": true},
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = true
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			lines := 100
+			if l, ok := strictSafeInt(args["lines"]); ok && l > 0 {
+				lines = l
+			}
+			resp, err := bus.FetchExtensionLogs(ctx, bc.Config, bc.Env, bc.Pool, strVal(args["name"]), lines)
+			return resp, false, err
+		},
+	})
+
+	reg.Register(ToolDef{
+		Name:        "extension_update_config",
+		Description: "Hot-update runtime overrides (mode, rooms, markers, allowlisted env_vars) for an installed extension in ABEXT_REGISTRY_<ns>, triggering zero-restart KV Watch reconciliation.",
+		InputSchema: objSchema(map[string]any{
+			"name":     strProp("Installed extension name.", extPat),
+			"mode":     map[string]any{"type": "string", "enum": []string{"bridge", "replicate", "tap"}, "description": "Optional mode override."},
+			"rooms":    map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 80}, "description": "Room filter glob overrides (pass [] to clear)."},
+			"markers":  map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 64}, "description": "Marker filter overrides (pass [] to clear)."},
+			"env_vars": map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string", "minLength": 1, "maxLength": 64}, "description": "Allowlisted env var names forwarded to the subprocess (pass [] to clear)."},
+		}, "name"),
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+			bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
+				o.ReadOnly = false
+				o.SkipIdentity = true
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() { _ = bc.Close() }()
+			pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+			if err != nil {
+				return nil, false, err
+			}
+			defer pmClose()
+			upd := extensions.UpdateConfigOptions{
+				Mode: strVal(args["mode"]),
+			}
+			if _, ok := args["rooms"]; ok {
+				upd.SetRooms = true
+				upd.Rooms = strSliceFromAny(args["rooms"])
+			}
+			if _, ok := args["markers"]; ok {
+				upd.SetMarkers = true
+				upd.Markers = strSliceFromAny(args["markers"])
+			}
+			if _, ok := args["env_vars"]; ok {
+				upd.SetEnvVars = true
+				upd.EnvVars = strSliceFromAny(args["env_vars"])
+			}
+			rec, err := pm.UpdateConfig(ctx, strVal(args["name"]), upd)
+			return rec, false, err
+		},
+	})
+
 	// ---- Out-of-Band v2 Enrollment (Safe Non-Approving Subset ONLY) ----
 	reg.Register(ToolDef{
 		Name:        "enroll_key",
@@ -1358,7 +1505,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 	// ---- Shared NATS Broker Provisioning & Grants ----
 	reg.Register(ToolDef{
 		Name:        "nats_provision",
-		Description: "Idempotently provision namespace JetStream streams (ABUS_<ns>, ABNONCE_<ns>), identity/protocol KV buckets, and extension package buckets (ABEXT_REGISTRY_<ns>, ABEXT_BLOBS_<ns>) on the configured NATS broker.",
+		Description: "Idempotently provision namespace JetStream streams (ABUS_<ns>, ABNONCE_<ns>), identity/protocol KV buckets, and all 6 extension supervisor buckets (ABEXT_REGISTRY/BLOBS/STATE/LEASES/CHECKPOINT/DLQ_<ns>) on the configured NATS broker.",
 		InputSchema: objSchema(map[string]any{
 			"namespace":       strProp("Optional JetStream namespace override (defaults to configured NATS adapter namespace or bus).", nsPat),
 			"identity_bucket": strProp("Optional identity directory KV bucket override (default AGENT_BUS_IDENTITIES).", bucketPat),
@@ -1403,24 +1550,22 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 			if _, err := js.KV(protoBucket, true); err != nil {
 				return nil, false, err
 			}
-			extBuckets, err := natsutil.ExtensionPackageBuckets(ns)
+			extBuckets, err := js.ProvisionExtensionBuckets(ns)
 			if err != nil {
 				return nil, false, err
 			}
-			if _, err := js.KV(extBuckets.Registry, true); err != nil {
-				return nil, false, err
-			}
-			if _, err := js.ObjectStore(extBuckets.Blobs, true); err != nil {
-				return nil, false, err
-			}
 			return map[string]any{
-				"namespace":                 ns,
-				"event_stream":              evStream,
-				"nonce_stream":              nonceStream,
-				"identity_bucket":           idBucket,
-				"protocol_bucket":           protoBucket,
-				"extension_registry_bucket": extBuckets.Registry,
-				"extension_blobs_bucket":    extBuckets.Blobs,
+				"namespace":                   ns,
+				"event_stream":                evStream,
+				"nonce_stream":                nonceStream,
+				"identity_bucket":             idBucket,
+				"protocol_bucket":             protoBucket,
+				"extension_registry_bucket":   extBuckets.Registry,
+				"extension_blobs_bucket":      extBuckets.Blobs,
+				"extension_state_bucket":      extBuckets.State,
+				"extension_leases_bucket":     extBuckets.Leases,
+				"extension_checkpoint_bucket": extBuckets.Checkpoint,
+				"extension_dlq_bucket":        extBuckets.DLQ,
 			}, false, nil
 		},
 	})

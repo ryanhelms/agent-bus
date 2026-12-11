@@ -1,4 +1,15 @@
-FROM gcr.io/distroless/static-debian12:nonroot
+# Hardened non-root polyglot OCI image for agent-bus v2.5+
+# Bundles the static Go binary alongside Node 24 LTS and Python 3 so the built-in
+# ExtensionSupervisor can hydrate and run Go/native, Node.js, and Python extensions
+# out of the box in one single deployable unit (see deploy/Dockerfile.distroless for Go-only).
+FROM node:24-bookworm-slim
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates python3 && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 65532 nonroot && \
+    useradd --uid 65532 --gid 65532 --home-dir /tmp --shell /usr/sbin/nologin --no-create-home nonroot && \
+    mkdir -p /data && chown 65532:65532 /data
 
 COPY agent-bus /usr/local/bin/agent-bus
 

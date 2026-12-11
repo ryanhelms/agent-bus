@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -505,9 +506,11 @@ func (f *FileExtensionStore) Close() error { return nil }
 // KVExtensionStore backs extension state on JetStream KeyValue buckets via state.KVRows.
 type KVExtensionStore struct {
 	bucket     string
+	dlqBucket  string
 	prefix     string
 	readOnly   bool
 	rows       state.KVRows
+	dlqRows    state.KVRows
 	ownsClient bool
 	client     *natsutil.JSClient
 	now        func() time.Time
@@ -519,9 +522,11 @@ type KVStoreOptions struct {
 	ClientConfig natsutil.ClientConfig
 	Env          map[string]string
 	Bucket       string
+	DLQBucket    string
 	Prefix       string
 	ReadOnly     bool
 	Rows         state.KVRows
+	DLQRows      state.KVRows
 	Now          func() time.Time
 }
 
@@ -572,11 +577,38 @@ func NewKVExtensionStore(ctx context.Context, opts KVStoreOptions) (*KVExtension
 		}
 		rows = kvRows
 	}
+	dlqBucket := strings.TrimSpace(opts.DLQBucket)
+	dlqRows := opts.DLQRows
+	if dlqRows == nil && dlqBucket != "" && dlqBucket != bucket && client != nil {
+		if !kvBucketRe.MatchString(dlqBucket) {
+			if owns {
+				client.Close()
+			}
+			return nil, buserr.New("bad_store", fmt.Sprintf("invalid KVExtensionStore dlq bucket %q", dlqBucket))
+		}
+		provision := opts.ClientConfig.Provision && !opts.ReadOnly
+		dr, dErr := state.NewNatsKVRows(client, dlqBucket, provision)
+		if dErr != nil {
+			if owns {
+				client.Close()
+			}
+			return nil, dErr
+		}
+		dlqRows = dr
+	}
+	if dlqRows == nil {
+		dlqRows = rows
+		if dlqBucket == "" {
+			dlqBucket = bucket
+		}
+	}
 	return &KVExtensionStore{
 		bucket:     bucket,
+		dlqBucket:  dlqBucket,
 		prefix:     prefix,
 		readOnly:   opts.ReadOnly,
 		rows:       rows,
+		dlqRows:    dlqRows,
 		ownsClient: owns,
 		client:     client,
 		now:        nowFn,
@@ -714,7 +746,7 @@ func (k *KVExtensionStore) AddDeadLetter(ctx context.Context, name string, rec D
 	b, _ := json.Marshal(rec)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
-	if err := k.rows.Set(ctx, k.dlqKey(name, rec.ID), m); err != nil {
+	if err := k.dlqRows.Set(ctx, k.dlqKey(name, rec.ID), m); err != nil {
 		return DeadLetterRecord{}, err
 	}
 	return rec, nil
@@ -724,14 +756,14 @@ func (k *KVExtensionStore) ListDeadLetters(ctx context.Context, name string, lim
 	if err := checkExtName(name); err != nil {
 		return nil, err
 	}
-	keys, err := k.rows.List(ctx, k.dlqPrefix(name)+".")
+	keys, err := k.dlqRows.List(ctx, k.dlqPrefix(name)+".")
 	if err != nil {
 		return nil, err
 	}
 	sort.Strings(keys)
 	var out []DeadLetterRecord
 	for _, key := range keys {
-		val, err := k.rows.Value(ctx, key)
+		val, err := k.dlqRows.Value(ctx, key)
 		if err != nil || val == nil {
 			continue
 		}
@@ -754,20 +786,20 @@ func (k *KVExtensionStore) RemoveDeadLetter(ctx context.Context, name, idOrSeq s
 	if err := checkExtName(name); err != nil {
 		return false, err
 	}
-	keys, err := k.rows.List(ctx, k.dlqPrefix(name)+".")
+	keys, err := k.dlqRows.List(ctx, k.dlqPrefix(name)+".")
 	if err != nil {
 		return false, err
 	}
 	removed := false
 	for _, key := range keys {
-		val, err := k.rows.Value(ctx, key)
+		val, err := k.dlqRows.Value(ctx, key)
 		if err != nil || val == nil {
 			continue
 		}
 		b, _ := json.Marshal(val)
 		var rec DeadLetterRecord
 		if json.Unmarshal(b, &rec) == nil && MatchesDeadLetterKey(rec, idOrSeq) {
-			_ = k.rows.Delete(ctx, key)
+			_ = k.dlqRows.Delete(ctx, key)
 			removed = true
 		}
 	}
@@ -781,18 +813,18 @@ func (k *KVExtensionStore) ClearDeadLetters(ctx context.Context, name string) (i
 	if err := checkExtName(name); err != nil {
 		return 0, err
 	}
-	keys, err := k.rows.List(ctx, k.dlqPrefix(name)+".")
+	keys, err := k.dlqRows.List(ctx, k.dlqPrefix(name)+".")
 	if err != nil {
 		return 0, err
 	}
 	for _, key := range keys {
-		_ = k.rows.Delete(ctx, key)
+		_ = k.dlqRows.Delete(ctx, key)
 	}
 	return len(keys), nil
 }
 
 func (k *KVExtensionStore) Health(context.Context) (map[string]any, error) {
-	return map[string]any{"ok": true, "type": "kv", "bucket": k.bucket}, nil
+	return map[string]any{"ok": true, "type": "kv", "bucket": k.bucket, "dlq_bucket": k.dlqBucket}, nil
 }
 
 func (k *KVExtensionStore) Close() error {

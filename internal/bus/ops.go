@@ -629,9 +629,120 @@ func CreateExtensionHost(ctx context.Context, cfg *config.Config, env map[string
 	return CreateExtensionHostWithPool(ctx, cfg, env, sess, proto, evBus, nil, nameFilter)
 }
 
+// OpenNatsJS acquires a pooled or standalone JetStream client and namespace for extension/control ops.
+func OpenNatsJS(ctx context.Context, cfg *config.Config, env map[string]string, pool *natsutil.ConnectionPool) (*natsutil.JSClient, natsutil.ClientConfig, func(), error) {
+	_, cc, ok := FindNatsAdapterConfig(cfg)
+	if !ok {
+		return nil, natsutil.ClientConfig{}, nil, buserr.New("bad_config", "no NATS adapter configured")
+	}
+	if pool != nil {
+		js, rel, err := pool.Acquire(ctx, cc, env)
+		if err != nil {
+			return nil, natsutil.ClientConfig{}, nil, err
+		}
+		return js, cc, rel, nil
+	}
+	js, err := natsutil.OpenJetStream(ctx, cc, env)
+	if err != nil {
+		return nil, natsutil.ClientConfig{}, nil, err
+	}
+	return js, cc, func() { js.Close() }, nil
+}
+
+// SetExtensionPaused persists extension pause state to local state AND (when NATS is configured)
+// to the shared JetStream `ABEXT_CHECKPOINT_<ns>` KV bucket watched by ExtensionSupervisor.
+func SetExtensionPaused(ctx context.Context, cfg *config.Config, env map[string]string, pool *natsutil.ConnectionPool, name string, paused bool) error {
+	fileStore := extensions.NewFileExtensionStore(filepath.Join(cfg.Root(), "state"), false)
+	defer func() { _ = fileStore.Close() }()
+	if err := fileStore.SetPaused(ctx, name, paused); err != nil {
+		return err
+	}
+	if js, cc, rel, err := OpenNatsJS(ctx, cfg, env, pool); err == nil {
+		defer rel()
+		if buckets, bErr := natsutil.ExtensionPackageBuckets(cc.Namespace); bErr == nil {
+			if kvStore, kErr := extensions.NewKVExtensionStore(ctx, extensions.KVStoreOptions{
+				Client:       js,
+				ClientConfig: cc,
+				Env:          env,
+				Bucket:       buckets.Checkpoint,
+				DLQBucket:    buckets.DLQ,
+				Prefix:       "ext",
+			}); kErr == nil {
+				defer func() { _ = kvStore.Close() }()
+				if err := kvStore.SetPaused(ctx, name, paused); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// FetchExtensionLogs queries the active ExtensionSupervisor Control Bus RPC for scrubbed stderr logs,
+// falling back to `ABEXT_STATE_<ns>` cached `recent_stderr` when the extension is stopped/quarantined.
+func FetchExtensionLogs(ctx context.Context, cfg *config.Config, env map[string]string, pool *natsutil.ConnectionPool, name string, lines int) (map[string]any, error) {
+	if lines <= 0 {
+		lines = 100
+	}
+	js, cc, rel, err := OpenNatsJS(ctx, cfg, env, pool)
+	if err != nil {
+		return nil, err
+	}
+	defer rel()
+	resp, rpcErr := extensions.ControlExtension(ctx, js, cc.Namespace, name, "logs", map[string]any{"lines": lines})
+	if rpcErr == nil {
+		return resp, nil
+	}
+	_, states, sErr := extensions.ListSupervisorSnapshots(ctx, js, cc.Namespace)
+	if sErr == nil {
+		if st, ok := states[name]; ok {
+			outLines := st.RecentStderr
+			if outLines == nil {
+				outLines = []string{}
+			}
+			if len(outLines) > lines {
+				outLines = outLines[len(outLines)-lines:]
+			}
+			return map[string]any{
+				"ok":            true,
+				"name":          name,
+				"supervisor_id": st.SupervisorID,
+				"fsm_state":     st.FSMState,
+				"last_error":    st.LastError,
+				"lines":         outLines,
+				"source":        "state_snapshot",
+			}, nil
+		}
+	}
+	return nil, rpcErr
+}
+
+// SupervisorStatusSnapshot returns all active supervisor node heartbeats and supervised extension states.
+func SupervisorStatusSnapshot(ctx context.Context, cfg *config.Config, env map[string]string, pool *natsutil.ConnectionPool) (map[string]any, error) {
+	js, cc, rel, err := OpenNatsJS(ctx, cfg, env, pool)
+	if err != nil {
+		return nil, err
+	}
+	defer rel()
+	buckets, err := natsutil.ExtensionPackageBuckets(cc.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	nodes, states, err := extensions.ListSupervisorSnapshots(ctx, js, cc.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"namespace":  cc.Namespace,
+		"buckets":    buckets,
+		"nodes":      nodes,
+		"extensions": states,
+	}, nil
+}
+
 // CreateExtensionHostWithPool builds ExtensionHost reusing an optional pooled NATS connection.
 func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool, nameFilter string) (*extensions.ExtensionHost, error) {
-	host, _, err := buildExtensionHost(ctx, cfg, env, sess, proto, evBus, pool, nameFilter, false)
+	host, _, err := buildExtensionHost(ctx, cfg, env, sess, proto, evBus, pool, nameFilter, false, true)
 	return host, err
 }
 
@@ -640,10 +751,16 @@ func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env ma
 // returned failed map so one broken or runtime-incompatible extension never prevents healthy
 // extensions or the Messaging Authority from starting.
 func CreateExtensionHostFaultIsolated(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool) (*extensions.ExtensionHost, map[string]string, error) {
-	return buildExtensionHost(ctx, cfg, env, sess, proto, evBus, pool, "", true)
+	return buildExtensionHost(ctx, cfg, env, sess, proto, evBus, pool, "", true, true)
 }
 
-func buildExtensionHost(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool, nameFilter string, faultIsolate bool) (*extensions.ExtensionHost, map[string]string, error) {
+// CreateStaticExtensionHostFaultIsolated builds a fault-isolated ExtensionHost containing ONLY
+// static `config.json` extensions (used when JetStream packages are managed live by ExtensionSupervisor).
+func CreateStaticExtensionHostFaultIsolated(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool) (*extensions.ExtensionHost, map[string]string, error) {
+	return buildExtensionHost(ctx, cfg, env, sess, proto, evBus, pool, "", true, false)
+}
+
+func buildExtensionHost(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool, nameFilter string, faultIsolate, includePackages bool) (*extensions.ExtensionHost, map[string]string, error) {
 	extCfg, _ := cfg.Raw["extensions"].(map[string]any)
 	var src extensions.EventSource
 	if natsName, cc, ok := FindNatsAdapterConfig(cfg); ok {
@@ -663,22 +780,27 @@ func buildExtensionHost(ctx context.Context, cfg *config.Config, env map[string]
 
 	// Reconcile persisted installed extension packages (JetStream KV + Object Store or local fallback).
 	var installed []*extensions.InstalledExtensionRecord
-	pm, pmClose, pmErr := OpenPackageManager(ctx, cfg, env, pool)
-	if pmErr == nil && pm != nil {
-		defer pmClose()
-		recs, lErr := pm.Store.ListRecords(ctx)
-		if lErr == nil {
-			installed = recs
-		} else if !faultIsolate && nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
-			return nil, nil, lErr
-		} else if faultIsolate {
-			failed["_packages"] = secrets.ScrubText(lErr.Error())
-		}
-	} else if pmErr != nil {
-		if !faultIsolate && nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
-			return nil, nil, pmErr
-		} else if faultIsolate {
-			failed["_packages"] = secrets.ScrubText(pmErr.Error())
+	var pm *extensions.PackageManager
+	if includePackages {
+		var pmClose func()
+		var pmErr error
+		pm, pmClose, pmErr = OpenPackageManager(ctx, cfg, env, pool)
+		if pmErr == nil && pm != nil {
+			defer pmClose()
+			recs, lErr := pm.Store.ListRecords(ctx)
+			if lErr == nil {
+				installed = recs
+			} else if !faultIsolate && nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
+				return nil, nil, lErr
+			} else if faultIsolate {
+				failed["_packages"] = secrets.ScrubText(lErr.Error())
+			}
+		} else if pmErr != nil {
+			if !faultIsolate && nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
+				return nil, nil, pmErr
+			} else if faultIsolate {
+				failed["_packages"] = secrets.ScrubText(pmErr.Error())
+			}
 		}
 	}
 

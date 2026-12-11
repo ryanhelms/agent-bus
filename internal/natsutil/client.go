@@ -345,6 +345,11 @@ func (c *JSClient) ProvisionNamespaceStreams(ctx context.Context, namespace stri
 
 // KV opens or provisions a JetStream KeyValue bucket cleanly.
 func (c *JSClient) KV(bucket string, create bool) (nats.KeyValue, error) {
+	return c.KVWithTTL(bucket, 0, create)
+}
+
+// KVWithTTL opens or provisions a JetStream KeyValue bucket with an optional entry TTL.
+func (c *JSClient) KVWithTTL(bucket string, ttl time.Duration, create bool) (nats.KeyValue, error) {
 	kv, err := c.JS.KeyValue(bucket)
 	if err == nil {
 		return kv, nil
@@ -352,15 +357,46 @@ func (c *JSClient) KV(bucket string, create bool) (nats.KeyValue, error) {
 	if !create {
 		return nil, classifyNatsErr(err, "open KV bucket "+bucket)
 	}
-	kv, err = c.JS.CreateKeyValue(&nats.KeyValueConfig{
+	cfg := &nats.KeyValueConfig{
 		Bucket:  bucket,
 		History: 1,
 		Storage: nats.FileStorage,
-	})
+	}
+	if ttl > 0 {
+		cfg.TTL = ttl
+	}
+	kv, err = c.JS.CreateKeyValue(cfg)
 	if err != nil {
 		return nil, classifyNatsErr(err, "create KV bucket "+bucket)
 	}
 	return kv, nil
+}
+
+// ProvisionExtensionBuckets idempotently ensures all 6 ExtensionSupervisor JetStream buckets exist.
+func (c *JSClient) ProvisionExtensionBuckets(namespace string) (ExtensionPackageBucketNames, error) {
+	b, err := ExtensionPackageBuckets(namespace)
+	if err != nil {
+		return ExtensionPackageBucketNames{}, err
+	}
+	if _, err := c.KV(b.Registry, true); err != nil {
+		return ExtensionPackageBucketNames{}, err
+	}
+	if _, err := c.ObjectStore(b.Blobs, true); err != nil {
+		return ExtensionPackageBucketNames{}, err
+	}
+	if _, err := c.KV(b.State, true); err != nil {
+		return ExtensionPackageBucketNames{}, err
+	}
+	if _, err := c.KVWithTTL(b.Leases, 15*time.Second, true); err != nil {
+		return ExtensionPackageBucketNames{}, err
+	}
+	if _, err := c.KV(b.Checkpoint, true); err != nil {
+		return ExtensionPackageBucketNames{}, err
+	}
+	if _, err := c.KV(b.DLQ, true); err != nil {
+		return ExtensionPackageBucketNames{}, err
+	}
+	return b, nil
 }
 
 // ObjectStore opens or provisions a JetStream Object Store bucket cleanly.

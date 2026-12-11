@@ -21,7 +21,7 @@ import (
 
 func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) (int, error) {
 	if len(rest) == 0 {
-		return ExitUsage, buserr.New("usage", "usage: agent-bus extension <list|status|health|install|installed|upgrade|uninstall|enable|disable|pause|resume|dlq|run>")
+		return ExitUsage, buserr.New("usage", "usage: agent-bus extension <list|status|health|install|installed|upgrade|uninstall|enable|disable|config|supervisor|restart|unquarantine|logs|pause|resume|dlq|run>")
 	}
 	sub := rest[0]
 	args := rest[1:]
@@ -244,6 +244,126 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 		rt.print(flags, rep, fmt.Sprintf("extensions health ok=%v", rep["ok"]))
 		return code, nil
 
+	case "config":
+		if len(args) != 1 {
+			return ExitUsage, buserr.New("usage", "usage: agent-bus extension config <name> [--mode bridge|replicate|tap] [--rooms a,b|--clear-rooms] [--markers A,B|--clear-markers] [--env-vars K1,K2|--clear-env-vars]")
+		}
+		bc, err := rt.openBus(ctx, flags, false, false, true)
+		if err != nil {
+			return ExitError, err
+		}
+		defer func() { _ = bc.Close() }()
+		pm, pmClose, err := bus.OpenPackageManager(ctx, bc.Config, bc.Env, bc.Pool)
+		if err != nil {
+			return ExitError, err
+		}
+		defer pmClose()
+		upd := extensions.UpdateConfigOptions{
+			Mode: flags.Str("mode"),
+		}
+		if flags.Has("rooms") || flags.Bool("clear-rooms") {
+			upd.SetRooms = true
+			if !flags.Bool("clear-rooms") {
+				upd.Rooms = flags.CSV("rooms")
+			}
+		}
+		if flags.Has("markers") || flags.Bool("clear-markers") {
+			upd.SetMarkers = true
+			if !flags.Bool("clear-markers") {
+				upd.Markers = flags.CSV("markers")
+			}
+		}
+		if flags.Has("env-vars") || flags.Bool("clear-env-vars") {
+			upd.SetEnvVars = true
+			if !flags.Bool("clear-env-vars") {
+				upd.EnvVars = flags.CSV("env-vars")
+			}
+		}
+		rec, err := pm.UpdateConfig(ctx, args[0], upd)
+		if err != nil {
+			return buserr.Classify(err).CLIExit, err
+		}
+		rt.print(flags, rec, fmt.Sprintf("updated extension config %s@%s (mode=%s rooms=%d markers=%d env_vars=%d)", rec.Name, rec.Version, rec.Mode, len(rec.Rooms), len(rec.Markers), len(rec.EnvVars)))
+		return ExitOK, nil
+
+	case "supervisor":
+		bc, err := rt.openBus(ctx, flags, true, false, true)
+		if err != nil {
+			return ExitError, err
+		}
+		defer func() { _ = bc.Close() }()
+		snap, err := bus.SupervisorStatusSnapshot(ctx, bc.Config, bc.Env, bc.Pool)
+		if err != nil {
+			return buserr.Classify(err).CLIExit, err
+		}
+		nodes, _ := snap["nodes"].([]extensions.SupervisorNodeInfo)
+		states, _ := snap["extensions"].(map[string]extensions.SupervisedExtensionState)
+		rt.print(flags, snap, fmt.Sprintf("supervisor nodes=%d supervised_extensions=%d", len(nodes), len(states)))
+		return ExitOK, nil
+
+	case "restart", "unquarantine":
+		if len(args) != 1 {
+			return ExitUsage, buserr.New("usage", fmt.Sprintf("usage: agent-bus extension %s <name>", sub))
+		}
+		bc, err := rt.openBus(ctx, flags, false, false, true)
+		if err != nil {
+			return ExitError, err
+		}
+		defer func() { _ = bc.Close() }()
+		js, cc, rel, err := bus.OpenNatsJS(ctx, bc.Config, bc.Env, bc.Pool)
+		if err != nil {
+			return buserr.Classify(err).CLIExit, err
+		}
+		defer rel()
+		resp, err := extensions.ControlExtension(ctx, js, cc.Namespace, args[0], sub, nil)
+		if err != nil {
+			return buserr.Classify(err).CLIExit, err
+		}
+		rt.print(flags, resp, fmt.Sprintf("extension %s: %s ok=%v", args[0], sub, resp["ok"]))
+		if okVal, _ := resp["ok"].(bool); !okVal {
+			return ExitError, nil
+		}
+		return ExitOK, nil
+
+	case "logs":
+		if len(args) != 1 {
+			return ExitUsage, buserr.New("usage", "usage: agent-bus extension logs <name> [--lines N]")
+		}
+		lines := 100
+		if flags.Has("lines") {
+			n, err := flags.PositiveInt("lines")
+			if err != nil {
+				return ExitUsage, err
+			}
+			lines = n
+		}
+		bc, err := rt.openBus(ctx, flags, true, false, true)
+		if err != nil {
+			return ExitError, err
+		}
+		defer func() { _ = bc.Close() }()
+		resp, err := bus.FetchExtensionLogs(ctx, bc.Config, bc.Env, bc.Pool, args[0], lines)
+		if err != nil {
+			return buserr.Classify(err).CLIExit, err
+		}
+		var logLines []string
+		switch v := resp["lines"].(type) {
+		case []string:
+			logLines = v
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					logLines = append(logLines, s)
+				}
+			}
+		}
+		human := "(no stderr log lines)"
+		if len(logLines) > 0 {
+			human = strings.Join(logLines, "\n")
+		}
+		rt.print(flags, resp, human)
+		return ExitOK, nil
+
 	case "pause", "resume":
 		if len(args) != 1 {
 			return ExitUsage, buserr.New("usage", fmt.Sprintf("usage: agent-bus extension %s <name|ALL>", sub))
@@ -253,10 +373,8 @@ func cmdExtension(ctx context.Context, rt *Runtime, rest []string, flags ParsedF
 			return ExitError, err
 		}
 		defer func() { _ = bc.Close() }()
-		store := extensions.NewFileExtensionStore(filepath.Join(bc.Config.Root(), "state"), false)
-		defer func() { _ = store.Close() }()
 		on := sub == "pause"
-		if err := store.SetPaused(ctx, args[0], on); err != nil {
+		if err := bus.SetExtensionPaused(ctx, bc.Config, bc.Env, bc.Pool, args[0], on); err != nil {
 			return ExitError, err
 		}
 		rt.print(flags, map[string]any{"name": args[0], "paused": on}, fmt.Sprintf("%s %s", args[0], sub))
@@ -488,26 +606,24 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 		if _, err := js.KV(protoBucket, true); err != nil {
 			return err
 		}
-		extBuckets, err := natsutil.ExtensionPackageBuckets(cc.Namespace)
+		extBuckets, err := js.ProvisionExtensionBuckets(cc.Namespace)
 		if err != nil {
 			return err
 		}
-		if _, err := js.KV(extBuckets.Registry, true); err != nil {
-			return err
-		}
-		if _, err := js.ObjectStore(extBuckets.Blobs, true); err != nil {
-			return err
-		}
 		out := map[string]any{
-			"namespace":                 cc.Namespace,
-			"event_stream":              evStream,
-			"nonce_stream":              nonceStream,
-			"identity_bucket":           idBucket,
-			"protocol_bucket":           protoBucket,
-			"extension_registry_bucket": extBuckets.Registry,
-			"extension_blobs_bucket":    extBuckets.Blobs,
+			"namespace":                   cc.Namespace,
+			"event_stream":                evStream,
+			"nonce_stream":                nonceStream,
+			"identity_bucket":             idBucket,
+			"protocol_bucket":             protoBucket,
+			"extension_registry_bucket":   extBuckets.Registry,
+			"extension_blobs_bucket":      extBuckets.Blobs,
+			"extension_state_bucket":      extBuckets.State,
+			"extension_leases_bucket":     extBuckets.Leases,
+			"extension_checkpoint_bucket": extBuckets.Checkpoint,
+			"extension_dlq_bucket":        extBuckets.DLQ,
 		}
-		rt.print(flags, out, fmt.Sprintf("provisioned streams %s, %s and extension buckets %s, %s", evStream, nonceStream, extBuckets.Registry, extBuckets.Blobs))
+		rt.print(flags, out, fmt.Sprintf("provisioned streams %s, %s and extension buckets %s, %s, %s, %s, %s, %s", evStream, nonceStream, extBuckets.Registry, extBuckets.Blobs, extBuckets.State, extBuckets.Leases, extBuckets.Checkpoint, extBuckets.DLQ))
 		return nil
 
 	case "provision-mailbox":
@@ -618,12 +734,18 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 		}()
 
 		var extHost *extensions.ExtensionHost
+		var extSupervisor *extensions.ExtensionSupervisor
 		if !flags.Bool("no-extensions") {
 			errOut := rt.Stderr
 			if errOut == nil {
 				errOut = os.Stderr
 			}
-			eh, failedExts, eErr := bus.CreateExtensionHostFaultIsolated(runCtx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool)
+			if cc.Provision {
+				if _, pErr := js.ProvisionExtensionBuckets(cc.Namespace); pErr != nil {
+					_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: extension bucket provisioning skipped: %s\n", secrets.ScrubText(pErr.Error()))
+				}
+			}
+			eh, failedExts, eErr := bus.CreateStaticExtensionHostFaultIsolated(runCtx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool)
 			if eErr != nil {
 				_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: extension host skipped (authority continues serving): %s\n", secrets.ScrubText(eErr.Error()))
 			} else {
@@ -649,6 +771,31 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 				} else {
 					_ = eh.Close(context.Background())
 				}
+			}
+			sup, supErr := extensions.NewExtensionSupervisor(runCtx, extensions.SupervisorOptions{
+				JS:         js,
+				NatsConfig: cc,
+				Env:        bc.Env,
+				StateDir:   filepath.Join(bc.Config.Root(), "state"),
+				Agent:      bc.Config.Agent(),
+				Identity:   bc.Identity,
+				Protocol:   bc.Protocol,
+				Events:     bc.Events,
+				Logf: func(format string, logArgs ...any) {
+					_, _ = fmt.Fprintf(errOut, "[nats serve] "+format+"\n", logArgs...)
+				},
+			})
+			if supErr != nil {
+				_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: extension supervisor unavailable (authority continues serving): %s\n", secrets.ScrubText(supErr.Error()))
+			} else if sErr := sup.Start(runCtx); sErr != nil {
+				_, _ = fmt.Fprintf(errOut, "[nats serve] WARNING: extension supervisor start failed (authority continues serving): %s\n", secrets.ScrubText(sErr.Error()))
+			} else {
+				extSupervisor = sup
+				defer func() {
+					shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer shutCancel()
+					_ = extSupervisor.Close(shutCtx)
+				}()
 			}
 		}
 

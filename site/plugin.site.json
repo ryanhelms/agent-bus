@@ -1,9 +1,9 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.4.2",
+  "version": "2.5.0",
   "headline": "Transport-only agent messaging on NATS JetStream",
-  "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, deployable JetStream-persisted extension packages, signed human operator attribution, rooms, protocol barriers, and 77 in-process MCP tools across agent harnesses.",
+  "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, protocol barriers, and 82 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
   "marketplaceAlias": "ryanhelms",
   "repository": "https://github.com/ryanhelms/agent-bus",
@@ -33,7 +33,7 @@
     {
       "kind": "mcp",
       "name": "agent-bus",
-      "summary": "In-process stdio MCP server exposing 77 tools, 2 subscribable push resources (protocol/active, inbox/unread), and 4 URI templates."
+      "summary": "In-process stdio MCP server exposing 82 tools, 2 subscribable push resources (protocol/active, inbox/unread), and 4 URI templates."
     },
     {
       "kind": "skill",
@@ -78,7 +78,7 @@
     {
       "kind": "command",
       "name": "/bus-extensions",
-      "summary": "Inspect, health-check, run, pause/resume, and recover DLQ items for wiretap, slack, webhook, and subprocess extensions."
+      "summary": "Install, supervise, hot-configure, restart, inspect logs, health-check, pause/resume, and recover DLQ items for backbone extensions."
     },
     {
       "kind": "command",
@@ -102,9 +102,14 @@
   ],
   "releases": [
     {
+      "version": "2.5.0",
+      "date": "2026-12-11",
+      "summary": "Ship the language-agnostic ExtensionSupervisor (JetStream KV Watch hot-reconciler, RuntimeDriver Strategy, explicit 13-state Lifecycle FSM, blue/green upgrade with automatic rollback, distributed TTL leases in ABEXT_LEASES_<ns>, crash-rate backoff & quarantine breaker, PGID process-group cleanup, 200-line scrubbed stderr ring buffer, ABEXT_STATE/CHECKPOINT/DLQ_<ns> buckets, and NATS Control Bus RPCs <ns>.ext.ctrl.<name>.<op>), add 5 CLI subcommands (extension supervisor|restart|unquarantine|logs|config) and 5 MCP tools (82 total), upgrade the default GoReleaser and root OCI images to hardened non-root 65532:65532 Node 24 + Python 3 (keeping deploy/Dockerfile.distroless for Go-only), and support backwards-compatible extension.json schema_version 2 supervision & runtime fields."
+    },
+    {
       "version": "2.4.2",
       "date": "2026-12-11",
-      "summary": "Wire --chronological on CLI inbox and chronological on MCP inbox (registering chronological in boolFlagSet), add clear-refs to boolFlagSet so room update --clear-refs works standalone and before --json without swallowing adjacent flags, return POSIX ExitPartial (3) from CLI ack and reply whenever outbound ACK replies fail and remain queued for retry-acks, and make FileProtocolStore.Create/Receipt CAS writes atomic via temp-file + os.Link to eliminate concurrent partial-JSON reads."
+      "summary": "Wire --chronological on CLI inbox and chronological on MCP inbox (registering chronological in boolFlagSet), add clear-refs to boolFlagSet so room update --clear-refs works standalone and before --json without swallowing adjacent flags, return POSIX ExitPartial (4) from CLI ack and reply whenever outbound ACK replies fail and remain queued for retry-acks, and make FileProtocolStore.Create/Receipt CAS writes atomic via temp-file + os.Link to eliminate concurrent partial-JSON reads."
     },
     {
       "version": "2.4.1",

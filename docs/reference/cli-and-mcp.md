@@ -1,16 +1,16 @@
 ---
 type: Reference
 title: CLI, MCP & Slash Commands Reference
-description: Complete v2.4.2 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 77 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+description: Complete v2.5.0 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 82 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
 status: stable
-tags: [reference, cli, mcp, tools, resources, commands, env, v2.4]
+tags: [reference, cli, mcp, tools, resources, commands, env, v2.5]
 generated:
-  by: antigravity/2.4.2
-  at: "2026-12-11T03:15:00Z"
+  by: antigravity/2.5.0
+  at: "2026-12-11T04:35:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# CLI, MCP & Slash Commands Reference (`v2.4.2`)
+# CLI, MCP & Slash Commands Reference (`v2.5.0`)
 
 Every operation in `agent-bus` is implemented natively in the single Go binary (`cmd/agent-bus`) and exposed across the **CLI**, the **in-process stdio MCP server** (`agent-bus mcp`), and the **9 harness slash commands** shipped in `plugins/agent-bus/commands/`.
 
@@ -77,7 +77,7 @@ Common session & operator overrides accepted across bus commands:
 | --- | --- |
 | `protocol` | `show`, `reload`, `versions`, `export [--source markdown\|confluence]`, `init`, `status [--agents]`, `compile --title T --markdown FILE\|- [--source markdown\|confluence] [--url URL] [--page-id ID] [--page-version N] [--id SLUG] [--out FILE]`, `validate --in FILE\|-`, `publish --in FILE\|- [--expected REV]`, `switch <route...> \| --clear \| --wire protobuf-v2\|json-v1\|auto \| --clear-wire`, `rollback <rev> [--expected REV]`, `resume [--expected REV]` |
 | `enroll` | `key`, `request [--to A] [--adapters a,b] [--out FILE\|-] [--post] [--replace] [--approver-key HEX]`, `pending`, `approve <words> [--in FILE\|-] [--out FILE\|-] [--adapters a,b] [--role R] [--may-send ...]`, `approve --auto --in FILE\|- --authenticated-as <src>:<id> [--where W]`, `accept [--in FILE\|-] [--timeout SEC] [--approver-key HEX]`, `revoke <agent>`, `auto-status`, `auto --pause\|--resume`, `auto-release <agent>`, `auto-rule-template <agent> --identity <src>:<id> --adapters a,b`, `exec -- <cmd...>` |
-| `extension` | `list [name]`, `status [name]`, `health [name]`, `install <owner/repo>[@vX.Y.Z] [--enable\|--disabled] [--mode M] [--rooms a,b] [--markers A,B] [--env-vars K1,K2]`, `installed`, `upgrade <name\|repo[@tag]>`, `uninstall <name> [--purge-data]`, `enable <name>`, `disable <name>`, `run [name] [--once] [--timeout SEC]`, `pause <name\|ALL>`, `resume <name\|ALL>`, `dlq list [name]`, `dlq replay <name> [id]`, `dlq purge <name>` |
+| `extension` | `list [name]`, `status [name]`, `supervisor`, `health [name]`, `install <owner/repo>[@vX.Y.Z] [--enable\|--disabled] [--mode M] [--rooms a,b] [--markers A,B] [--env-vars K1,K2]`, `installed`, `config <name> [--mode M] [--rooms a,b\|--clear-rooms] [--markers A,B\|--clear-markers] [--env-vars K1,K2\|--clear-env-vars]`, `upgrade <name\|repo[@tag]>`, `uninstall <name> [--purge-data]`, `enable <name>`, `disable <name>`, `restart <name>`, `unquarantine <name>`, `logs <name> [--lines N]`, `run [name] [--once] [--timeout SEC]`, `pause <name\|ALL>`, `resume <name\|ALL>`, `dlq list [name]`, `dlq replay <name> [id]`, `dlq purge <name>` |
 | `nats` | `serve [adapter] [--namespace NS] [--no-extensions]`, `provision [--namespace NS]`, `provision-mailbox <agent>` |
 
 ### Operations, Setup, Service & Updates
@@ -116,7 +116,7 @@ Common session & operator overrides accepted across bus commands:
 | `agent-bus://threads/{thread}` | Metadata-only unread messages for one conversation thread (non-consuming peek). |
 | `agent-bus://extensions/{name}` | Mode, capabilities, pause state, sequence checkpoint, and DLQ count for one extension. |
 
-### Complete Live MCP Tool Catalog (77 Tools)
+### Complete Live MCP Tool Catalog (82 Tools)
 
 | Category | Tools (`internal/mcp/tools.go` & `tools_ops.go`) |
 | --- | --- |
@@ -126,11 +126,11 @@ Common session & operator overrides accepted across bus commands:
 | **Records (1)** | `records` (`action`: `list` \| `next` \| `claim` \| `show` \| `done` \| `skip` \| `fail`) |
 | **Protocol Governance (12)** | `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch`, `protocol_rollback`, `protocol_resume` |
 | **Setup, Service, Config & Updates (11)** | `status`, `doctor`, `config_explain`, `setup_status`, `setup_configure` *(Bootstrap Mode exposes `setup_status` + `setup_install`)*, `service_status`, `service_control`, `service_logs`, `update_status`, `update_check`, `update_apply` |
-| **Backbone Extensions (13)** | `extension_list`, `extension_status`, `extension_health`, `extension_install`, `extension_installed`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq` (`list` \| `replay` \| `purge`) |
+| **Backbone Extensions & Supervisor (18)** | `extension_list`, `extension_status`, `extension_health`, `extension_install`, `extension_installed`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`, `extension_supervisor_status`, `extension_restart`, `extension_unquarantine`, `extension_logs`, `extension_update_config`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq` (`list` \| `replay` \| `purge`) |
 | **Safe Non-Approving Enrollment (5)** | `enroll_key`, `enroll_request`, `enroll_pending`, `enroll_accept`, `enroll_auto_status` *(Note: `enroll approve`, `enroll revoke`, and `enroll auto-release` are intentionally CLI-only and human-gated)* |
 | **NATS Provisioning & Grants (3)** | `nats_provision`, `nats_provision_mailbox`, `nats_grants` (`role`: `agent` \| `authority` \| `extension` \| `mailbox` \| `directory`) |
 
-> Total registered tools in `RegisterDefaultTools`: **77** live tools (plus Bootstrap Mode's `setup_install` fallback before the Go binary is installed).
+> Total registered tools in `RegisterDefaultTools`: **82** live tools (plus Bootstrap Mode's `setup_install` fallback before the Go binary is installed).
 
 ---
 

@@ -34,6 +34,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/config"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/events"
+	"github.com/ryanhelms/agent-bus/internal/extensions"
 	"github.com/ryanhelms/agent-bus/internal/identity"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
@@ -97,6 +98,7 @@ type Descriptor struct {
 	Hosts            []string          `json:"hosts,omitempty"`
 	LoadedExtensions []string          `json:"loaded_extensions,omitempty"`
 	FailedExtensions map[string]string `json:"failed_extensions,omitempty"`
+	SupervisorID     string            `json:"supervisor_id,omitempty"`
 }
 
 func probeTCPPort(host string, port int) error {
@@ -736,6 +738,9 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 			}
 			return kErr
 		}
+		if _, pErr := js.ProvisionExtensionBuckets(opts.Namespace); pErr != nil {
+			logLine("WARNING: extension bucket provisioning skipped: %s", secrets.ScrubText(pErr.Error()))
+		}
 		logLine("provisioned streams (%s, %s) and KV buckets", evStream, nonceStream)
 	} else {
 		logLine("external NATS pre-provisioned (streams %s, %s)", evStream, nonceStream)
@@ -861,7 +866,11 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 
 	evBus := events.NewBus()
 	var loadedExts []string
-	extHost, failedExts, extErr := bus.CreateExtensionHostFaultIsolated(ctx, svcCfg, opts.Env, nil, protoRT, evBus, nil)
+	var extSupervisor *extensions.ExtensionSupervisor
+	supervisorID := ""
+
+	// 1. Static config.json extensions (e.g., toc-wiretap, webhook, slack).
+	extHost, failedExts, extErr := bus.CreateStaticExtensionHostFaultIsolated(ctx, svcCfg, opts.Env, nil, protoRT, evBus, nil)
 	if extErr != nil {
 		logLine("WARNING: extension host setup skipped (authority continues serving): %s", secrets.ScrubText(extErr.Error()))
 		if failedExts == nil {
@@ -891,12 +900,44 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 				failedExts[name] = reason
 				logLine("WARNING: extension %s failed to start: %s", name, reason)
 			}
-			if len(loadedExts) > 0 {
-				logLine("extension host started (loaded=%d: %s)", len(loadedExts), strings.Join(loadedExts, ", "))
-			} else {
-				logLine("extension host started")
+		}
+	}
+
+	// 2. Language-agnostic ExtensionSupervisor watching ABEXT_REGISTRY_<ns> live for hot install/upgrade/supervision!
+	sup, supErr := extensions.NewExtensionSupervisor(ctx, extensions.SupervisorOptions{
+		JS:         js,
+		NatsConfig: cc,
+		Env:        opts.Env,
+		StateDir:   filepath.Join(opts.Root, "state"),
+		Agent:      svcCfg.Agent(),
+		Protocol:   protoRT,
+		Events:     evBus,
+		Logf:       logLine,
+	})
+	if supErr != nil {
+		logLine("WARNING: extension supervisor unavailable (authority continues serving): %s", secrets.ScrubText(supErr.Error()))
+	} else if sErr := sup.Start(ctx); sErr != nil {
+		logLine("WARNING: extension supervisor start failed (authority continues serving): %s", secrets.ScrubText(sErr.Error()))
+	} else {
+		extSupervisor = sup
+		supervisorID = sup.ID()
+		supLoaded, supFailed := sup.Snapshot()
+		for _, name := range supLoaded {
+			if !slices.Contains(loadedExts, name) {
+				loadedExts = append(loadedExts, name)
 			}
 		}
+		for name, reason := range supFailed {
+			if failedExts == nil {
+				failedExts = map[string]string{}
+			}
+			failedExts[name] = reason
+		}
+	}
+	if len(loadedExts) > 0 {
+		logLine("extension host & supervisor started (supervisor=%s loaded=%d: %s)", supervisorID, len(loadedExts), strings.Join(loadedExts, ", "))
+	} else {
+		logLine("extension host & supervisor started (supervisor=%s)", supervisorID)
 	}
 
 	descPath := filepath.Join(opts.Root, "service.json")
@@ -927,6 +968,7 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		UpdatedAt:        startedAt,
 		LoadedExtensions: loadedExts,
 		FailedExtensions: failedExts,
+		SupervisorID:     supervisorID,
 	}
 	if tlsBundle != nil {
 		desc.Hosts = tlsBundle.SANs
@@ -969,6 +1011,9 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		},
 	})
 	if err != nil {
+		if extSupervisor != nil {
+			_ = extSupervisor.Close(context.Background())
+		}
 		if extHost != nil {
 			_ = extHost.Close(context.Background())
 		}
@@ -1004,6 +1049,9 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		}
 	}
 
+	if extSupervisor != nil {
+		_ = extSupervisor.Close(context.Background())
+	}
 	if extHost != nil {
 		_ = extHost.Close(context.Background())
 	}

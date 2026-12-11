@@ -29,8 +29,9 @@ import (
 )
 
 const (
-	ExtensionManifestSchemaVersion = 1
-	DefaultGitHubAPIBase           = "https://api.github.com"
+	ExtensionManifestSchemaVersion   = 1
+	ExtensionManifestSchemaVersionV2 = 2
+	DefaultGitHubAPIBase             = "https://api.github.com"
 
 	maxMetadataBytes     = 1 << 20   // 1 MiB
 	maxTarballBytes      = 64 << 20  // 64 MiB
@@ -45,12 +46,25 @@ var (
 	semverExtractRe  = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
 )
 
-// ExtensionRuntimeSpec declares the subprocess interpreter/binary and arguments inside extension.json v1.
+// ExtensionRuntimeSpec declares the runtime driver, interpreter/binary, and arguments inside extension.json v1/v2.
 type ExtensionRuntimeSpec struct {
-	Command    string   `json:"command"`
+	Kind       string   `json:"kind,omitempty"` // subprocess (default) | wasm | oci
+	Command    string   `json:"command,omitempty"`
 	MinVersion string   `json:"min_version,omitempty"`
-	Entrypoint string   `json:"entrypoint"`
+	Entrypoint string   `json:"entrypoint,omitempty"`
 	Args       []string `json:"args,omitempty"`
+	Image      string   `json:"image,omitempty"`
+	WasmModule string   `json:"wasm_module,omitempty"`
+	IPC        string   `json:"ipc,omitempty"` // stdio (default) | uds
+}
+
+// ExtensionSupervisionSpec declares optional restart policy and resource guardrails (extension.json v2).
+type ExtensionSupervisionSpec struct {
+	RestartPolicy         string `json:"restart_policy,omitempty"`          // permanent (default) | transient | never
+	MaxRestartsPerMinute  int    `json:"max_restarts_per_minute,omitempty"` // default 5
+	HealthIntervalSeconds int    `json:"health_interval_seconds,omitempty"` // default 30
+	MemoryMB              int    `json:"memory_mb,omitempty"`
+	Network               string `json:"network,omitempty"` // default | none
 }
 
 // ExtensionFiltersSpec declares default room and marker filters inside extension.json v1.
@@ -79,9 +93,10 @@ type ExtensionManifest struct {
 	DefaultMode     string               `json:"default_mode"`
 	Runtime         ExtensionRuntimeSpec `json:"runtime"`
 	Capabilities    Capabilities         `json:"capabilities"`
-	DefaultFilters  ExtensionFiltersSpec `json:"default_filters,omitempty"`
-	EnvVars         []string             `json:"env_vars,omitempty"`
-	Artifact        ExtensionArtifactSpec `json:"artifact"`
+	DefaultFilters  ExtensionFiltersSpec      `json:"default_filters,omitempty"`
+	EnvVars         []string                  `json:"env_vars,omitempty"`
+	Supervision     *ExtensionSupervisionSpec `json:"supervision,omitempty"`
+	Artifact        ExtensionArtifactSpec     `json:"artifact"`
 }
 
 // InstalledExtensionRecord is stored in JetStream KV (`ABEXT_REGISTRY_<ns>`) or local registry.
@@ -153,8 +168,8 @@ func ValidateExtensionManifest(m *ExtensionManifest) error {
 	if m == nil {
 		return buserr.New("bad_package", "extension manifest is nil")
 	}
-	if m.SchemaVersion != ExtensionManifestSchemaVersion {
-		return buserr.New("bad_package", fmt.Sprintf("unsupported extension.json schema_version %d (expected %d)", m.SchemaVersion, ExtensionManifestSchemaVersion))
+	if m.SchemaVersion != ExtensionManifestSchemaVersion && m.SchemaVersion != ExtensionManifestSchemaVersionV2 {
+		return buserr.New("bad_package", fmt.Sprintf("unsupported extension.json schema_version %d (expected 1 or 2)", m.SchemaVersion))
 	}
 	if m.ProtocolVersion != SubprocessProtocolVersion {
 		return buserr.New("bad_package", fmt.Sprintf("unsupported extension protocol_version %d (expected %d)", m.ProtocolVersion, SubprocessProtocolVersion))
@@ -165,8 +180,28 @@ func ValidateExtensionManifest(m *ExtensionManifest) error {
 	if strings.TrimSpace(m.Version) == "" || len(m.Version) > 64 {
 		return buserr.New("bad_package", "extension manifest requires a non-empty version")
 	}
-	if m.Type != "subprocess" {
-		return buserr.New("bad_package", fmt.Sprintf("unsupported extension package type %q (only subprocess is supported)", m.Type))
+	if m.Type == "" {
+		m.Type = "subprocess"
+	}
+	if m.Type != "subprocess" && m.Type != "wasm" && m.Type != "oci" {
+		return buserr.New("bad_package", fmt.Sprintf("unsupported extension package type %q (expected subprocess, wasm, or oci)", m.Type))
+	}
+	if m.Runtime.Kind == "" {
+		m.Runtime.Kind = m.Type
+	}
+	if m.Runtime.Kind != "subprocess" && m.Runtime.Kind != "wasm" && m.Runtime.Kind != "oci" {
+		return buserr.New("bad_package", fmt.Sprintf("unsupported runtime.kind %q (expected subprocess, wasm, or oci)", m.Runtime.Kind))
+	}
+	if m.Runtime.IPC != "" && m.Runtime.IPC != "stdio" && m.Runtime.IPC != "uds" {
+		return buserr.New("bad_package", fmt.Sprintf("unsupported runtime.ipc %q (expected stdio or uds)", m.Runtime.IPC))
+	}
+	if m.Supervision != nil {
+		if rp := m.Supervision.RestartPolicy; rp != "" && rp != "permanent" && rp != "transient" && rp != "never" {
+			return buserr.New("bad_package", fmt.Sprintf("invalid supervision.restart_policy %q", rp))
+		}
+		if netMode := m.Supervision.Network; netMode != "" && netMode != "default" && netMode != "none" {
+			return buserr.New("bad_package", fmt.Sprintf("invalid supervision.network %q", netMode))
+		}
 	}
 	if m.DefaultMode == "" {
 		m.DefaultMode = ModeReplicate
@@ -174,14 +209,22 @@ func ValidateExtensionManifest(m *ExtensionManifest) error {
 	if !slices.Contains(ValidModes, m.DefaultMode) {
 		return buserr.New("bad_package", fmt.Sprintf("invalid default_mode %q", m.DefaultMode))
 	}
-	if strings.TrimSpace(m.Runtime.Command) == "" {
-		return buserr.New("bad_package", "extension manifest runtime.command must be non-empty")
+	if m.Runtime.Kind == "subprocess" {
+		if strings.TrimSpace(m.Runtime.Command) == "" {
+			return buserr.New("bad_package", "extension manifest runtime.command must be non-empty")
+		}
+		ep, err := ValidateSafeRelPath(m.Runtime.Entrypoint)
+		if err != nil {
+			return buserr.New("bad_package", "invalid runtime.entrypoint: "+err.Error())
+		}
+		m.Runtime.Entrypoint = ep
+	} else if m.Runtime.Entrypoint != "" {
+		ep, err := ValidateSafeRelPath(m.Runtime.Entrypoint)
+		if err != nil {
+			return buserr.New("bad_package", "invalid runtime.entrypoint: "+err.Error())
+		}
+		m.Runtime.Entrypoint = ep
 	}
-	ep, err := ValidateSafeRelPath(m.Runtime.Entrypoint)
-	if err != nil {
-		return buserr.New("bad_package", "invalid runtime.entrypoint: "+err.Error())
-	}
-	m.Runtime.Entrypoint = ep
 	for _, k := range m.EnvVars {
 		if !envVarNameRe.MatchString(k) {
 			return buserr.New("bad_package", fmt.Sprintf("invalid env_vars entry %q", k))
