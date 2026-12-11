@@ -94,6 +94,35 @@ All core runtime, messaging, and companion UI implementations must follow explic
 Add repository-wide invariants, build/test commands, and architectural boundaries here.
 Keep `always` rules concise (under 200 lines / 24 KB total across `AGENTS.md`). Move file-specific constraints to `mode: glob` rules and multi-step procedures to skills.
 
+# Strict Typing, Generics & Design Patterns
+
+All code written across every repository and language (TypeScript, Python, Go, Rust, Java, Kotlin, C#, Swift, etc.) MUST satisfy these invariants:
+
+## Strict Static Typing & Generics
+- **Maximum strictness:** Enable the strictest compiler/type-checker settings available (TS `strict: true`, `noUncheckedIndexedAccess`, `noImplicitOverride`; Python strict annotations with `Protocol`/`Generic`/`dataclass`/`TypedDict`; Go generics & typed structs; Rust strong newtypes & traits; strict nullability in JVM/.NET/Swift).
+- **Zero untyped escapes:** Never use `any`, `as any`, `<any>`, untyped `Record<string, unknown>` / `map[string]any` / bare `dict` as public API contracts or return types, or type-suppression comments unless explicitly justified at an external FFI/deserialization boundary with immediate runtime schema validation.
+- **Explicit named contracts:** Every exported function, public method, CLI action, RPC/MCP handler, and wire boundary MUST declare explicit named input/output interfaces, structs, discriminated unions, or generic types — never return inferred anonymous object literals without a named type definition.
+- **Generics end-to-end:** Use generics and parametric polymorphism (`<TContract>`, `<TRegistry>`, `<TParams, TResult>`, `<TSubject>`) for containers, clients, ports, transports, pipelines, validators, and repositories so type safety flows end-to-end without casts.
+
+## Gang of Four (GoF) Patterns
+- Apply proven GoF patterns over ad-hoc branching or monolithic functions: **Creational** (Builder, Factory Method, Abstract Factory, DI/IoC Container), **Structural** (Adapter, Facade, Decorator, Composite, Proxy), and **Behavioral** (Strategy, Chain of Responsibility, Observer, Template Method, Command, Visitor).
+- Program to interfaces/abstract base classes, prefer composition over deep inheritance, and keep concrete implementations hot-swappable.
+
+## Enterprise Integration Patterns (`enterpriseintegrationpatterns.com`)
+- Model cross-plugin, messaging, webhook, event, and workflow integrations explicitly using EIP: **Channels & Messaging** (Canonical Data Model, Envelope Wrapper, Message Channel, Publish-Subscribe Channel, Dead Letter Channel, Guaranteed Delivery / Idempotent Receiver, Correlation Identifier) and **Routing & Transformation** (Content-Based Router, Pipes and Filters, Message Translator, Message Filter, Splitter / Aggregator, Wire Tap, Claim Check).
+
+## Atomic Design (Frontend UI)
+- Structure all frontend/UI code into **Atoms** (token-driven primitives: buttons, badges, inputs, icons) -> **Molecules** (composed groups: form fields, search bars, metric cards) -> **Organisms** (domain sections: navbars, comparison grids, editors) -> **Templates** (page layout wireframes) -> **Pages** (route-bound views with state/data).
+- Reuse shared design tokens and component primitives (`@ryanhelms/tokens`, `@ryanhelms/ui` where applicable) rather than duplicating ad-hoc styles or monolithic page components.
+
+# Git Worktrees & Post-Merge Cleanup
+
+All repositories and agents MUST follow this worktree convention and cleanup lifecycle:
+
+- **Canonical path:** Create every git worktree at `~/.worktrees/<repo-name>/<task-or-issue-number>-<task-description>` (kebab-case, e.g., `~/.worktrees/rulebook/42-add-worktree-rule`). Never create ad-hoc worktrees inside the repository or sibling workspace directories.
+- **Mandatory post-merge cleanup:** Every agent MUST clean up its worktree (`git worktree remove <path>`, `git worktree prune`, and remove the merged local branch) after the branch/PR is merged.
+- **Immediate cleanup on merge detection:** You may move on to another task while waiting for a merge; however, as soon as the merge is detected complete, immediately pause to clean up the worktree, then go back to what you were doing.
+
 # Secrets and Public Repository Hygiene
 
 - Never commit API tokens, GitHub App private keys, `.env` files, or Cloudflare `account_id` values into public repositories.

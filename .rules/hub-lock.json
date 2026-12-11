@@ -3,14 +3,14 @@
   "resolvedOrder": [
     "plugin-site-rulebook-hub"
   ],
-  "pulledAt": "2026-12-11T11:41:22.837Z",
+  "pulledAt": "2026-12-11T13:03:22.112Z",
   "hubs": {
     "plugin-site-rulebook-hub": {
       "direct": true,
       "via": [],
       "parents": [],
       "remote": "https://github.com/ryanhelms/plugin-site-rulebook-hub.git",
-      "commit": "22d9511734389b8eb12262b517737d44e02c61ea",
+      "commit": "ecc757231bb7633f742aee6792bbe930285b0525",
       "packs": [
         "plugin-full"
       ],
@@ -41,11 +41,25 @@
       "locked": false,
       "viaHubs": []
     },
+    "hub/plugin-site-rulebook-hub/global/git-worktrees.md": {
+      "hub": "plugin-site-rulebook-hub",
+      "source": "rules/global/git-worktrees.md",
+      "sha256": "44fa55a237255f756a1ec76bfa54e358bd0c5a8f13dd1c3d3d4acd87d7541792",
+      "locked": true,
+      "viaHubs": []
+    },
     "hub/plugin-site-rulebook-hub/global/security-no-secrets.md": {
       "hub": "plugin-site-rulebook-hub",
       "source": "rules/global/security-no-secrets.md",
       "sha256": "02e12b2aac3d95c862d5b896b02be82c7135355bf2fa772eae8c65bdb6909526",
       "locked": false,
+      "viaHubs": []
+    },
+    "hub/plugin-site-rulebook-hub/global/strict-typing-and-design-patterns.md": {
+      "hub": "plugin-site-rulebook-hub",
+      "source": "rules/global/strict-typing-and-design-patterns.md",
+      "sha256": "5fc5a672a468df1561d8d2cd0abfe5cb527a43bd326d02f353ffcff4e6d8ea8f",
+      "locked": true,
       "viaHubs": []
     },
     "hub/plugin-site-rulebook-hub/stacks/helms-console-ui.md": {
