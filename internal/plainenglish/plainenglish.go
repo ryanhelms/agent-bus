@@ -216,25 +216,33 @@ func FormatBody(body string) string {
 
 	rawLines := strings.Split(rest, "\n")
 	out := make([]string, 0, len(rawLines))
-	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 	prevBlank := true
 	prevWasList := false
 
 	for _, line := range rawLines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			if !inFence && !prevBlank && len(out) > 0 {
-				out = append(out, "")
+		if fenceLen > 0 {
+			out = append(out, line)
+			if isFenceClose(trimmed, fenceChar, fenceLen) {
+				fenceChar = 0
+				fenceLen = 0
+				out[len(out)-1] = strings.TrimRight(line, " \t")
 			}
-			inFence = !inFence
-			out = append(out, strings.TrimRight(line, " \t"))
 			prevBlank = false
 			prevWasList = false
 			continue
 		}
-		if inFence {
-			out = append(out, line)
+		if ch, n, ok := parseFenceOpen(trimmed); ok {
+			if !prevBlank && len(out) > 0 {
+				out = append(out, "")
+			}
+			fenceChar = ch
+			fenceLen = n
+			out = append(out, strings.TrimRight(line, " \t"))
 			prevBlank = false
+			prevWasList = false
 			continue
 		}
 		if trimmed == "" {
@@ -477,11 +485,44 @@ type proseBlock struct {
 	isListItem bool
 }
 
+func parseFenceOpen(trimmed string) (byte, int, bool) {
+	if len(trimmed) < 3 {
+		return 0, 0, false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+func isFenceClose(trimmed string, openChar byte, openLen int) bool {
+	if len(trimmed) < openLen || trimmed[0] != openChar {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == openChar {
+		n++
+	}
+	return n >= openLen && strings.TrimSpace(trimmed[n:]) == ""
+}
+
 func extractProseBlocks(body string) ([]proseBlock, bool) {
 	lines := strings.Split(body, "\n")
 	var blocks []proseBlock
 	var cur []string
-	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 	hadFence := false
 
 	flushPara := func() {
@@ -497,13 +538,18 @@ func extractProseBlocks(body string) ([]proseBlock, bool) {
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			flushPara()
-			inFence = !inFence
-			hadFence = true
+		if fenceLen > 0 {
+			if isFenceClose(trimmed, fenceChar, fenceLen) {
+				fenceChar = 0
+				fenceLen = 0
+			}
 			continue
 		}
-		if inFence {
+		if ch, n, ok := parseFenceOpen(trimmed); ok {
+			flushPara()
+			fenceChar = ch
+			fenceLen = n
+			hadFence = true
 			continue
 		}
 		if trimmed == "" {

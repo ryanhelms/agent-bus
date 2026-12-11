@@ -124,6 +124,20 @@ func TestCheckRejectsISOPlainEnglishViolations(t *testing.T) {
 		}
 	})
 
+	t.Run("tilde code fence without plain summary rejected", func(t *testing.T) {
+		res := Check("Command", "~~~sh\nagent-bus doctor --json\n~~~", p)
+		if res.OK || len(res.Violations) == 0 || res.Violations[0].Rule != "code_without_summary" {
+			t.Fatalf("expected code_without_summary violation for tilde fence, got %+v", res)
+		}
+	})
+
+	t.Run("nested backtick fence without plain summary rejected", func(t *testing.T) {
+		res := Check("Example", "````md\n```sh\necho hi\n```\n````", p)
+		if res.OK || len(res.Violations) == 0 || res.Violations[0].Rule != "code_without_summary" {
+			t.Fatalf("expected code_without_summary violation for 4-backtick fence, got %+v", res)
+		}
+	})
+
 	t.Run("non-English script rejected", func(t *testing.T) {
 		res := Check("Status", "こんにちは、これはテストです。", p)
 		if res.OK || len(res.Violations) == 0 || res.Violations[0].Rule != "non_english_script" {
@@ -157,6 +171,16 @@ func TestFormatSubjectAndFormatBody(t *testing.T) {
 	want := "agent-a: HANDOFF key=PROJ-7 state=ready\n\nFirst line.\n\n- Item one\n- Item two\n\nNext step: approve."
 	if got := FormatBody(raw); got != want {
 		t.Fatalf("FormatBody mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+
+	// CommonMark tilde code fences must be separated from prose and preserved verbatim (never rewriting `* ` inside).
+	tildeRaw := "Run this script.\n~~~sh\n* keep literal asterisk\n~~~"
+	tildeWant := "Run this script.\n\n~~~sh\n* keep literal asterisk\n~~~"
+	if got := FormatBody(tildeRaw); got != tildeWant {
+		t.Fatalf("FormatBody tilde fence mismatch:\ngot:\n%q\nwant:\n%q", got, tildeWant)
+	}
+	if res := Check("Script", tildeWant, DefaultPolicy()); !res.OK {
+		t.Fatalf("expected tilde code fence with plain summary to pass, got %+v", res.Violations)
 	}
 }
 

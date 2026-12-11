@@ -5,14 +5,14 @@ description: Three-tier pluggability model across the Go v2.3 runtime and Node S
 status: stable
 tags: [extending, plugins, supervisor, webhooks, subprocess, wiretap, interceptors, v2.5]
 generated:
-  by: antigravity/2.8.0
-  at: "2026-12-11T07:35:00Z"
+  by: antigravity/2.8.1
+  at: "2026-12-11T07:56:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
 # Extending `agent-bus`
 
-This guide covers every supported extension seam in `agent-bus` (`v2.8.0`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations, deployable GitHub Release extension packages orchestrated live by the language-agnostic `ExtensionSupervisor` over NATS JetStream, and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
+This guide covers every supported extension seam in `agent-bus` (`v2.8.1`) across the primary Go runtime (`internal/extensions/`, `internal/interceptors/`, `internal/events/`) and the Node.js compatibility SDK (`lib/`) — from built-in `BackboneExtension` implementations, deployable GitHub Release extension packages orchestrated live by the language-agnostic `ExtensionSupervisor` over NATS JetStream, and HMAC-signed outbound webhooks to language-agnostic out-of-process JSON-RPC sidecars, composable named-slot interceptors, custom transport adapters, and protocol sources.
 
 ---
 

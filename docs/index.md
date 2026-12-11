@@ -6,7 +6,7 @@ okf_version: "0.2"
 
 ## Guides
 
-- [Getting Started](getting-started/index.md) — Overview of the v2.8.0 single-binary Go transport, ISO 24495-1:2023 Plain English enforcement, 5 deployment topologies, multi-harness plugin, and documentation map
+- [Getting Started](getting-started/index.md) — Overview of the v2.8.1 single-binary Go transport, ISO 24495-1:2023 Plain English enforcement, 5 deployment topologies, multi-harness plugin, and documentation map
 
 ## Backbone & Operations
 
@@ -22,4 +22,4 @@ okf_version: "0.2"
 
 ## Reference
 
-- [CLI, MCP & Slash Commands Reference](reference/index.md) — Complete v2.8.0 CLI subcommands, exit codes, 85 in-process MCP tools, subscribable resources, URI templates, slash commands, and environment variables
+- [CLI, MCP & Slash Commands Reference](reference/index.md) — Complete v2.8.1 CLI subcommands, exit codes, 85 in-process MCP tools, subscribable resources, URI templates, slash commands, and environment variables

@@ -1,16 +1,16 @@
 ---
 type: Reference
 title: CLI, MCP & Slash Commands Reference
-description: Complete v2.8.0 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, ISO 24495-1:2023 Plain English enforcement, 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+description: Complete v2.8.1 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, ISO 24495-1:2023 Plain English enforcement, 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
 status: stable
 tags: [reference, cli, mcp, tools, resources, commands, env, plain-english, v2.8]
 generated:
-  by: antigravity/2.8.0
-  at: "2026-12-11T07:35:00Z"
+  by: antigravity/2.8.1
+  at: "2026-12-11T07:56:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# CLI, MCP & Slash Commands Reference (`v2.8.0`)
+# CLI, MCP & Slash Commands Reference (`v2.8.1`)
 
 Every operation in `agent-bus` is implemented natively in the single Go binary (`cmd/agent-bus`) and exposed across the **CLI**, the **in-process stdio MCP server** (`agent-bus mcp`), and the **9 harness slash commands** shipped in `plugins/agent-bus/commands/`.
 
