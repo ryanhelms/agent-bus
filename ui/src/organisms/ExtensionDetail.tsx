@@ -82,17 +82,17 @@ export function ExtensionDetail({
                 <KeyValueList items={healthItems} />
               </div>
             ) : null}
-            <h3>Dead letter queue</h3>
-            <DataTable
-              columns={DLQ_COLUMNS}
-              rows={loaded?.dlq ?? []}
-              getKey={(d) => `${d.seq}-${d.attempts}`}
-              empty={{
-                title: 'No dead letters',
-                description: 'Failed extension deliveries appear here. Replay and purge run from CLI.',
-                command: `agent-bus extension dlq list ${extension.name}`,
-              }}
-            />
+            {loaded && loaded.dlq.length > 0 ? (
+              <div className="inspector__section">
+                <h3>Dead letter queue</h3>
+                <DataTable
+                  columns={DLQ_COLUMNS}
+                  rows={loaded.dlq}
+                  getKey={(d) => `${d.seq}-${d.attempts}`}
+                  empty={{ title: 'No dead letters', description: '' }}
+                />
+              </div>
+            ) : null}
           </div>
         )}
       </AsyncRegion>

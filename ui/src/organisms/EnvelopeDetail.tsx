@@ -12,8 +12,11 @@ export interface EnvelopeDetailProps {
   readonly displayName: string;
   readonly canReply?: boolean;
   readonly canAck?: boolean;
+  readonly showDelivery?: boolean;
+  readonly activeThreadFilter?: string | null;
   readonly onReply?: (id: string) => void;
   readonly onAck?: (id: string) => void;
+  readonly onShowThread?: (thread: string) => void;
 }
 
 export function EnvelopeDetail({
@@ -21,8 +24,11 @@ export function EnvelopeDetail({
   displayName,
   canReply = false,
   canAck = false,
+  showDelivery = false,
+  activeThreadFilter = null,
   onReply,
   onAck,
+  onShowThread,
 }: EnvelopeDetailProps) {
   const fromNode = (
     <ActorName
@@ -49,11 +55,27 @@ export function EnvelopeDetail({
     { term: 'Operator', value: operatorLabel },
     {
       term: 'Address',
-      value: <CopyField value={envelope.from} label="Copy sender address" truncate={18} />,
+      value: <CopyField value={envelope.from} label="Copy sender address" truncate={16} />,
     },
     { term: 'To', value: envelope.to || null, mono: Boolean(envelope.to) },
     { term: 'Room', value: showRoom ? `#${envelope.room}` : null },
-    { term: 'Thread', value: envelope.thread, mono: Boolean(envelope.thread) },
+    {
+      term: 'Thread',
+      value: envelope.thread ? (
+        <span className="thread-field">
+          <Mono value={envelope.thread} />
+          {onShowThread && activeThreadFilter !== envelope.thread ? (
+            <button
+              type="button"
+              className="envelope-row__link"
+              onClick={() => onShowThread(envelope.thread!)}
+            >
+              Show thread
+            </button>
+          ) : null}
+        </span>
+      ) : null,
+    },
     {
       term: 'Reply to',
       value: envelope.replyTo ? <CopyField value={envelope.replyTo} label="Copy parent envelope id" truncate={18} /> : null,
@@ -89,7 +111,7 @@ export function EnvelopeDetail({
     },
     {
       term: 'Delivery',
-      value: envelope.handled ? 'acked' : 'pending',
+      value: showDelivery ? (envelope.handled ? 'acked' : 'pending') : null,
     },
   ];
 

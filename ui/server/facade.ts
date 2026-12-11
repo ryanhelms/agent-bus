@@ -285,7 +285,7 @@ export class BusBridgeFacade {
       this.source.callTool<unknown>('records', { action: 'list' }),
       this.source.callTool<unknown>('protocol_show'),
       this.source.callTool<unknown>('protocol_versions'),
-      this.source.callTool<unknown>('protocol_status'),
+      this.source.callTool<unknown>('protocol_status', { agents: true }),
       this.source.callTool<unknown>('extension_list'),
       this.source.callTool<unknown>('enroll_pending'),
       this.source.callTool<unknown>('enroll_auto_status'),
@@ -1047,14 +1047,66 @@ export class BusBridgeFacade {
 
   private normalizeProtocolAdoption(raw: unknown, headSeq: number): ProtocolAdoptionRow[] {
     const obj = asObj(raw);
+    const revToSeq = new Map<string, number>();
+    for (const v of this.protocolVersions) {
+      if (v.revision) revToSeq.set(v.revision, v.sequence);
+    }
+    if (this.protocolHead?.revision) {
+      revToSeq.set(this.protocolHead.revision, this.protocolHead.sequence);
+    }
+
+    const receiptSeqBySession = new Map<string, number>();
+    for (const item of asArr(obj?.['agents'])) {
+      const r = asObj(item);
+      const data = asObj(r?.['data']) ?? r;
+      const sess = asStr(data?.['session'] ?? data?.['address'] ?? data?.['identity'] ?? data?.['agent']);
+      if (!sess) continue;
+      const explicitSeq = data?.['sequence'] !== undefined && data?.['sequence'] !== null ? asNum(data['sequence']) : null;
+      const rev = asStr(data?.['revision']);
+      const seq = explicitSeq ?? (rev && revToSeq.has(rev) ? revToSeq.get(rev)! : null);
+      if (seq !== null && !receiptSeqBySession.has(sess)) {
+        receiptSeqBySession.set(sess, seq);
+      }
+    }
+
+    const coverageList = asArr(obj?.['coverage']);
+    if (coverageList.length > 0) {
+      const out: ProtocolAdoptionRow[] = [];
+      for (const item of coverageList) {
+        const row = asObj(item);
+        if (!row) continue;
+        const identity = asStr(row['session'] ?? row['address'] ?? row['identity'] ?? row['agent']);
+        if (!identity) continue;
+        const lastRev = asStr(row['last_revision'] ?? row['revision']);
+        const seqHeld =
+          (row['sequence'] !== undefined && row['sequence'] !== null ? asNum(row['sequence']) : null) ??
+          (lastRev && revToSeq.has(lastRev) ? revToSeq.get(lastRev)! : null) ??
+          (receiptSeqBySession.get(identity) ?? null);
+        const st = asStr(row['status']);
+        const lagging =
+          st !== null
+            ? st !== 'loaded' && st !== 'delivered' && st !== 'current'
+            : headSeq > 0 && (seqHeld === null || seqHeld < headSeq);
+        out.push({ identity, sequenceHeld: seqHeld, lagging });
+      }
+      return out;
+    }
+
     const list = Array.isArray(raw) ? raw : asArr(obj?.['agents'] ?? obj?.['identities']);
     const out: ProtocolAdoptionRow[] = [];
     for (const item of list) {
-      const row = asObj(item);
+      const r = asObj(item);
+      const row = asObj(r?.['data']) ?? r;
       if (!row) continue;
-      const identity = asStr(row['address'] ?? row['identity'] ?? row['agent']);
+      const identity = asStr(row['session'] ?? row['address'] ?? row['identity'] ?? row['agent']);
       if (!identity) continue;
-      const seqHeld = row['sequence'] !== undefined && row['sequence'] !== null ? asNum(row['sequence']) : null;
+      const rev = asStr(row['revision']);
+      const seqHeld =
+        row['sequence'] !== undefined && row['sequence'] !== null
+          ? asNum(row['sequence'])
+          : rev && revToSeq.has(rev)
+            ? revToSeq.get(rev)!
+            : null;
       out.push({
         identity,
         sequenceHeld: seqHeld,

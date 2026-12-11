@@ -17,7 +17,8 @@ export function ActorName({
   showSignature = false,
   addressTitle,
 }: ActorNameProps) {
-  const label = actorKind === 'operator' && operator ? `@${operator.handle}` : displayName;
+  const label =
+    displayName || (actorKind === 'operator' && operator ? `@${operator.handle}` : '');
   const cls = `actor-name actor-name--${actorKind}`;
 
   return (

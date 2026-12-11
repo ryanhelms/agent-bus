@@ -6,7 +6,7 @@ status: stable
 tags: [web-ui, architecture, security, deployment, sse, mcp]
 generated:
   by: agent-bus/ui
-  at: "2026-12-10T23:58:00Z"
+  at: "2026-12-11T00:30:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
@@ -25,7 +25,7 @@ The application separates browser presentation, bridge orchestration, and transp
 - **Client (`ui/src/`)**: Preact + `@preact/signals` + Vite + strict TypeScript (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride`, zero `any`).
   - Strictly organized into Atomic Design layers (`atoms/` -> `molecules/` -> `organisms/` -> `templates/` -> `pages/`). Presentational layers (`atoms/`, `molecules/`, `organisms/`, `templates/`) are pure and never import `state/` or `api/`.
   - All browser network traffic (`fetch` and `EventSource`) is isolated in `ui/src/api/client.ts`.
-  - Seven top-level views provide full read parity across `agent-bus` MCP/CLI domains: **Trace** (Inbox, Open requests, Timeouts, Rooms & `refs[]`, Direct threads), **Peers** (identities & active leases), **Records** (claim-check leases), **Protocol** (head, versions, adoption), **Extensions** (bridges, wiretaps, checkpoints, DLQ), **Enrollment** (pending out-of-band requests & auto-release status), and **Health** (adapters, pause kill-switch, doctor diagnostics, config explain, NATS topology/grants, service, and updates).
+  - Seven top-level views provide full read parity across `agent-bus` MCP/CLI domains: **Trace** (Inbox, Open requests, Timeouts, Rooms & `refs[]`, Direct threads, and `?thread=<slug>` thread focus), **Peers** (identities & active leases), **Records** (claim-check leases), **Protocol** (head, versions, adoption), **Extensions** (bridges, wiretaps, checkpoints, DLQ), **Enrollment** (pending out-of-band requests & auto-release status), and **Health** (adapters, pause kill-switch, doctor diagnostics, config explain, NATS topology/grants, service, and updates).
 - **Bridge Server (`ui/server/`)**: Strict TypeScript compiled to zero-dependency Node 22 ESM.
   - **Facade (`BusBridgeFacade`)**: Aggregates read-only bus state, dynamically joins sender operator attribution at snapshot/read time, scrubs secret-shaped values, and exposes bounded JSON/SSE snapshots (`GET /api/health`, `GET /api/snapshot`, `GET /api/stream`, `POST /api/actions/<name>`).
   - **Strategy (`BusSource`)**: Connects via in-process stdio JSON-RPC to `agent-bus mcp` (`McpBusSource`, subscribing to `agent-bus://inbox/unread` and `agent-bus://protocol/active`) with automatic fallback to `agent-bus <cmd> --json` (`CliBusSource`).
@@ -101,7 +101,7 @@ PORT=4173 HOST=127.0.0.1 node dist/server/index.js
 
 ```bash
 docker build -t agent-bus-ui ./ui
-docker run --rm -p 4173:4173 \
+docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid -p 4173:4173 \
   -e HOST=0.0.0.0 \
   -e PORT=4173 \
   -e AGENT_BUS_UI_MODE=readonly \
@@ -109,6 +109,8 @@ docker run --rm -p 4173:4173 \
   -v /path/to/config:/etc/agent-bus:ro \
   agent-bus-ui
 ```
+
+The container supports `--read-only` root filesystems; only `/tmp` (for `HOME=/tmp/ui-state` local state/logs) needs a writable tmpfs mount.
 
 Place an authenticating reverse proxy (such as Caddy or Nginx with Basic Auth or OIDC) in front of the container for non-loopback exposure, and verify liveness via `GET /api/health` (`{"ok":true,"ready":true,"lastError":null}`).
 

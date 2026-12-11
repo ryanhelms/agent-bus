@@ -5,7 +5,7 @@ import { Mono } from '../atoms/Mono';
 import { EmptyCell } from '../atoms/Primitives';
 import { Select } from '../atoms/Select';
 import { Time } from '../atoms/Time';
-import { buildActorDisplayMap } from '../domain/selectors';
+import { resolveActors } from '../domain/selectors';
 import type {
   AdapterState,
   ConfigExplainRow,
@@ -102,22 +102,10 @@ export function HealthPage() {
   const service = snap?.service;
   const updates = snap?.updates;
 
-  // H2: Resolve paused_by addresses through G3 collision-aware ActorName
-  const idByAddr = new Map(identities.map((i) => [i.address, i]));
-  const pauseActorLabels = buildActorDisplayMap(
-    adapters
-      .filter((a) => !a.pausedViaAll && Boolean(a.pausedBy))
-      .map((a) => {
-        const addr = a.pausedBy!;
-        const id = idByAddr.get(addr);
-        return {
-          address: addr,
-          actorKind: id?.actorKind ?? 'agent',
-          operator: id?.operator ?? null,
-          alias: id?.alias ?? null,
-          agentName: id?.agentName ?? null,
-        };
-      }),
+  // H2: Resolve paused_by addresses through shared resolveActors helper
+  const pauseActors = resolveActors(
+    adapters.filter((a) => !a.pausedViaAll && Boolean(a.pausedBy)).map((a) => a.pausedBy!),
+    identities,
   );
 
   const statusItems: KeyValueItem[] = [
@@ -153,12 +141,12 @@ export function HealthPage() {
       header: 'Paused by',
       render: (a) => {
         if (a.pausedViaAll || !a.pausedBy) return <EmptyCell />;
-        const id = idByAddr.get(a.pausedBy);
+        const resolved = pauseActors.get(a.pausedBy);
         return (
           <ActorName
-            displayName={pauseActorLabels.get(a.pausedBy) ?? a.pausedBy}
-            actorKind={id?.actorKind ?? 'agent'}
-            operator={id?.operator ?? null}
+            displayName={resolved?.displayName ?? a.pausedBy}
+            actorKind={resolved?.actorKind ?? 'agent'}
+            operator={resolved?.operator ?? null}
             addressTitle={a.pausedBy}
           />
         );

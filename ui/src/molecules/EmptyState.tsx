@@ -13,7 +13,7 @@ export function EmptyState({ title, description, command, action }: EmptyStatePr
     <div className="empty-state">
       <p className="empty-state__title">{title}</p>
       <p className="empty-state__body">{description}</p>
-      {command ? <CopyField value={command} label={`Copy command ${command}`} /> : null}
+      {command ? <CopyField value={command} label={`Copy command ${command}`} block /> : null}
       {action ? <div>{action}</div> : null}
     </div>
   );

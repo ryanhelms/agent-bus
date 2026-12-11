@@ -381,4 +381,45 @@ describe('server security & operator attribution', () => {
     expect(byName.get('explicit-empty')?.membersKnown).toBe(true);
     expect(byName.get('explicit-empty')?.members).toEqual([]);
   });
+
+  it('calls protocol_status with agents=true and resolves lagging coverage from last_revision', async () => {
+    const calls: Array<{ name: string; args: Record<string, unknown> | undefined }> = [];
+    const mockSource: BusSource = {
+      kind: 'mcp',
+      start: async () => {},
+      stop: async () => {},
+      onResourceUpdated: () => () => {},
+      callTool: vi.fn(async (name: string, args?: Record<string, unknown>) => {
+        calls.push({ name, args });
+        if (name === 'status') return { version: '2.3.5', adapters: { local: { paused: false } }, routes: ['local'] };
+        if (name === 'protocol_show') return { sequence: 2, revision: 'rev-2', bundle: { id: 'agent-bus' } };
+        if (name === 'protocol_versions') {
+          return [
+            { sequence: 2, revision: 'rev-2', actor: 'pub-1', at: '2026-12-10T18:05:00Z' },
+            { sequence: 1, revision: 'rev-1', actor: 'pub-1', at: '2026-12-10T18:00:00Z' },
+          ];
+        }
+        if (name === 'protocol_status') {
+          return {
+            active: { sequence: 2, revision: 'rev-2' },
+            coverage: [
+              { session: 'alpha-1111', agent: 'alpha', lease_active: true, status: 'loaded', last_revision: 'rev-2' },
+              { session: 'gamma-3333', agent: 'gamma', lease_active: true, status: 'pending', last_revision: 'rev-1' },
+            ],
+          };
+        }
+        return [];
+      }) as BusSource['callTool'],
+      runCli: vi.fn(async () => ({})) as BusSource['runCli'],
+    };
+
+    const facade = new BusBridgeFacade(loadConfig({ AGENT_BUS_UI_MODE: 'readonly' }), mockSource);
+    await facade.refreshAll();
+    expect(calls.find((c) => c.name === 'protocol_status')?.args).toEqual({ agents: true });
+    const adoption = facade.getSnapshot().protocol.adoption;
+    expect(adoption).toEqual([
+      { identity: 'alpha-1111', sequenceHeld: 2, lagging: false },
+      { identity: 'gamma-3333', sequenceHeld: 1, lagging: true },
+    ]);
+  });
 });
