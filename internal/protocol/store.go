@@ -325,6 +325,57 @@ func (f *FileProtocolStore) Read(ctx context.Context, key string) (map[string]an
 	return decodeRecord(raw)
 }
 
+func writeFileExclusiveAtomic(target string, raw []byte, mode os.FileMode) (bool, error) {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".ab-proto-tmp-*")
+	if err != nil {
+		return false, err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return false, err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupTmp()
+		return false, err
+	}
+	linkErr := os.Link(tmpPath, target)
+	cleanupTmp()
+	if linkErr == nil {
+		return true, nil
+	}
+	if os.IsExist(linkErr) {
+		return false, nil
+	}
+	// Fallback for filesystems without hardlink support (e.g. FAT/exFAT).
+	fp, openErr := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if openErr != nil {
+		if os.IsExist(openErr) {
+			return false, nil
+		}
+		return false, openErr
+	}
+	_, writeErr := fp.Write(raw)
+	closeErr := fp.Close()
+	_ = os.Chmod(target, mode)
+	if writeErr != nil {
+		_ = os.Remove(target)
+		return false, writeErr
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	return true, nil
+}
+
 func (f *FileProtocolStore) Create(ctx context.Context, key string, val map[string]any) (bool, error) {
 	if err := ValidateProtocolKey(key); err != nil {
 		return false, err
@@ -343,24 +394,7 @@ func (f *FileProtocolStore) Create(ctx context.Context, key string, val map[stri
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	fp, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, f.fileMode())
-	if err != nil {
-		if os.IsExist(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	_, writeErr := fp.Write(raw)
-	closeErr := fp.Close()
-	_ = os.Chmod(target, f.fileMode())
-	if writeErr != nil {
-		_ = os.Remove(target)
-		return false, writeErr
-	}
-	if closeErr != nil {
-		return false, closeErr
-	}
-	return true, nil
+	return writeFileExclusiveAtomic(target, raw, f.fileMode())
 }
 
 func (f *FileProtocolStore) Receipt(ctx context.Context, key string, val map[string]any, keep KeepFunc) (map[string]any, error) {
@@ -408,18 +442,12 @@ func (f *FileProtocolStore) Receipt(ctx context.Context, key string, val map[str
 		}
 		nextGenName := SeqStr(maxGen + 1)
 		genPath := filepath.Join(targetDir, nextGenName)
-		fp, errOpen := os.OpenFile(genPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, f.fileMode())
-		if errOpen != nil {
-			if os.IsExist(errOpen) {
-				continue
-			}
-			return nil, errOpen
+		created, wErr := writeFileExclusiveAtomic(genPath, raw, f.fileMode())
+		if wErr != nil {
+			return nil, wErr
 		}
-		_, writeErr := fp.Write(raw)
-		_ = fp.Close()
-		_ = os.Chmod(genPath, f.fileMode())
-		if writeErr != nil {
-			return nil, writeErr
+		if !created {
+			continue
 		}
 		return decodeRecord(raw)
 	}

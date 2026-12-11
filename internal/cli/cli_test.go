@@ -562,3 +562,135 @@ func TestCLIStatusPausedAllMetadataAndNoRegisterReadOnlyMode(t *testing.T) {
 		t.Fatalf("expected empty paused map after resume ALL, got %+v", pm)
 	}
 }
+
+func TestInboxChronologicalClearRefsAndAckPartialExitCode(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	repo := filepath.Join(tmp, "repo")
+	root := filepath.Join(home, ".local", "state", "agent-bus")
+	cfgDir := filepath.Join(home, ".config", "agent-bus")
+	_ = os.MkdirAll(repo, 0o755)
+	_ = os.MkdirAll(cfgDir, 0o700)
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	writeCfg := func(betaMaySend any) {
+		doc := map[string]any{
+			"root":   root,
+			"routes": []string{"local"},
+			"adapters": map[string]any{
+				"local": map[string]any{"type": "local"},
+			},
+			"registry": map[string]any{
+				"agents": map[string]any{
+					"agent-alpha": map[string]any{"may_send": "*"},
+					"agent-beta":  map[string]any{"may_send": betaMaySend},
+				},
+			},
+		}
+		b, _ := json.MarshalIndent(doc, "", "  ")
+		_ = os.WriteFile(cfgPath, append(b, '\n'), 0o600)
+	}
+	writeCfg("*")
+
+	envAlpha := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_CONFIG": cfgPath,
+		"AGENT_BUS_ROOT":   root,
+		"AGENT_BUS_AGENT":  "agent-alpha",
+	}
+	envBeta := map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"AGENT_BUS_CONFIG": cfgPath,
+		"AGENT_BUS_ROOT":   root,
+		"AGENT_BUS_AGENT":  "agent-beta",
+	}
+
+	// 1. --clear-refs must work both at end of argv AND before --json without eating --json!
+	code, _, errOut := runCLITest(t, repo, envAlpha, "", "room", "create", "refs-room", "--public", "--ref", "doc:alpha/one", "--json")
+	if code != ExitOK {
+		t.Fatalf("room create failed code=%d err=%s", code, errOut)
+	}
+	code, out, errOut := runCLITest(t, repo, envAlpha, "", "room", "update", "refs-room", "--clear-refs", "--json")
+	if code != ExitOK {
+		t.Fatalf("room update --clear-refs --json failed code=%d err=%s", code, errOut)
+	}
+	var upd map[string]any
+	if err := json.Unmarshal([]byte(out), &upd); err != nil {
+		t.Fatalf("expected JSON output from room update --clear-refs --json (did --clear-refs eat --json?), got %q: %v", out, err)
+	}
+	code, _, errOut = runCLITest(t, repo, envAlpha, "", "room", "update", "refs-room", "--clear-refs")
+	if code != ExitOK {
+		t.Fatalf("room update --clear-refs (trailing flag) failed code=%d err=%s", code, errOut)
+	}
+
+	// 2. inbox --chronological preserves arrival order while default inbox prioritizes QUESTION ahead of PROGRESS!
+	code, out1, errOut := runCLITest(t, repo, envAlpha, "", "send", "--to", "agent-beta", "--marker", "PROGRESS", "--subject", "ord-1", "--body", "Earlier info", "--json")
+	if code != ExitOK {
+		t.Fatalf("send PROGRESS failed: %s", errOut)
+	}
+	var r1 map[string]any
+	_ = json.Unmarshal([]byte(out1), &r1)
+	idInfo, _ := r1["envelope"].(map[string]any)["id"].(string)
+
+	code, out2, errOut := runCLITest(t, repo, envAlpha, "", "send", "--to", "agent-beta", "--marker", "QUESTION", "--needs", "answer", "--subject", "ord-2", "--body", "Later actionable", "--json")
+	if code != ExitOK {
+		t.Fatalf("send QUESTION failed: %s", errOut)
+	}
+	var r2 map[string]any
+	_ = json.Unmarshal([]byte(out2), &r2)
+	idAct, _ := r2["envelope"].(map[string]any)["id"].(string)
+
+	code, priOut, errOut := runCLITest(t, repo, envBeta, "", "inbox", "--peek", "--metadata-only", "--json")
+	if code != ExitOK {
+		t.Fatalf("priority inbox failed: %s", errOut)
+	}
+	var priRows []map[string]any
+	_ = json.Unmarshal([]byte(priOut), &priRows)
+	if len(priRows) < 2 || priRows[0]["id"] != idAct || priRows[1]["id"] != idInfo {
+		t.Fatalf("expected priority order [%s, %s], got %+v", idAct, idInfo, priRows)
+	}
+
+	code, chrOut, errOut := runCLITest(t, repo, envBeta, "", "inbox", "--peek", "--chronological", "--metadata-only", "--json")
+	if code != ExitOK {
+		t.Fatalf("chronological inbox failed: %s", errOut)
+	}
+	var chrRows []map[string]any
+	_ = json.Unmarshal([]byte(chrOut), &chrRows)
+	if len(chrRows) < 2 || chrRows[0]["id"] != idInfo || chrRows[1]["id"] != idAct {
+		t.Fatalf("expected chronological order [%s, %s], got %+v", idInfo, idAct, chrRows)
+	}
+	if _, hasBody := chrRows[0]["body"]; hasBody {
+		t.Fatalf("expected --metadata-only preserved alongside --chronological, got body field in %+v", chrRows[0])
+	}
+
+	// 3. ack on needs=ack message when outbound ACK send fails must return ExitPartial (3) and queue for retry-acks!
+	code, out3, errOut := runCLITest(t, repo, envAlpha, "", "send", "--to", "agent-beta", "--marker", "HANDOFF", "--needs", "ack", "--subject", "ack-retry", "--body", "Please ACK", "--json")
+	if code != ExitOK {
+		t.Fatalf("send HANDOFF failed: %s", errOut)
+	}
+	var r3 map[string]any
+	_ = json.Unmarshal([]byte(out3), &r3)
+	idAckTarget, _ := r3["envelope"].(map[string]any)["id"].(string)
+
+	// Temporarily forbid beta from sending ACK so FlushAcks fails and retains the queued ACK intent.
+	writeCfg([]string{"PROGRESS"})
+	code, ackOut, errOut := runCLITest(t, repo, envBeta, "", "ack", idAckTarget, "--json")
+	if code != ExitPartial {
+		t.Fatalf("expected ExitPartial (%d) when ack reply fails, got code=%d out=%s err=%s", ExitPartial, code, ackOut, errOut)
+	}
+	// Restore beta may_send="*" and flush via retry-acks!
+	writeCfg("*")
+	code, retryOut, errOut := runCLITest(t, repo, envBeta, "", "retry-acks", "--json")
+	if code != ExitOK {
+		t.Fatalf("retry-acks failed code=%d out=%s err=%s", code, retryOut, errOut)
+	}
+	var retryRes map[string]any
+	_ = json.Unmarshal([]byte(retryOut), &retryRes)
+	sentList, _ := retryRes["sent"].([]any)
+	if len(sentList) != 1 {
+		t.Fatalf("expected 1 flushed ACK from retry-acks, got %s", retryOut)
+	}
+}

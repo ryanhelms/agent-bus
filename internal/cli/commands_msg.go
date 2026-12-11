@@ -190,8 +190,9 @@ func cmdSend(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 	}
 
 	failed, _ := res["failed"].([]router.RouteFailure)
+	ackFailed, _ := res["ack_failed"].([]map[string]any)
 	code := ExitOK
-	if len(failed) > 0 {
+	if len(failed) > 0 || len(ackFailed) > 0 {
 		code = ExitPartial
 	}
 	envObj, _ := res["envelope"].(*envelope.Envelope)
@@ -276,8 +277,9 @@ func cmdReply(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags
 		return buserr.Classify(err).CLIExit, err
 	}
 	failed, _ := res["failed"].([]router.RouteFailure)
+	ackFailed, _ := res["ack_failed"].([]map[string]any)
 	code := ExitOK
-	if len(failed) > 0 {
+	if len(failed) > 0 || len(ackFailed) > 0 {
 		code = ExitPartial
 	}
 	rt.print(flags, res, fmt.Sprintf("replied to %s", id))
@@ -341,6 +343,7 @@ func cmdInbox(ctx context.Context, rt *Runtime, flags ParsedFlags) error {
 		Needs:          needs,
 		InfoOnly:       flags.Bool("info-only"),
 		MetadataOnly:   flags.Bool("metadata-only"),
+		Chronological:  flags.Bool("chronological"),
 		IncludeHandled: flags.Bool("all") || flags.Bool("include-handled"),
 		Peek:           flags.Bool("peek"),
 		Limit:          limit,
@@ -550,7 +553,7 @@ func cmdThreads(ctx context.Context, rt *Runtime, flags ParsedFlags) error {
 	return nil
 }
 
-func cmdAck(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) error {
+func cmdAck(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) (int, error) {
 	var ids []string
 	if id := flags.Str("id"); id != "" {
 		ids = append(ids, id)
@@ -558,7 +561,7 @@ func cmdAck(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) 
 	ids = append(ids, rest...)
 	bc, err := rt.openBus(ctx, flags, false, true, false)
 	if err != nil {
-		return err
+		return ExitError, err
 	}
 	defer func() { _ = bc.Close() }()
 
@@ -581,8 +584,12 @@ func cmdAck(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) 
 		NoReply:  flags.Bool("no-reply"),
 	})
 	if err != nil {
-		return err
+		return buserr.Classify(err).CLIExit, err
+	}
+	code := ExitOK
+	if failed, _ := res["failed"].([]map[string]any); len(failed) > 0 {
+		code = ExitPartial
 	}
 	rt.print(flags, res, fmt.Sprintf("acked %v message(s)", res["acked"]))
-	return nil
+	return code, nil
 }

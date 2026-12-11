@@ -111,7 +111,7 @@ func Run(ctx context.Context, argv []string, rt Runtime) int {
 	case "threads":
 		err = cmdThreads(ctx, &rt, flags)
 	case "ack":
-		err = cmdAck(ctx, &rt, rest, flags)
+		code, err = cmdAck(ctx, &rt, rest, flags)
 	case "room":
 		err = cmdRoom(ctx, &rt, rest, flags)
 	case "records":

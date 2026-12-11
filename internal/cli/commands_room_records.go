@@ -110,7 +110,7 @@ func cmdRoom(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 			s := flags.Str("subject")
 			in.Subject = &s
 		}
-		if flags.Has("clear-refs") {
+		if flags.Bool("clear-refs") {
 			in.Refs = []string{}
 		} else if flags.Has("ref") {
 			in.Refs = flags.Strs("ref")

@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.4.1",
+  "version": "2.4.2",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, deployable JetStream-persisted extension packages, signed human operator attribution, rooms, protocol barriers, and 77 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.4.2",
+      "date": "2026-12-11",
+      "summary": "Wire --chronological on CLI inbox and chronological on MCP inbox (registering chronological in boolFlagSet), add clear-refs to boolFlagSet so room update --clear-refs works standalone and before --json without swallowing adjacent flags, return POSIX ExitPartial (3) from CLI ack and reply whenever outbound ACK replies fail and remain queued for retry-acks, and make FileProtocolStore.Create/Receipt CAS writes atomic via temp-file + os.Link to eliminate concurrent partial-JSON reads."
+    },
     {
       "version": "2.4.1",
       "date": "2026-12-11",

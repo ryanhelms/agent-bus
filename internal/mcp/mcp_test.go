@@ -1737,3 +1737,57 @@ func TestMCPAdapterPauseResumeOverNatsWithoutConfiguredAgent(t *testing.T) {
 		t.Fatalf("expected no_register=true viewer NOT to register in identity_list, got %s", txt)
 	}
 }
+
+func TestMCPInboxChronologicalOrdering(t *testing.T) {
+	cwd, _, env := setupMCPEnv(t)
+	srv := NewServer(ServerOptions{CWD: cwd, Env: env})
+
+	t1, isErr, rpcErr := callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      "agent-alpha",
+		"marker":  "PROGRESS",
+		"subject": "mcp-ord-1",
+		"body":    "Earlier info message",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("send 1 failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, t1)
+	}
+	var r1 map[string]any
+	_ = json.Unmarshal([]byte(t1), &r1)
+	idInfo, _ := r1["envelope"].(map[string]any)["id"].(string)
+
+	t2, isErr, rpcErr := callToolJSON(t, srv, env, "send", map[string]any{
+		"to":      "agent-alpha",
+		"marker":  "QUESTION",
+		"needs":   "answer",
+		"subject": "mcp-ord-2",
+		"body":    "Later actionable message",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("send 2 failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, t2)
+	}
+	var r2 map[string]any
+	_ = json.Unmarshal([]byte(t2), &r2)
+	idAct, _ := r2["envelope"].(map[string]any)["id"].(string)
+
+	// Default priority order: QUESTION before PROGRESS
+	priTxt, isErr, rpcErr := callToolJSON(t, srv, env, "inbox", map[string]any{"peek": true, "metadata_only": true})
+	if rpcErr != nil || isErr {
+		t.Fatalf("priority inbox failed: %s", priTxt)
+	}
+	var priRows []map[string]any
+	_ = json.Unmarshal([]byte(priTxt), &priRows)
+	if len(priRows) < 2 || priRows[0]["id"] != idAct || priRows[1]["id"] != idInfo {
+		t.Fatalf("expected priority order [%s, %s], got %s", idAct, idInfo, priTxt)
+	}
+
+	// Chronological order: earlier PROGRESS before later QUESTION
+	chrTxt, isErr, rpcErr := callToolJSON(t, srv, env, "inbox", map[string]any{"peek": true, "metadata_only": true, "chronological": true})
+	if rpcErr != nil || isErr {
+		t.Fatalf("chronological inbox failed: isErr=%v rpcErr=%+v txt=%s", isErr, rpcErr, chrTxt)
+	}
+	var chrRows []map[string]any
+	_ = json.Unmarshal([]byte(chrTxt), &chrRows)
+	if len(chrRows) < 2 || chrRows[0]["id"] != idInfo || chrRows[1]["id"] != idAct {
+		t.Fatalf("expected chronological order [%s, %s], got %s", idInfo, idAct, chrTxt)
+	}
+}
