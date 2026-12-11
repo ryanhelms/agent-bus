@@ -354,6 +354,85 @@ func ReactionGrants(opts ReactionGrantsOptions) PermissionSet {
 	}
 }
 
+// SupervisorGrantsOptions configures least-privilege JetStream KV, Object Store, stream,
+// and Control Bus RPC grants for the language-agnostic ExtensionSupervisor (`ABEXT_*`).
+type SupervisorGrantsOptions struct {
+	Namespace  string
+	Namespaces []string
+	Write      *bool
+	Inbox      string
+}
+
+// SupervisorGrants returns least-privilege read/write (supervisor worker) or read-only
+// (UI/operator observer) NATS subject allowlists covering all 6 `ABEXT_*` supervisor buckets,
+// the `ABUS_<ns>` backbone stream, and `<ns>.ext.ctrl.*.*` Control Bus RPCs.
+func SupervisorGrants(opts SupervisorGrantsOptions) PermissionSet {
+	nsList := resolveNSList(opts.Namespace, opts.Namespaces)
+	write := true
+	if opts.Write != nil {
+		write = *opts.Write
+	}
+	inbox := opts.Inbox
+	if inbox == "" {
+		inbox = "_INBOX.supervisor"
+	}
+	pub := []string{}
+	sub := []string{inbox + ".>"}
+
+	for _, ns := range nsList {
+		b, err := ExtensionPackageBuckets(ns)
+		if err != nil {
+			continue
+		}
+		pub = append(pub,
+			"$JS.API.STREAM.INFO.ABUS_"+ns,
+			"$JS.API.STREAM.MSG.GET.ABUS_"+ns,
+			ns+".ext.ctrl.*.*",
+		)
+		sub = append(sub, ns+".events")
+
+		kvBuckets := []string{b.Registry, b.State, b.Leases, b.Checkpoint, b.DLQ}
+		for _, kb := range kvBuckets {
+			pub = append(pub,
+				"$JS.API.STREAM.INFO.KV_"+kb,
+				"$JS.API.STREAM.MSG.GET.KV_"+kb,
+				"$JS.API.DIRECT.GET.KV_"+kb+".>",
+			)
+			if write {
+				pub = append(pub, "$KV."+kb+".>")
+			}
+		}
+		// Registry KV Watch requires ephemeral consumer create/delete + $KV.<Registry>.> subscribe.
+		pub = append(pub,
+			"$JS.API.CONSUMER.CREATE.KV_"+b.Registry+".>",
+			"$JS.API.CONSUMER.DELETE.KV_"+b.Registry+".>",
+		)
+		sub = append(sub, "$KV."+b.Registry+".>")
+
+		// Verified release tarball Object Store (`ABEXT_BLOBS_<ns>`).
+		pub = append(pub,
+			"$JS.API.STREAM.INFO.OBJ_"+b.Blobs,
+			"$JS.API.STREAM.MSG.GET.OBJ_"+b.Blobs,
+			"$JS.API.DIRECT.GET.OBJ_"+b.Blobs+".>",
+			"$JS.API.CONSUMER.CREATE.OBJ_"+b.Blobs+".>",
+			"$JS.API.CONSUMER.DELETE.OBJ_"+b.Blobs+".>",
+		)
+		if write {
+			pub = append(pub,
+				"$O."+b.Blobs+".M.>",
+				"$O."+b.Blobs+".C.>",
+				"_INBOX.>",
+			)
+			sub = append(sub, ns+".ext.ctrl.*.*")
+		}
+	}
+
+	return PermissionSet{
+		Publish:   AllowList{Allow: dedupeStrings(pub)},
+		Subscribe: AllowList{Allow: dedupeStrings(sub)},
+	}
+}
+
 // MergeGrants combines multiple PermissionSets in order while preserving uniqueness.
 func MergeGrants(sets ...PermissionSet) PermissionSet {
 	var pub, sub []string

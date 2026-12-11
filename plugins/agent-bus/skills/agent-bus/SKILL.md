@@ -66,8 +66,9 @@ agent-bus setup --mode external \
 Attach static `ExtensionHost` pipelines (`wiretap`, `slack`, `webhook`, `subprocess`) alongside the live language-agnostic **`ExtensionSupervisor`** (`v2.5.0+`), which watches `ABEXT_REGISTRY_<ns>` over JetStream KV Watch for zero-restart hot install/upgrade/config/uninstall, coordinates multi-node execution with distributed TTL leases (`ABEXT_LEASES_<ns>`), runs blue/green upgrades with automatic rollback, isolates crash loops via backoff + quarantine circuit breaking, captures scrubbed stderr ring buffers, persists checkpoints/DLQ in JetStream (`ABEXT_CHECKPOINT_<ns>`, `ABEXT_DLQ_<ns>`), publishes live FSM state & host runtime capabilities to `ABEXT_STATE_<ns>`, and serves Control Bus Request-Reply RPCs (`<ns>.ext.ctrl.<name>.<op>`). The default `ghcr.io/ryanhelms/agent-bus` container image bundles Go + Node 24 LTS + Python 3 as non-root `65532:65532` so Go/native, Node, and Python extensions run out of the box in one deployable unit.
 
 ```sh
-# Provision streams, identity/protocol KV buckets, and all 6 extension supervisor buckets
+# Provision streams, identity/protocol/reaction KV buckets, and all 6 extension supervisor buckets
 agent-bus nats provision --json
+agent-bus nats grants --role supervisor --json   # also: agent|authority|extension|mailbox|directory|reactions
 # Live MCP: nats_provision, nats_provision_mailbox, nats_grants
 
 # Install, list, hot-configure, upgrade (blue/green), toggle, or uninstall extension packages

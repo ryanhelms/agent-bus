@@ -1869,6 +1869,124 @@ func RoomCreatePayload(res *adapters.CreateRoomResult, _ bool) map[string]any {
 	}
 }
 
+// NatsGrantsOptions parameterizes ComputeNatsGrants across CLI and MCP.
+type NatsGrantsOptions struct {
+	Role           string
+	Namespace      string
+	Agent          string
+	InboxPrefix    string
+	Bucket         string
+	Bridge         bool
+	Write          *bool
+	ResolveAgentFn func(ctx context.Context) string
+}
+
+// ComputeNatsGrants computes least-privilege NATS publish/subscribe subject allowlists
+// for agent, authority, extension, mailbox, directory, reactions, and supervisor roles.
+func ComputeNatsGrants(ctx context.Context, cfg *config.Config, opts NatsGrantsOptions) (map[string]any, error) {
+	role := strings.TrimSpace(opts.Role)
+	if role == "" {
+		return nil, buserr.New("usage", "nats grants requires a role (agent|authority|extension|mailbox|directory|reactions|supervisor)")
+	}
+	ns := strings.TrimSpace(opts.Namespace)
+	if ns == "" && cfg != nil {
+		if _, cc, ok := FindNatsAdapterConfig(cfg); ok && cc.Namespace != "" {
+			ns = cc.Namespace
+		}
+	}
+	var err error
+	ns, err = natsutil.ValidateNamespace(ns)
+	if err != nil {
+		return nil, err
+	}
+	agent := strings.TrimSpace(opts.Agent)
+	if agent == "" && (role == "agent" || role == "mailbox") {
+		if cfg != nil {
+			agent = cfg.Agent()
+		}
+		if agent == "" && opts.ResolveAgentFn != nil {
+			agent = strings.TrimSpace(opts.ResolveAgentFn(ctx))
+		}
+	}
+	inboxPrefix := strings.TrimSpace(opts.InboxPrefix)
+	bucket := strings.TrimSpace(opts.Bucket)
+
+	var perms natsutil.PermissionSet
+	switch role {
+	case "agent":
+		if agent == "" {
+			return nil, buserr.New("usage", "nats grants for role=agent requires agent")
+		}
+		perms = natsutil.MessagingGrants(natsutil.MessagingGrantsOptions{
+			Namespace:   ns,
+			Agent:       agent,
+			InboxPrefix: inboxPrefix,
+		})
+	case "authority":
+		perms = natsutil.AuthorityGrants(natsutil.AuthorityGrantsOptions{
+			Namespace: ns,
+			Inbox:     inboxPrefix,
+		})
+	case "extension":
+		var agents []string
+		if agent != "" {
+			agents = []string{agent}
+		}
+		perms = natsutil.ExtensionGrants(natsutil.ExtensionGrantsOptions{
+			Namespace: ns,
+			Bridge:    opts.Bridge,
+			Agents:    agents,
+			Inbox:     inboxPrefix,
+		})
+	case "mailbox":
+		if agent == "" {
+			return nil, buserr.New("usage", "nats grants for role=mailbox requires agent")
+		}
+		perms = natsutil.MailboxGrants(natsutil.MailboxGrantsOptions{
+			Bucket: bucket,
+			Agent:  agent,
+			Inbox:  inboxPrefix,
+		})
+	case "directory":
+		perms = natsutil.DirectoryGrants(natsutil.DirectoryGrantsOptions{
+			Bucket: bucket,
+			Write:  opts.Write,
+			Inbox:  inboxPrefix,
+		})
+	case "reactions":
+		perms = natsutil.ReactionGrants(natsutil.ReactionGrantsOptions{
+			Namespace: ns,
+			Write:     opts.Write,
+			Inbox:     inboxPrefix,
+		})
+	case "supervisor":
+		perms = natsutil.SupervisorGrants(natsutil.SupervisorGrantsOptions{
+			Namespace: ns,
+			Write:     opts.Write,
+			Inbox:     inboxPrefix,
+		})
+	default:
+		return nil, buserr.New("usage", "unknown nats grants role: "+role)
+	}
+
+	nullIfEmpty := func(s string) any {
+		if s == "" {
+			return nil
+		}
+		return s
+	}
+	return map[string]any{
+		"role":         role,
+		"namespace":    ns,
+		"agent":        nullIfEmpty(agent),
+		"bucket":       nullIfEmpty(bucket),
+		"inbox_prefix": nullIfEmpty(inboxPrefix),
+		"permissions":  perms,
+		"publish":      perms.Publish,
+		"subscribe":    perms.Subscribe,
+	}, nil
+}
+
 func sha256StringHex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])

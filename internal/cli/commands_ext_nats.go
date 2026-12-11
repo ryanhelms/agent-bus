@@ -13,6 +13,7 @@ import (
 
 	"github.com/ryanhelms/agent-bus/internal/authority"
 	"github.com/ryanhelms/agent-bus/internal/bus"
+	"github.com/ryanhelms/agent-bus/internal/config"
 	buserr "github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/extensions"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
@@ -520,7 +521,7 @@ func resolveNatsConfigFromContext(ctx context.Context, rt *Runtime, flags Parsed
 
 func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) error {
 	if len(rest) == 0 {
-		return buserr.New("usage", "usage: agent-bus nats <serve|provision|provision-mailbox> ...")
+		return buserr.New("usage", "usage: agent-bus nats <serve|provision|provision-mailbox|grants> ...")
 	}
 	sub := rest[0]
 	args := rest[1:]
@@ -621,6 +622,55 @@ func cmdNats(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags)
 			return err
 		}
 		rt.print(flags, b, fmt.Sprintf("provisioned mailbox buckets %s, %s", b.Mailbox, b.Records))
+		return nil
+
+	case "grants":
+		role := flags.Str("role")
+		if role == "" && len(args) > 0 {
+			role = args[0]
+		}
+		if role == "" {
+			return buserr.New("usage", "usage: agent-bus nats grants --role <agent|authority|extension|mailbox|directory|reactions|supervisor> [--namespace NS] [--agent AGENT] [--inbox-prefix PREFIX] [--bucket B] [--bridge] [--write=false] [--json]")
+		}
+		runEnv := copyEnv(rt.Env)
+		if cfgFlag := flags.Str("config"); cfgFlag != "" {
+			runEnv["AGENT_BUS_CONFIG"] = cfgFlag
+		}
+		cfg, _ := config.LoadConfig(config.LoadOptions{
+			CWD:     rt.CWD,
+			Env:     runEnv,
+			Profile: flags.Str("profile"),
+			Scope:   flags.Str("scope"),
+			Home:    runEnv["HOME"],
+		})
+		var writePtr *bool
+		if flags.Has("write") {
+			w := flags.Bool("write")
+			writePtr = &w
+		}
+		res, err := bus.ComputeNatsGrants(ctx, cfg, bus.NatsGrantsOptions{
+			Role:        role,
+			Namespace:   flags.Str("namespace"),
+			Agent:       flags.Str("agent"),
+			InboxPrefix: flags.Str("inbox-prefix"),
+			Bucket:      flags.Str("bucket"),
+			Bridge:      flags.Bool("bridge"),
+			Write:       writePtr,
+			ResolveAgentFn: func(rCtx context.Context) string {
+				if bc, bErr := rt.openBus(rCtx, flags, true, false, false); bErr == nil && bc != nil {
+					ep := bc.Endpoint
+					_ = bc.Close()
+					return ep
+				}
+				return ""
+			},
+		})
+		if err != nil {
+			return err
+		}
+		perms, _ := res["permissions"].(natsutil.PermissionSet)
+		human := fmt.Sprintf("role=%s namespace=%s publish=%d subscribe=%d", res["role"], res["namespace"], len(perms.Publish.Allow), len(perms.Subscribe.Allow))
+		rt.print(flags, res, human)
 		return nil
 
 	case "serve":

@@ -35,7 +35,7 @@ Protocol, Enrollment & Backbone:
   protocol switch [--wire protobuf-v2|json-v1]
   enroll <key|request|pending|approve|accept|revoke|auto-status|auto|auto-release|auto-rule-template|exec>
   extension <list|status|health|install|installed|upgrade|uninstall|enable|disable|config|supervisor|restart|unquarantine|logs|pause|resume|dlq|run>
-  nats <serve|provision|provision-mailbox>
+  nats <serve|provision|provision-mailbox|grants>
 
 Operations & Runtime:
   mcp | setup | init | doctor | config explain | status | pause | resume | compact

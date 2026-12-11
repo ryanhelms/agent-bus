@@ -5,8 +5,8 @@ description: Run Agent Bus on embedded or shared TLS NATS JetStream with scoped 
 status: stable
 tags: [nats, jetstream, backbone, grants, extensions, v2.3]
 generated:
-  by: antigravity/2.3.0
-  at: "2026-12-10T22:35:00Z"
+  by: antigravity/2.7.0
+  at: "2026-12-11T07:00:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
@@ -94,8 +94,10 @@ Use separate broker identities for the messaging authority and each agent. For t
 | **Identity directory** | `$JS.API.STREAM.INFO.KV_<bucket>`, `$JS.API.STREAM.MSG.GET.KV_<bucket>`, `$JS.API.DIRECT.GET.KV_<bucket>.>`, plus `$KV.<bucket>.>` when write-enabled | `<own-inbox-prefix>.>` |
 | **Extension (`tap`)** | `$JS.API.STREAM.INFO.ABUS_bus`, `$JS.API.STREAM.MSG.GET.ABUS_bus` | `_INBOX.extension.>`, `bus.events` |
 | **Extension (`bridge`)** | Tap grants + messaging RPC + identity directory + protocol reader grants | Tap grants + messaging reply/wake + `$KV.<proto-bucket>.versions.*` |
+| **Reactions (`ABREACT_<ns>`)** | `$JS.API.STREAM.INFO.KV_ABREACT_<ns>`, `$JS.API.STREAM.MSG.GET.KV_ABREACT_<ns>`, `$JS.API.DIRECT.GET.KV_ABREACT_<ns>.>`, plus `$KV.ABREACT_<ns>.>` when write-enabled | `<own-inbox-prefix>.>`, `$KV.ABREACT_<ns>.>` |
+| **Extension Supervisor (`ABEXT_*`)** | `ABUS_<ns>` read + 5 `ABEXT_*` KV buckets (`REGISTRY`, `STATE`, `LEASES`, `CHECKPOINT`, `DLQ`) + `OBJ_ABEXT_BLOBS_<ns>` Object Store + `<ns>.ext.ctrl.*.*` (plus `$KV.*`, `$O.*`, and `_INBOX.>` when write-enabled) | `<own-inbox-prefix>.>`, `<ns>.events`, `$KV.ABEXT_REGISTRY_<ns>.>`, plus `<ns>.ext.ctrl.*.*` when write-enabled |
 
-`internal/natsutil/grants.go` (parity-tested with `lib/nats-grants.mjs`) generates these exact allowlists, and the **`nats_grants`** MCP tool computes them on demand for `role: "agent" | "authority" | "extension" | "mailbox" | "directory"`.
+`internal/natsutil/grants.go` (parity-tested with `lib/nats-grants.mjs`) generates these exact allowlists, and both **`agent-bus nats grants`** and the **`nats_grants`** MCP tool compute them on demand for `role: "agent" | "authority" | "extension" | "mailbox" | "directory" | "reactions" | "supervisor"`.
 
 Operational caveats verified against real brokers:
 
