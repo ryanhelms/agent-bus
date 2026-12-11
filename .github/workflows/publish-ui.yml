@@ -1,0 +1,93 @@
+name: publish-ui
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "ui/**"
+      - ".github/workflows/publish-ui.yml"
+  workflow_dispatch:
+    inputs:
+      agent_bus_tag:
+        description: "Base ghcr.io/ryanhelms/agent-bus tag to bundle (default: latest)"
+        required: false
+        default: "latest"
+        type: string
+      ui_tag:
+        description: "Optional version tag to also apply to agent-bus-ui (e.g. v2.7.0)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-ui-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Verify UI typecheck and tests
+        working-directory: ui
+        run: npm ci && npm run typecheck && npm test
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        name: Resolve base agent-bus digest and output tags
+        env:
+          BASE_TAG: ${{ inputs.agent_bus_tag || 'latest' }}
+          EXTRA_UI_TAG: ${{ inputs.ui_tag || '' }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          BASE_IMAGE="ghcr.io/${OWNER}/agent-bus:${BASE_TAG}"
+          DIGEST="$(docker buildx imagetools inspect "${BASE_IMAGE}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to resolve OCI digest for ${BASE_IMAGE}"
+            exit 1
+          fi
+          SHORT_SHA="${GITHUB_SHA::12}"
+          TAGS="ghcr.io/${OWNER}/agent-bus-ui:latest"$'\n'"ghcr.io/${OWNER}/agent-bus-ui:sha-${SHORT_SHA}"
+          if [[ -n "${EXTRA_UI_TAG}" ]]; then
+            TAGS+=$'\n'"ghcr.io/${OWNER}/agent-bus-ui:${EXTRA_UI_TAG}"
+          fi
+          echo "bus_ref=${BASE_IMAGE}@${DIGEST}" >> "${GITHUB_OUTPUT}"
+          echo "version=${EXTRA_UI_TAG:-${BASE_TAG}}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "tags<<EOF"
+            echo "${TAGS}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Bundling ${BASE_IMAGE}@${DIGEST}"
+      - name: Build and push multi-arch agent-bus-ui image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./ui
+          file: ./ui/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            AGENT_BUS_IMAGE=${{ steps.meta.outputs.bus_ref }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=Portable Agent Bus Web UI
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
