@@ -4,11 +4,18 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ryanhelms/agent-bus/internal/adapters"
+	"github.com/ryanhelms/agent-bus/internal/crypto"
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	"github.com/ryanhelms/agent-bus/internal/markers"
+)
+
+const (
+	receiptMaxPerCall = 5
+	receiptMaxAge     = 10 * time.Minute
 )
 
 // TimeoutItem summarizes an expired unanswered question (`needs: "answer"`).
@@ -53,37 +60,92 @@ func (nc *NotificationCoordinator) isHeldByQuietHours(item InboxItem) bool {
 	return !WithinHours(rawHours, nc.router.Now())
 }
 
-// SendReceipts sends automatic ACK receipts for received messages carrying `receipt_markers` (e.g. QUESTION, HV-REQUEST).
+// SendReceipts sends automatic ACK receipts for received messages carrying `receipt_markers`
+// (e.g. QUESTION, HV-REQUEST) or verified `kind == "person"` operator messages, matching Node v1.4.0.
 func (nc *NotificationCoordinator) SendReceipts(ctx context.Context, items []InboxItem) (map[string]any, error) {
 	receiptMarkers := strSlice(nc.router.RawConfig["receipt_markers"])
 	if len(receiptMarkers) == 0 {
 		receiptMarkers = markers.DefaultReceiptMarkers
 	}
+	now := nc.router.Now()
 	sent := []string{}
+	failed := []map[string]any{}
+
 	for _, it := range items {
+		if len(sent)+len(failed) >= receiptMaxPerCall {
+			break
+		}
 		e := it.Envelope
-		if e == nil || !slices.Contains(receiptMarkers, e.Marker) || e.From == nc.router.Self {
+		if e == nil || e.From == nc.router.Self || e.Marker == "ACK" || it.Handled || it.Held {
 			continue
 		}
-		claimed, _ := nc.router.State.MarkReceipted(ctx, nc.router.Self, e.ID)
-		if !claimed {
+		if strings.HasPrefix(e.Marker, "ENROLL") || markers.Contains(markers.EnrollMarkers, e.Marker) || markers.Contains(markers.NeverRecordMarkers, e.Marker) {
 			continue
 		}
+		if !(it.Kind == "person" || slices.Contains(receiptMarkers, e.Marker)) {
+			continue
+		}
+		var line *envelope.ParsedMachineLine
+		if it.Kind != "person" {
+			line = envelope.ParseLine(e.Body)
+			if line != nil && line.Extra["turn"] == "none" {
+				continue
+			}
+		}
+		if sentAt, err := time.Parse(time.RFC3339Nano, e.TS); err == nil && now.Sub(sentAt) > receiptMaxAge {
+			continue
+		}
+		if already, _ := nc.router.State.IsReceipted(ctx, nc.router.Self, e.ID); already {
+			continue
+		}
+
+		brief := strings.Join(strings.Fields(e.Subject), " ")
+		if len(brief) > 100 {
+			brief = brief[:100]
+		}
+		body := fmt.Sprintf("Receipt only, from the watcher: %s has this message and will reply in this thread. No model has read it yet.", nc.router.Self)
+		if line != nil {
+			prefix := envelope.FormatLine(nc.router.Self, "ACK", envelope.MachineLineFields{
+				Key:   line.Key,
+				PR:    line.PR,
+				State: "queued",
+			})
+			body = prefix + "\n\n" + body
+		}
+		subID := "receipt-" + crypto.SHA256Hex([]byte(e.ID))
 		res, err := nc.router.Send(ctx, SendRequest{
-			To:      e.From,
-			Room:    e.Room,
-			Thread:  e.Thread,
-			Marker:  "ACK",
-			Subject: "Receipt: " + e.Subject,
-			Body:    fmt.Sprintf("Received %s (%s)", e.Marker, e.Subject),
-			ReplyTo: &e.ID,
-			Needs:   "none",
+			To:           e.From,
+			Room:         e.Room,
+			Thread:       e.Thread,
+			Marker:       "ACK",
+			Subject:      fmt.Sprintf("received %s: %s", e.Marker, brief),
+			Body:         body,
+			ReplyTo:      &e.ID,
+			Needs:        "none",
+			SubmissionID: subID,
 		})
-		if err == nil && res != nil && res.Envelope != nil {
-			sent = append(sent, res.Envelope.ID)
+		if err != nil || res == nil || len(res.Failed) > 0 {
+			errMsg := "send_failed"
+			if err != nil {
+				errMsg = err.Error()
+			} else if res != nil && len(res.Failed) > 0 {
+				errMsg = res.Failed[0].Error
+			}
+			failed = append(failed, map[string]any{"id": e.ID, "error": errMsg})
+			continue
 		}
+		_, _ = nc.router.State.MarkReceipted(ctx, nc.router.Self, e.ID)
+		sent = append(sent, e.ID)
+		nc.router.emit("message.receipt_sent", "router", map[string]any{
+			"id":      e.ID,
+			"to":      e.From,
+			"adapter": it.Adapter,
+			"marker":  e.Marker,
+			"thread":  e.Thread,
+			"room":    e.Room,
+		})
 	}
-	return map[string]any{"sent": sent}, nil
+	return map[string]any{"sent": sent, "failed": failed}, nil
 }
 
 // NextAnnouncements emits unread/released notifications atomically under ClaimAnnouncements lock.
@@ -123,7 +185,7 @@ func (nc *NotificationCoordinator) Timeouts(ctx context.Context, post bool) (*Ti
 	sentByMe := map[string]*envelope.Envelope{}
 	repliedIDs := map[string]struct{}{}
 
-	for _, adName := range nc.router.Routes {
+	for _, adName := range nc.router.effectiveRoutes() {
 		ad := nc.router.Adapters[adName]
 		if ad == nil {
 			continue
@@ -139,7 +201,11 @@ func (nc *NotificationCoordinator) Timeouts(ctx context.Context, post bool) (*Ti
 		inHist, err := ad.History(ctx, adapters.HistoryFilter{Address: nc.router.Self, Box: "inbox"})
 		if err == nil {
 			for _, m := range inHist {
-				if m.Envelope != nil && m.Envelope.ReplyTo != nil && m.Envelope.Marker != "ACK" {
+				if m.Envelope != nil &&
+					m.Envelope.ReplyTo != nil &&
+					m.Envelope.From != nc.router.Self &&
+					m.Envelope.Marker != "ACK" &&
+					m.Envelope.Marker != "TIMEOUT" {
 					repliedIDs[*m.Envelope.ReplyTo] = struct{}{}
 				}
 			}
@@ -176,18 +242,22 @@ func (nc *NotificationCoordinator) Timeouts(ctx context.Context, post bool) (*Ti
 			if minutes < 1 {
 				minutes = int(*e.TTL / 60)
 			}
-			_, sendErr := nc.router.Send(ctx, SendRequest{
-				To:      e.To,
-				Room:    e.Room,
-				Thread:  e.Thread,
-				Marker:  "TIMEOUT",
-				Subject: "No answer: " + e.Subject,
-				Body:    fmt.Sprintf("No answer after %dm for %s (%s)", minutes, e.Marker, e.Subject),
-				ReplyTo: &e.ID,
-				Needs:   "none",
+			subID := "timeout-" + crypto.SHA256Hex([]byte(e.ID))
+			res, sendErr := nc.router.Send(ctx, SendRequest{
+				To:           e.To,
+				Room:         e.Room,
+				Thread:       e.Thread,
+				Marker:       "TIMEOUT",
+				Subject:      "No answer: " + e.Subject,
+				Body:         fmt.Sprintf("No answer after %dm for %s (%s)", minutes, e.Marker, e.Subject),
+				ReplyTo:      &e.ID,
+				Needs:        "none",
+				SubmissionID: subID,
 			})
 			if sendErr != nil {
 				item.Error = sendErr.Error()
+			} else if res != nil && len(res.Failed) > 0 {
+				item.Error = res.Failed[0].Error
 			} else {
 				_, _ = nc.router.State.MarkTimedOut(ctx, nc.router.Self, id)
 				item.Posted = true

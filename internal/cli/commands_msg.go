@@ -407,6 +407,7 @@ func cmdWait(ctx context.Context, rt *Runtime, flags ParsedFlags) (int, error) {
 			DryRun:         true,
 		},
 		Once:     true,
+		Claim:    flags.Bool("auto-receipt"),
 		Deadline: deadline,
 		Interval: 150 * time.Millisecond,
 		OnBatch: func(items []router.InboxItem) {
