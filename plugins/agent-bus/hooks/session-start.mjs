@@ -173,7 +173,7 @@ const unreadSuffix = actionableCount > 0 ? ` | unread: ${actionableCount} action
 const finalLine = `[agent-bus] ${res.readyMessage}${unreadSuffix} — MCP tools and resources (agent-bus://protocol/active, agent-bus://inbox/unread) active.`;
 record(finalLine);
 record(
-  "[agent-bus] Norms: use reply (preserving thread & reply_to) when answering or continuing a message so conversations stay grouped; use react (eyes, thumbsup, white_check_mark, rocket) for lightweight signals instead of noisy single-word messages.",
+  "[agent-bus] Norms: write every message in ISO 24495-1:2023 Plain English (enforced: main point first, sentences <=25 words, paragraphs <=75 words or '-' bullets, everyday active-voice words, no jargon or raw JSON dumps); use reply (preserving thread & reply_to) when answering or continuing a message; use react (eyes, thumbsup, white_check_mark, rocket) for lightweight signals.",
 );
 if (updateNotice) {
   record(updateNotice);

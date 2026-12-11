@@ -25,7 +25,9 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/errors"
 	agentbusv2 "github.com/ryanhelms/agent-bus/internal/gen/agentbus/v2"
 	"github.com/ryanhelms/agent-bus/internal/identity"
+	"github.com/ryanhelms/agent-bus/internal/markers"
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
+	"github.com/ryanhelms/agent-bus/internal/plainenglish"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/secrets"
 	"github.com/ryanhelms/agent-bus/internal/wire"
@@ -44,6 +46,7 @@ type Options struct {
 	ProtocolRuntime *protocol.Runtime
 	WireCodec       string
 	MaxPayloadBytes int
+	PlainLanguage   *plainenglish.Policy
 	OnReady         func()
 }
 
@@ -69,6 +72,7 @@ type Authority struct {
 	dir       identity.Directory
 	registry  map[string]any
 	protoRT   *protocol.Runtime
+	plainLang plainenglish.Policy
 	nonces    map[string]int64
 
 	publishMu   sync.Mutex
@@ -108,17 +112,22 @@ func New(js *natsutil.JSClient, opts Options) (*Authority, error) {
 	for _, a := range opts.Admins {
 		admins[a] = struct{}{}
 	}
+	plPolicy := plainenglish.DefaultPolicy()
+	if opts.PlainLanguage != nil {
+		plPolicy = *opts.PlainLanguage
+	}
 	return &Authority{
-		opts:     opts,
-		paths:    paths,
-		js:       js,
-		curve:    curveKP,
-		curvePub: curvePub,
-		admins:   admins,
-		dir:      opts.Directory,
-		registry: opts.Registry,
-		protoRT:  opts.ProtocolRuntime,
-		nonces:   make(map[string]int64),
+		opts:      opts,
+		paths:     paths,
+		js:        js,
+		curve:     curveKP,
+		curvePub:  curvePub,
+		admins:    admins,
+		dir:       opts.Directory,
+		registry:  opts.Registry,
+		protoRT:   opts.ProtocolRuntime,
+		plainLang: plPolicy,
+		nonces:    make(map[string]int64),
 		inboxes:  make(map[string][]storedRow),
 		outboxes: make(map[string][]storedRow),
 		seenIDs:  make(map[string]struct{}),
@@ -1275,6 +1284,17 @@ func (a *Authority) execSend(ctx context.Context, actor string, env envelope.Env
 	}
 	if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body}); len(hits) > 0 {
 		return adapters.SendReceipt{}, 0, "", errors.New("secret_detected", "message blocked: secret pattern "+hits[0].Rule)
+	}
+	if a.plainLang.Mode == plainenglish.ModeEnforce {
+		isOperator := false
+		if a.dir != nil && env.SessionAuth != nil && env.SessionAuth.ID != "" {
+			isOperator = identity.IsOperatorSession(ctx, a.dir, env.SessionAuth.ID)
+		}
+		if plainenglish.ShouldEnforce(env.Marker, system, markers.IsEnroll(env.Marker), isOperator) {
+			if plRes := plainenglish.Check(env.Subject, env.Body, a.plainLang); !plRes.OK {
+				return adapters.SendReceipt{}, 0, "", errors.New("plain_language_violation", plRes.FormatError())
+			}
+		}
 	}
 	if a.protoRT != nil {
 		if _, err := a.protoRT.Accept(ctx, &env); err != nil {

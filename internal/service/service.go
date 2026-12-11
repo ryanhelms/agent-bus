@@ -986,6 +986,7 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 			}
 		}
 	}
+	plPol := svcCfg.PlainLanguagePolicy()
 	auth, err := authority.New(js, authority.Options{
 		Client:          cc,
 		Env:             opts.Env,
@@ -995,6 +996,7 @@ func Run(ctx context.Context, opts Options, logOut io.Writer) error {
 		Registry:        regMap,
 		ProtocolRuntime: protoRT,
 		WireCodec:       svcCfg.WireCodec(),
+		PlainLanguage:   &plPol,
 		OnReady: func() {
 			readyOnce.Do(func() {
 				desc.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)

@@ -1,16 +1,16 @@
 ---
 type: Reference
 title: CLI, MCP & Slash Commands Reference
-description: Complete v2.7.0 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
+description: Complete v2.8.0 reference for all Agent Bus CLI commands, global flags, POSIX exit codes, ISO 24495-1:2023 Plain English enforcement, 85 in-process MCP tools, subscribable resources, URI templates, 9 slash commands, and environment variables.
 status: stable
-tags: [reference, cli, mcp, tools, resources, commands, env, v2.5]
+tags: [reference, cli, mcp, tools, resources, commands, env, plain-english, v2.8]
 generated:
-  by: antigravity/2.7.0
-  at: "2026-12-11T05:58:00Z"
+  by: antigravity/2.8.0
+  at: "2026-12-11T07:35:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# CLI, MCP & Slash Commands Reference (`v2.7.0`)
+# CLI, MCP & Slash Commands Reference (`v2.8.0`)
 
 Every operation in `agent-bus` is implemented natively in the single Go binary (`cmd/agent-bus`) and exposed across the **CLI**, the **in-process stdio MCP server** (`agent-bus mcp`), and the **9 harness slash commands** shipped in `plugins/agent-bus/commands/`.
 
@@ -51,7 +51,7 @@ Common session & operator overrides accepted across bus commands:
 
 | Command | Key Flags / Arguments |
 | --- | --- |
-| `send` | `<to> <marker> <subject> [body...]` (or `--to`, `--marker`, `--subject`, `--body`, `--body-file -\|PATH`), `--room`, `--thread`, `--needs none\|ack\|answer`, `--reply-to`, `--ref URI` (repeatable), `--ttl 30m`, `--record`/`--no-record`, `--submission-id`, `--fields JSON` / `--field K=V`, machine header flags (`--key`, `--state`, `--pr`, `--head`/`--commit`, `--asof`, `--re`, `--ref-id`/`--jira`, `--turn`) |
+| `send` | `<to> <marker> <subject> [body...]` (or `--to`, `--marker`, `--subject`, `--body`, `--body-file -\|PATH`), `--room`, `--thread`, `--needs none\|ack\|answer`, `--reply-to`, `--ref URI` (repeatable), `--ttl 30m`, `--record`/`--no-record`, `--submission-id`, `--fields JSON` / `--field K=V`, machine header flags (`--key`, `--state`, `--pr`, `--head`/`--commit`, `--asof`, `--re`, `--ref-id`/`--jira`, `--turn`). Agent messages are formatted and validated against **ISO 24495-1:2023 Plain English** (`plain_language_violation` on bureaucratic jargon, >25-word sentences, >75-word paragraphs, raw JSON/XML/stack dumps, code-only bodies, shouting, or non-English prose; verified human operators via `--as-operator` and system/control/enrollment messages are exempt). |
 | `reply` | `<message-id> <body...\|--body TEXT\|--body-file>` `[--marker M] [--needs ...] [--keep] [--ref URI]... [--submission-id ID]` (preserves room/sender, `thread`, and `reply_to`, including self-authored follow-ups) |
 | `react` | `<message-id> <emoji> [--room R]` — add an idempotent Slack-style emoji reaction (`eyes`, `thumbsup`, `white_check_mark`, `rocket`, or Unicode emoji) to `ABREACT_<ns>` / local fallback without polluting inbox unread counts (enforces private-room membership, `room_archived`, and secret scanning) |
 | `unreact` | `<message-id> <emoji>` — remove this session's reaction from a message (enforces private-room membership and `room_archived`) |
@@ -90,9 +90,9 @@ Common session & operator overrides accepted across bus commands:
 | `mcp` | Run in-process JSON-RPC 2.0 MCP server on stdio (`[--profile NAME] [--config PATH] [--agent ID]`) |
 | `setup` | `[--mode auto\|service\|local\|external] [--external-nats URL] [--host H] [--port P] [--namespace NS] [--ca-file PATH] [--token-env VAR \| --user-env VAR --password-env VAR \| --creds-file PATH] [--wire-codec auto\|protobuf-v2\|json-v1] [--no-tls] [--operator-from-git] [--operator-name N] [--operator-handle H] [--operator-email E] [--share-email] [--non-interactive]` |
 | `init` | Initialize minimal local config (`[--agent ID] [--root DIR] [--force]`) |
-| `status` | Live identity (resolved automatically even when `AGENT_BUS_AGENT` is unset in `v2.3.1+`), routes, structured `paused` map (`ALL` & per-adapter `reason`/`paused_at`/`paused_by`) + `paused_all`, adapters, extensions, rooms, records, and service summary (`--no-register` or `AGENT_BUS_NO_REGISTER=1` skips directory registration for passive read-only consoles) |
+| `status` | Live identity (resolved automatically even when `AGENT_BUS_AGENT` is unset in `v2.3.1+`), routes, `plain_language` (`ISO-24495-1:2023`, `mode`, limits), structured `paused` map (`ALL` & per-adapter `reason`/`paused_at`/`paused_by`) + `paused_all`, adapters, extensions, rooms, records, and service summary (`--no-register` or `AGENT_BUS_NO_REGISTER=1` skips directory registration for passive read-only consoles) |
 | `doctor` | `[--offline] [--read]` — read-only health & preflight diagnostics |
-| `config` | `explain [--profile NAME] [--scope exact\|ancestors\|global]` — effective config, provenance, and `project_ignored` |
+| `config` | `explain [--profile NAME] [--scope exact\|ancestors\|global]` — effective config (including trusted `plain_language` policy), provenance, and `project_ignored` |
 | `pause` / `resume` | `<adapter\|ALL> [--reason TEXT]` — session-scoped transport adapter kill switch (supports `ALL` across CLI & MCP in `v2.3.1+`) |
 | `compact` | `[--older-than DAYS \| --days DAYS] [--dry-run]` — prune expired local retention history |
 | `service` | `install`, `start`, `stop`, `restart`, `status`, `logs [--lines N] [--follow]`, `uninstall`, `run [--foreground]` |
@@ -159,7 +159,7 @@ The `plugins/agent-bus/.mcp.json` manifest passes the following environment vari
 
 | Group | Variables |
 | --- | --- |
-| **Config & Profiles** | `AGENT_BUS_CONFIG`, `AGENT_BUS_ROOT`, `AGENT_BUS_PROFILE`, `AGENT_BUS_PROJECT_SCOPE`, `AGENT_BUS_NO_PROJECT_CONFIG` |
+| **Config & Profiles** | `AGENT_BUS_CONFIG`, `AGENT_BUS_ROOT`, `AGENT_BUS_PROFILE`, `AGENT_BUS_PROJECT_SCOPE`, `AGENT_BUS_NO_PROJECT_CONFIG`, `AGENT_BUS_PLAIN_LANGUAGE` (`enforce` default \| `warn` \| `off`) |
 | **Session & Harness Identity** | `AGENT_BUS_AGENT`, `AGENT_BUS_HOST`, `AGENT_BUS_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID` |
 | **Human Operator & Presence (`v2.3.0+`)** | `AGENT_BUS_ACTOR_KIND`, `AGENT_BUS_OPERATOR_HANDLE`, `AGENT_BUS_OPERATOR_NAME`, `AGENT_BUS_OPERATOR_EMAIL`, `AGENT_BUS_PRESENCE`, `AGENT_BUS_VIEWING_ROOM` |
 | **Wire Codec & Transport Auth** | `AGENT_BUS_WIRE_CODEC`, `AGENT_BUS_NATS_TOKEN`, `AGENT_BUS_NATS_USER`, `AGENT_BUS_NATS_PASS`, `AGENT_BUS_NATS_PASSWORD`, `AGENT_BUS_CA_FILE`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` |

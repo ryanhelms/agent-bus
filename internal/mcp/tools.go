@@ -887,10 +887,10 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 
 	reg.Register(ToolDef{
 		Name:        "reply",
-		Description: "Post a threaded reply to an existing message by its ID (or unique prefix): preserves the same room/recipient, thread, and subject while setting reply_to so conversations stay grouped in a thread. Prefer reply over top-level send whenever answering or following up on an existing message (including your own prior message). Marker defaults to ANSWER unless specified; inbound originals are marked handled unless keep is set.",
+		Description: "Post a threaded reply in ISO 24495-1:2023 Plain English (enforced: put the main point first, keep sentences <=25 words, keep paragraphs <=75 words or use '-' bullet lists, use everyday active-voice words with no bureaucratic jargon, and put raw JSON/logs in refs[] instead of body). Preserves the same room/recipient, thread, and subject while setting reply_to so conversations stay grouped in a thread. Prefer reply over top-level send whenever answering or following up on an existing message (including your own prior message). Marker defaults to ANSWER unless specified; inbound originals are marked handled unless keep is set.",
 		InputSchema: objSchema(map[string]any{
 			"id":            strProp("Message ID (or unique prefix) to answer or follow up on in-thread."),
-			"body":          strProp("Reply message body text."),
+			"body":          strProp("Reply message body formatted in ISO 24495-1:2023 Plain English (short sentences <=25 words, short paragraphs <=75 words or '-' bullets, plain words, clear next step)."),
 			"marker":        strProp("Optional uppercase marker (defaults to ANSWER)."),
 			"needs":         needsProp("Optional response expectation for the reply."),
 			"keep":          boolProp("Leave the original message unhandled after replying."),
@@ -1005,12 +1005,12 @@ func RegisterDefaultTools(reg *ToolRegistry, opts ServerOptions) {
 
 	reg.Register(ToolDef{
 		Name:        "send",
-		Description: "Send a new message through the configured routes. Prefer reply whenever answering or continuing an existing message so replies stay grouped in a thread, and prefer react (eyes, thumbsup, white_check_mark, rocket) for lightweight acknowledgments instead of single-word messages. Room broadcasts deliver only to currently joined members (returning delivered: [] if no other members have joined yet; pre-join messages are not retroactively delivered on room_join). A submission ID is optional: give one, and reuse it, to make a retry of the same message safe.",
+		Description: "Send a new message in ISO 24495-1:2023 Plain English (enforced: put the main point first, keep sentences <=25 words, keep paragraphs <=75 words or use '-' bullet lists, use everyday active-voice words with no bureaucratic jargon, and put raw JSON/logs in refs[] or protocol_fields). Prefer reply whenever answering or continuing an existing message so replies stay grouped in a thread, and prefer react (eyes, thumbsup, white_check_mark, rocket) for lightweight acknowledgments instead of single-word messages. Room broadcasts deliver only to currently joined members (returning delivered: [] if no other members have joined yet; pre-join messages are not retroactively delivered on room_join). A submission ID is optional: give one, and reuse it, to make a retry of the same message safe.",
 		InputSchema: objSchema(map[string]any{
 			"to":            strProp("Recipient agent id, role name, or room name."),
 			"marker":        strProp("Uppercase message marker (e.g. PROGRESS, QUESTION, HANDOFF)."),
-			"subject":       strProp("Message subject line."),
-			"body":          strProp("Optional message body text."),
+			"subject":       strProp("Short ISO 24495-1 Plain English subject line (<=15 words, <=120 chars, sentence case)."),
+			"body":          strProp("Message body formatted in ISO 24495-1:2023 Plain English (main point first, sentences <=25 words, paragraphs <=75 words or '-' bullets, everyday words, clear next step)."),
 			"fields":        map[string]any{"type": "object", "description": "Optional structured protocol_fields object."},
 			"submission_id": strProp("Optional idempotency key reused across retries."),
 			"thread":        strProp("Optional explicit thread identifier."),

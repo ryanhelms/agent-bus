@@ -19,6 +19,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/envelope"
 	"github.com/ryanhelms/agent-bus/internal/errors"
 	"github.com/ryanhelms/agent-bus/internal/markers"
+	"github.com/ryanhelms/agent-bus/internal/plainenglish"
 )
 
 const ProjectFile = ".agent-bus.json"
@@ -75,6 +76,14 @@ func BuiltinDefaults() map[string]any {
 		},
 		"routes":     []any{"local"},
 		"wire_codec": "auto",
+		"plain_language": map[string]any{
+			"standard":            plainenglish.Standard,
+			"mode":                plainenglish.ModeEnforce,
+			"max_sentence_words":  float64(plainenglish.DefaultMaxSentenceWords),
+			"max_paragraph_words": float64(plainenglish.DefaultMaxParagraphWords),
+			"max_subject_words":   float64(plainenglish.DefaultMaxSubjectWords),
+			"max_subject_chars":   float64(plainenglish.DefaultMaxSubjectChars),
+		},
 		"adapters": map[string]any{
 			"local": map[string]any{"type": "local"},
 		},
@@ -358,6 +367,15 @@ func LoadConfig(opts LoadOptions) (*Config, error) {
 	if wc := strings.TrimSpace(env["AGENT_BUS_WIRE_CODEC"]); wc != "" {
 		raw["wire_codec"] = strings.ToLower(wc)
 		prov["wire_codec"] = "AGENT_BUS_WIRE_CODEC"
+	}
+	if plMode := strings.TrimSpace(env["AGENT_BUS_PLAIN_LANGUAGE"]); plMode != "" {
+		plMap, _ := raw["plain_language"].(map[string]any)
+		if plMap == nil {
+			plMap = plainenglish.DefaultPolicy().ToMap()
+		}
+		plMap["mode"] = strings.ToLower(plMode)
+		raw["plain_language"] = plMap
+		prov["plain_language.mode"] = "AGENT_BUS_PLAIN_LANGUAGE"
 	}
 
 	// Fill dynamic fallback paths if unset.
@@ -643,6 +661,21 @@ func ValidateConfig(raw map[string]any) error {
 			return err
 		}
 	}
+	if plRaw, exists := raw["plain_language"]; exists && plRaw != nil {
+		plMap, ok := plRaw.(map[string]any)
+		if !ok {
+			return errors.New("bad_config", "plain_language must be an object")
+		}
+		if modeRaw, hasMode := plMap["mode"]; hasMode && modeRaw != nil {
+			modeStr, okStr := modeRaw.(string)
+			if !okStr {
+				return errors.New("bad_config", "plain_language.mode must be a string (enforce, warn, or off)")
+			}
+			if _, err := plainenglish.NormalizeMode(modeStr); err != nil {
+				return err
+			}
+		}
+	}
 
 	if upd, ok := raw["update"].(map[string]any); ok {
 		pol, _ := upd["policy"].(string)
@@ -688,6 +721,15 @@ func (c *Config) OperatorMap() map[string]any {
 		return nil
 	}
 	return m
+}
+
+// PlainLanguagePolicy returns the effective trusted ISO 24495-1:2023 plain-language policy.
+func (c *Config) PlainLanguagePolicy() plainenglish.Policy {
+	if c == nil || c.Raw == nil {
+		return plainenglish.DefaultPolicy()
+	}
+	m, _ := c.Raw["plain_language"].(map[string]any)
+	return plainenglish.PolicyFromMap(m)
 }
 
 // TargetUserConfigPath returns the trusted user config file path (or named profile path).
