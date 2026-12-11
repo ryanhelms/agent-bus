@@ -1103,3 +1103,299 @@ func TestSendReceiptsAndTimeoutsParity(t *testing.T) {
 		t.Fatalf("expected timeout to remain posted=true sent_now=false despite self TIMEOUT echo, got %+v", t2.Timeouts)
 	}
 }
+
+func TestQuietHoursRoomPrincipalAndNotices(t *testing.T) {
+	ctx := context.Background()
+	hub := adapters.NewFakeHub()
+	// Monday 22:00 EST (2026-12-08T03:00:00Z) — outside Alice's 09:00-17:00 America/New_York window.
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	nowMS := func() int64 { return now.UnixMilli() }
+
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	dir := identity.NewFileDirectory(filepath.Join(base, "dir"))
+
+	aliceHours := map[string]any{
+		"tz":    "America/New_York",
+		"days":  []any{1, 2, 3, 4, 5},
+		"start": "09:00",
+		"end":   "17:00",
+	}
+	rawCfg := map[string]any{
+		"rooms": map[string]any{"create_by": "*", "max_open": 10, "private_by_default": false},
+		"registry": map[string]any{
+			"agents": map[string]any{
+				"alice": map[string]any{"may_send": "*", "hours": aliceHours},
+				"bob":   map[string]any{"may_send": "*"},
+			},
+			"roles": map[string]any{"lead": "alice"},
+		},
+	}
+
+	sessAlice, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "alice"), CWD: work, Host: "claude", Session: "a1",
+		Principal: "alice", Registry: rawCfg["registry"].(map[string]any), Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessBob, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "bob"), CWD: work, Host: "codex", Session: "b1",
+		Principal: "bob", Registry: rawCfg["registry"].(map[string]any), Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sessAlice.Refresh(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessBob.Refresh(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	makeR := func(sess *identity.Session) *Router {
+		sub := t.TempDir()
+		ad := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: sess.Address, Hub: hub})
+		return New(Options{
+			RawConfig: rawCfg,
+			Adapters:  map[string]adapters.Adapter{"fake": ad},
+			Routes:    []string{"fake"},
+			Self:      sess.Address,
+			Identity:  sess,
+			State:     state.NewFileState(filepath.Join(sub, "state"), clock),
+			Sink:      state.NewRecordSink(filepath.Join(sub, "records"), "", clock),
+			Now:       clock,
+		})
+	}
+	alice := makeR(sessAlice)
+	bob := makeR(sessBob)
+
+	// 1. Bob sends a non-urgent DM to Alice's v2 session address during Alice's quiet hours:
+	//    must emit a quiet_notice once per local day, and Alice must see Held=true.
+	dm1, err := bob.Send(ctx, SendRequest{
+		To:      sessAlice.Address,
+		Marker:  "PROGRESS",
+		Subject: "Late status update",
+		Body:    "Non-urgent update while Alice is offline",
+	})
+	if err != nil {
+		t.Fatalf("Send dm1: %v", err)
+	}
+	if len(dm1.Notices) != 1 || !strings.Contains(dm1.Notices[0], "outside quiet hours") {
+		t.Fatalf("expected 1 quiet_notice on dm1, got %+v", dm1.Notices)
+	}
+	// Second non-urgent DM the same local day must NOT repeat the quiet_notice.
+	dm2, err := bob.Send(ctx, SendRequest{
+		To:      sessAlice.Address,
+		Marker:  "PROGRESS",
+		Subject: "Second late update",
+		Body:    "Still outside quiet hours",
+	})
+	if err != nil {
+		t.Fatalf("Send dm2: %v", err)
+	}
+	if len(dm2.Notices) != 0 {
+		t.Fatalf("expected quiet_notice deduplicated on same day, got %+v", dm2.Notices)
+	}
+
+	// 2. Room messages: create a room with Alice & Bob, post PROGRESS (must be Held=true for Alice)
+	//    and BLOCKED (urgent marker, must bypass quiet hours with Held=false!).
+	if _, err := bob.Rooms.Create(ctx, adapters.CreateRoomInput{Name: "quiet-room"}, nil); err != nil {
+		t.Fatalf("Create quiet-room: %v", err)
+	}
+	if _, err := bob.Rooms.Invite(ctx, "quiet-room", []string{sessAlice.Address}); err != nil {
+		t.Fatalf("Invite Alice to quiet-room: %v", err)
+	}
+	if _, err := alice.Rooms.Join(ctx, "quiet-room"); err != nil {
+		t.Fatalf("Alice Join quiet-room: %v", err)
+	}
+	rmName := "quiet-room"
+	roomProg, err := bob.Send(ctx, SendRequest{
+		To:      rmName,
+		Room:    &rmName,
+		Marker:  "PROGRESS",
+		Subject: "Room progress",
+		Body:    "Should be held during Alice's quiet hours",
+	})
+	if err != nil {
+		t.Fatalf("Send room PROGRESS: %v", err)
+	}
+	roomUrgent, err := bob.Send(ctx, SendRequest{
+		To:      rmName,
+		Room:    &rmName,
+		Marker:  "BLOCKED",
+		Subject: "Room urgent outage",
+		Body:    "Must bypass quiet hours immediately",
+	})
+	if err != nil {
+		t.Fatalf("Send room BLOCKED: %v", err)
+	}
+	if len(roomUrgent.Notices) != 0 {
+		t.Fatalf("urgent BLOCKED must not emit quiet_notice, got %+v", roomUrgent.Notices)
+	}
+
+	// Inspect Alice's inbox: dm1, dm2, roomProg must be Held=true; roomUrgent must be Held=false!
+	rcv, err := alice.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil {
+		t.Fatalf("Alice Receive: %v", err)
+	}
+	heldByID := map[string]bool{}
+	for _, it := range rcv.Messages {
+		heldByID[it.Envelope.ID] = it.Held
+	}
+	for _, wantHeld := range []string{dm1.Envelope.ID, dm2.Envelope.ID, roomProg.Envelope.ID} {
+		if !heldByID[wantHeld] {
+			t.Fatalf("expected message %s to have Held=true during Alice quiet hours, map=%+v", wantHeld, heldByID)
+		}
+	}
+	if held, ok := heldByID[roomUrgent.Envelope.ID]; !ok || held {
+		t.Fatalf("expected urgent room BLOCKED %s to bypass quiet hours (Held=false), ok=%v held=%v", roomUrgent.Envelope.ID, ok, held)
+	}
+
+	// NextAnnouncements must skip held messages and announce ONLY non-held (urgent/control) messages.
+	ann, err := alice.Notifications.NextAnnouncements(ctx, ReceiveFilter{Room: &rmName})
+	if err != nil {
+		t.Fatalf("NextAnnouncements: %v", err)
+	}
+	foundProg, foundUrg := false, false
+	for _, it := range ann.Messages {
+		if it.Envelope.ID == roomProg.Envelope.ID {
+			foundProg = true
+		}
+		if it.Envelope.ID == roomUrgent.Envelope.ID {
+			foundUrg = true
+		}
+	}
+	if foundProg || !foundUrg {
+		t.Fatalf("NextAnnouncements in quiet hours: foundProg=%v (want false), foundUrg=%v (want true)", foundProg, foundUrg)
+	}
+}
+
+func TestPrincipalResolutionForMaySendApproverAndRoomRoles(t *testing.T) {
+	ctx := context.Background()
+	hub := adapters.NewFakeHub()
+	now := time.Date(2026, 12, 8, 17, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	nowMS := func() int64 { return now.UnixMilli() }
+
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	dir := identity.NewFileDirectory(filepath.Join(base, "dir"))
+
+	// Bootstrap sessions first so we can bind explicit trusted identity_devices in registry.
+	sessAlice, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "alice"), CWD: work, Host: "claude", Session: "a1",
+		Principal: "alice", Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessBob, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "bob"), CWD: work, Host: "codex", Session: "b1",
+		Principal: "bob", Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Spoofed/untrusted device claiming Principal "alice" (device NOT listed in identity_devices!).
+	sessSpoof, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+		Root: filepath.Join(base, "spoof"), CWD: work, Host: "claude", Session: "s1",
+		Principal: "alice", Directory: dir, Now: nowMS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := map[string]any{
+		"agents": map[string]any{
+			"alice": map[string]any{"may_send": []any{"PROGRESS", "ACK"}, "identity_devices": []string{sessAlice.Device}},
+			"bob":   map[string]any{"may_send": "*", "identity_devices": []string{sessBob.Device}},
+		},
+		"roles":     map[string]any{"lead": "alice"},
+		"approvers": []any{"lead"},
+	}
+	rawCfg := map[string]any{
+		"rooms":    map[string]any{"create_by": []any{"lead"}, "admins": []any{"lead"}, "max_open": 10, "private_by_default": true},
+		"registry": reg,
+	}
+
+	// Re-open sessions with registry bound so OwnerOf enforces trusted identity_devices.
+	reopen := func(root, host, sess, principal string) *identity.Session {
+		s, err := identity.EnsureIdentity(ctx, identity.EnsureOptions{
+			Root: root, CWD: work, Host: host, Session: sess,
+			Principal: principal, Registry: reg, Directory: dir, Now: nowMS,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Refresh(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	sessAlice = reopen(filepath.Join(base, "alice"), "claude", "a1", "alice")
+	sessBob = reopen(filepath.Join(base, "bob"), "codex", "b1", "bob")
+	sessSpoof = reopen(filepath.Join(base, "spoof"), "claude", "s1", "alice")
+
+	makeR := func(sess *identity.Session) *Router {
+		sub := t.TempDir()
+		ad := adapters.NewFakeAdapter(adapters.FakeOptions{Agent: sess.Address, Hub: hub})
+		return New(Options{
+			RawConfig: rawCfg,
+			Adapters:  map[string]adapters.Adapter{"fake": ad},
+			Routes:    []string{"fake"},
+			Self:      sess.Address,
+			Identity:  sess,
+			State:     state.NewFileState(filepath.Join(sub, "state"), clock),
+			Sink:      state.NewRecordSink(filepath.Join(sub, "records"), "", clock),
+			Now:       clock,
+		})
+	}
+	alice := makeR(sessAlice)
+	bob := makeR(sessBob)
+	spoof := makeR(sessSpoof)
+
+	// Trusted Alice session resolves to principal "alice" (role "lead"):
+	if !alice.IsApprover() {
+		t.Fatalf("expected trusted Alice v2 session %s to be approver via role lead", sessAlice.Address)
+	}
+	if _, err := alice.Rooms.Create(ctx, adapters.CreateRoomInput{Name: "lead-room"}, nil); err != nil {
+		t.Fatalf("expected trusted Alice v2 session to create room under create_by:[lead], got %v", err)
+	}
+	if _, err := alice.Send(ctx, SendRequest{To: sessBob.Address, Marker: "PROGRESS", Subject: "ok", Body: "allowed"}); err != nil {
+		t.Fatalf("expected Alice PROGRESS allowed under principal may_send, got %v", err)
+	}
+	if _, err := alice.Send(ctx, SendRequest{To: sessBob.Address, Marker: "HANDOFF", Subject: "no", Body: "denied"}); !buserr.HasCode(err, "not_allowed") {
+		t.Fatalf("expected Alice HANDOFF rejected with not_allowed, got %v", err)
+	}
+	// Bob's HANDOFF must pass Alice's inbound maySend via Bob's verified principal.
+	bobSent, err := bob.Send(ctx, SendRequest{To: sessAlice.Address, Marker: "HANDOFF", Subject: "from bob", Body: "hi"})
+	if err != nil {
+		t.Fatalf("expected Bob HANDOFF allowed, got %v", err)
+	}
+	rcvA, err := alice.Receive(ctx, ReceiveFilter{DryRun: true})
+	if err != nil {
+		t.Fatalf("Alice Receive: %v", err)
+	}
+	foundBob := false
+	for _, m := range rcvA.Messages {
+		if m.Envelope.ID == bobSent.Envelope.ID {
+			foundBob = true
+		}
+	}
+	if !foundBob {
+		t.Fatalf("expected Bob HANDOFF accepted in Alice inbox via verified principal, got msgs=%+v rejected=%+v", rcvA.Messages, rcvA.Rejected)
+	}
+
+	// Untrusted/spoofed device claiming Principal "alice" MUST be rejected everywhere!
+	if spoof.IsApprover() {
+		t.Fatalf("untrusted spoof device must NEVER pass IsApprover")
+	}
+	if _, err := spoof.Rooms.Create(ctx, adapters.CreateRoomInput{Name: "spoof-room"}, nil); !buserr.HasCode(err, "forbidden") {
+		t.Fatalf("untrusted spoof device must NOT create room, got %v", err)
+	}
+	if _, err := spoof.Send(ctx, SendRequest{To: sessBob.Address, Marker: "PROGRESS", Subject: "spoof", Body: "nope"}); !buserr.HasCode(err, "not_allowed") {
+		t.Fatalf("untrusted spoof device must NOT pass maySend, got %v", err)
+	}
+}

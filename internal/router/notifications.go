@@ -42,22 +42,64 @@ type NotificationCoordinator struct {
 	router *Router
 }
 
-func (nc *NotificationCoordinator) isHeldByQuietHours(item InboxItem) bool {
-	if item.Envelope == nil {
+func (nc *NotificationCoordinator) isUrgent(env *envelope.Envelope) bool {
+	if env == nil {
 		return false
 	}
 	urgent := strSlice(nc.router.RawConfig["urgent_markers"])
 	if len(urgent) == 0 {
 		urgent = markers.DefaultUrgentMarkers
 	}
-	if slices.Contains(urgent, item.Envelope.Marker) {
+	return slices.Contains(urgent, env.Marker)
+}
+
+func (nc *NotificationCoordinator) isHeldByQuietHours(item InboxItem) bool {
+	if item.Envelope == nil || nc.isUrgent(item.Envelope) {
 		return false
 	}
-	rawHours := nc.router.hoursFor(item.Envelope.To)
+	target := nc.router.Self
+	if target == "" {
+		target = item.Envelope.To
+	}
+	rawHours := nc.router.hoursFor(target)
 	if rawHours == nil {
 		return false
 	}
 	return !WithinHours(rawHours, nc.router.Now())
+}
+
+// QuietNotice returns a once-per-local-day advisory notice when recipient is outside configured quiet hours
+// and the envelope marker is non-urgent, matching Node v1.4.0 lib/notifications.mjs.
+func (nc *NotificationCoordinator) QuietNotice(ctx context.Context, agent string, env *envelope.Envelope) string {
+	if agent == "" || env == nil || nc.isUrgent(env) {
+		return ""
+	}
+	hours := nc.router.hoursFor(agent)
+	if hours == nil || WithinHours(hours, nc.router.Now()) {
+		return ""
+	}
+	if nc.router.State != nil {
+		targetKey := nc.router.principalOf(agent)
+		if targetKey == "" {
+			targetKey = agent
+		}
+		key := fmt.Sprintf("quiet.%s.%s.%s", nc.router.Self, targetKey, LocalDay(hours, nc.router.Now()))
+		fresh, err := nc.router.State.Once(ctx, key)
+		if err != nil || !fresh {
+			return ""
+		}
+	}
+	tz := hours.TZ
+	if tz == "" {
+		tz = "UTC"
+	}
+	open := NextOpen(hours, nc.router.Now())
+	when := "when its hours open"
+	if !open.IsZero() {
+		when = "from " + open.UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	return fmt.Sprintf("%s is outside quiet hours (%s-%s %s). The message is delivered and will wake %s %s. Silence until then is not a refusal.",
+		agent, hours.Start, hours.End, tz, agent, when)
 }
 
 // SendReceipts sends automatic ACK receipts for received messages carrying `receipt_markers`

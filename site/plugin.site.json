@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.10",
+  "version": "2.3.11",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.11",
+      "date": "2026-12-11",
+      "summary": "Fix quiet-hours enforcement for room/role/v2-session messages (evaluating recipient Self via verified Identity.OwnerOf rather than Envelope.To), wire verified principal fallback across maySend/hoursFor/approvers/room roles (rejecting untrusted devices), and emit deduplicated once-per-local-day quiet_notice entries in SendResult.Notices."
+    },
     {
       "version": "2.3.10",
       "date": "2026-12-11",
