@@ -145,37 +145,44 @@ func PublicIdentity(s *Session) map[string]any {
 		return nil
 	}
 	online := s.dir != nil && s.dir.Type() == "nats"
-	var leaseUntil any = nil
-	if s.LeaseUntil > 0 {
-		leaseUntil = time.UnixMilli(s.LeaseUntil).UTC().Format("2006-01-02T15:04:05.000Z")
-	}
-	meta := s.Metadata
-	if meta == nil {
-		meta = map[string]string{}
-	}
-	kind := s.ActorKind
-	if kind == "" {
-		kind = ActorKindAgent
-	}
 	s.mu.RLock()
+	leaseUntilMS := s.LeaseUntil
+	meta := cloneStringMap(s.Metadata)
+	kind := s.ActorKind
 	op := CloneOperator(s.Operator)
 	presence := s.Presence
 	viewingRoom := s.ViewingRoom
+	address := s.Address
+	alias := s.Alias
+	mailbox := s.Mailbox
+	collisionPolicy := s.CollisionPolicy
+	writable := s.Writable
 	s.mu.RUnlock()
+
+	var leaseUntil any = nil
+	if leaseUntilMS > 0 {
+		leaseUntil = time.UnixMilli(leaseUntilMS).UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	if meta == nil {
+		meta = map[string]string{}
+	}
+	if kind == "" {
+		kind = ActorKindAgent
+	}
 	out := map[string]any{
 		"agent":            s.Principal,
 		"principal":        s.Principal,
-		"address":          s.Address,
-		"alias":            s.Alias,
-		"mailbox":          s.Mailbox,
+		"address":          address,
+		"alias":            alias,
+		"mailbox":          mailbox,
 		"session":          s.ID,
 		"device":           s.Device,
 		"host":             s.Host,
 		"actor_kind":       kind,
 		"repository":       s.Repository,
 		"source":           s.Source,
-		"collision_policy": s.CollisionPolicy,
-		"writable":         s.Writable,
+		"collision_policy": collisionPolicy,
+		"writable":         writable,
 		"online":           online,
 		"lease_until":      leaseUntil,
 		"metadata":         meta,

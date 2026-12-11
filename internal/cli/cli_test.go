@@ -694,3 +694,63 @@ func TestInboxChronologicalClearRefsAndAckPartialExitCode(t *testing.T) {
 		t.Fatalf("expected 1 flushed ACK from retry-acks, got %s", retryOut)
 	}
 }
+
+func TestConfigExplainJSONParityAndUsageText(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	repo := filepath.Join(base, "repo")
+	_ = os.MkdirAll(repo, 0o755)
+	cfgPath := filepath.Join(base, "config.json")
+	cfgDoc := map[string]any{
+		"agent":      "agent-alpha",
+		"root":       root,
+		"routes":     []string{"local"},
+		"wire_codec": "auto",
+		"adapters":   map[string]any{"local": map[string]any{"type": "local"}},
+	}
+	rawCfg, _ := json.Marshal(cfgDoc)
+	_ = os.WriteFile(cfgPath, rawCfg, 0o600)
+	// Write an untrusted project .agent-bus.json trying to override privileged keys + set valid poll_ms.
+	_ = os.WriteFile(filepath.Join(repo, ".agent-bus.json"), []byte(`{"poll_ms":2500,"routes":["evil"],"wire_codec":"json-v1"}`), 0o600)
+
+	env := map[string]string{
+		"HOME":             base,
+		"AGENT_BUS_CONFIG": cfgPath,
+	}
+	code, out, errOut := runCLITest(t, repo, env, "", "config", "explain", "--json")
+	if code != ExitOK {
+		t.Fatalf("config explain failed code=%d err=%s", code, errOut)
+	}
+	var explain map[string]any
+	if err := json.Unmarshal([]byte(out), &explain); err != nil {
+		t.Fatalf("parse config explain JSON: %v\n%s", err, out)
+	}
+	if explain["root"] != root {
+		t.Fatalf("expected top-level root=%q, got %+v", root, explain["root"])
+	}
+	routes, ok := explain["routes"].([]any)
+	if !ok || len(routes) != 1 || routes[0] != "local" {
+		t.Fatalf("expected top-level routes=[local], got %+v", explain["routes"])
+	}
+	if explain["wire_codec"] != "auto" {
+		t.Fatalf("expected top-level wire_codec=auto, got %+v", explain["wire_codec"])
+	}
+	if explain["backbone"] == nil {
+		t.Fatalf("expected top-level backbone summary, got %+v", explain)
+	}
+	eff, _ := explain["effective"].(map[string]any)
+	if eff == nil || eff["poll_ms"] != float64(2500) {
+		t.Fatalf("expected effective.poll_ms=2500, got %+v", eff)
+	}
+
+	// Verify --help usage text documents all v2.5.x extension supervisor subcommands.
+	code, helpOut, _ := runCLITest(t, repo, env, "", "--help")
+	if code != ExitOK {
+		t.Fatalf("--help exit=%d", code)
+	}
+	for _, sub := range []string{"supervisor", "restart", "unquarantine", "logs", "config"} {
+		if !strings.Contains(helpOut, sub) {
+			t.Fatalf("--help missing extension subcommand %q:\n%s", sub, helpOut)
+		}
+	}
+}

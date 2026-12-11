@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.5.1",
+  "version": "2.5.2",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, protocol barriers, and 82 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.5.2",
+      "date": "2026-12-11",
+      "summary": "Fix concurrent session identity CAS mutations and lease heartbeats so background watch/wait/MCP RenewLease() heartbeats and concurrent EnsureIdentity() calls preserve live directory alias, metadata, presence, viewing_room, address, and mailbox mutations inside the CAS closure (staying O(1) with 0 Directory.List scans and race-free PublicIdentity), refresh Session.Lookup once on cache miss for newly renamed peers, bring CLI config explain --json to parity with MCP config_explain (top-level root, agent, routes, wire_codec, wire_versions, backbone), and update --help extension subcommands."
+    },
     {
       "version": "2.5.1",
       "date": "2026-12-11",
