@@ -1,6 +1,6 @@
 import { batch, computed, signal } from '@preact/signals';
 import { busApi } from '../api/client';
-import { buildHashRoute, parseHashRoute, sortRoomsByActivity } from '../domain/selectors';
+import { buildHashRoute, parseHashRoute, scopeKeyOf, sentenceLimitFromConfig, sortRoomsByActivity } from '../domain/selectors';
 import type {
   AppRoute,
   AsyncStatus,
@@ -13,6 +13,7 @@ import type {
   NavTab,
   SelectionTarget,
   ThemePreference,
+  ToastTone,
   TraceScope,
   UiSnapshot,
 } from '../domain/types';
@@ -35,17 +36,83 @@ export const connectionSignal = signal<ConnectionState>({
 });
 
 export const routeSignal = signal<AppRoute>(
-  typeof window !== 'undefined' ? parseHashRoute(window.location.hash) : parseHashRoute('#/trace'),
+  typeof window !== 'undefined' ? parseHashRoute(window.location.hash) : parseHashRoute('#/inbox'),
 );
 
 export const themeSignal = signal<ThemePreference>(readStoredTheme());
-export const railOpenSignal = signal<boolean>(false);
+/** The sidebar drawer on narrow screens. */
+export const sideOpenSignal = signal<boolean>(false);
+/** The details panel. Open by default on wide screens; it slides over the page on narrower ones. */
+export const detailsOpenSignal = signal<boolean>(!isNarrow());
 export const paletteOpenSignal = signal<boolean>(false);
-export const actionErrorSignal = signal<string | null>(null);
 export const composerNoticesSignal = signal<readonly string[]>([]);
 export const replyTargetIdSignal = signal<string | null>(null);
 
-// On-demand domain resources (Health + Extension inspector)
+/** Per-scope composer drafts, so moving to another room keeps what you wrote. */
+export interface ComposerDraft {
+  readonly body: string;
+  readonly marker: string | null;
+  readonly to: string | null;
+  readonly subject: string;
+  readonly needs: 'none' | 'answer';
+  readonly ttl: string;
+}
+export const draftsSignal = signal<Readonly<Record<string, ComposerDraft>>>({});
+
+export function saveDraft(scopeKey: string, draft: ComposerDraft): void {
+  draftsSignal.value = { ...draftsSignal.value, [scopeKey]: draft };
+}
+
+export function clearDraft(scopeKey: string): void {
+  if (!(scopeKey in draftsSignal.value)) return;
+  const next: Record<string, ComposerDraft> = { ...draftsSignal.value };
+  delete next[scopeKey];
+  draftsSignal.value = next;
+}
+
+/** Toasts confirm what a person just did, and report the failure of an action wherever it started. */
+export interface ToastItem {
+  readonly id: number;
+  readonly tone: ToastTone;
+  readonly text: string;
+}
+export const toastsSignal = signal<readonly ToastItem[]>([]);
+let toastSeq = 0;
+const TOAST_MS = 5200;
+const TOAST_MAX = 3;
+
+export function pushToast(text: string, tone: ToastTone = 'info'): void {
+  toastSeq += 1;
+  const id = toastSeq;
+  toastsSignal.value = [...toastsSignal.value, { id, tone, text }].slice(-TOAST_MAX);
+  if (typeof window !== 'undefined') {
+    window.setTimeout(() => dismissToast(id), tone === 'error' ? TOAST_MS * 2 : TOAST_MS);
+  }
+}
+
+export function dismissToast(id: number): void {
+  toastsSignal.value = toastsSignal.value.filter((t) => t.id !== id);
+}
+
+/** Actions in flight, keyed by `<action>:<target>`, so one action never disables unrelated buttons. */
+export const busyKeysSignal = signal<ReadonlySet<string>>(new Set());
+
+export function busyKey(action: string, target = ''): string {
+  return `${action}:${target}`;
+}
+
+function setBusy(key: string, on: boolean): void {
+  const next = new Set(busyKeysSignal.value);
+  if (on) next.add(key);
+  else next.delete(key);
+  busyKeysSignal.value = next;
+}
+
+export function isBusy(action: string, target = ''): boolean {
+  return busyKeysSignal.value.has(busyKey(action, target));
+}
+
+// On-demand domain resources (Health + Extension details)
 export const doctorStateSignal = signal<{ status: AsyncStatus; data: DoctorReport | null; error: string | null }>({
   status: 'ready',
   data: null,
@@ -65,10 +132,12 @@ export const topologyStateSignal = signal<{ status: AsyncStatus; data: NatsTopol
 });
 
 export const extensionDetailSignal = signal<{
+  name: string | null;
   status: AsyncStatus;
   data: ExtensionDetailPayload | null;
   error: string | null;
 }>({
+  name: null,
   status: 'loading',
   data: null,
   error: null,
@@ -111,12 +180,7 @@ export function resolveEffectiveTheme(pref: ThemePreference): 'dark' | 'light' {
 export function applyTheme(pref: ThemePreference): void {
   themeSignal.value = pref;
   if (typeof document !== 'undefined') {
-    const resolved = resolveEffectiveTheme(pref);
-    if (resolved === 'light') {
-      document.documentElement.setAttribute('data-theme', 'light');
-    } else {
-      document.documentElement.removeAttribute('data-theme');
-    }
+    document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(pref));
   }
   if (typeof window !== 'undefined') {
     try {
@@ -125,6 +189,12 @@ export function applyTheme(pref: ThemePreference): void {
       // ignore storage errors
     }
   }
+}
+
+function isNarrow(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 1179px)').matches
+    : false;
 }
 
 export function navigate(next: Partial<AppRoute>): void {
@@ -137,22 +207,29 @@ export function navigate(next: Partial<AppRoute>): void {
   };
   const hash = buildHashRoute(merged);
   routeSignal.value = merged;
-  railOpenSignal.value = false;
+  sideOpenSignal.value = false;
   if (typeof window !== 'undefined' && window.location.hash !== hash) {
     window.history.pushState(null, '', hash);
   }
 }
 
+function firstRoomScope(snap: UiSnapshot): TraceScope | null {
+  const ordered = sortRoomsByActivity(snap.rooms, snap.envelopes);
+  const first = ordered.find((r) => r.state === 'open') ?? ordered[0];
+  return first ? { kind: 'room', name: first.name } : null;
+}
+
+const MAILBOX_SCOPES = new Set(['inbox', 'requests', 'timeouts']);
+
 export function navigateTab(tab: NavTab): void {
   composerNoticesSignal.value = [];
-  if (tab === 'trace') {
+  if (tab === 'rooms') {
     const snap = snapshotSignal.value;
     const cur = routeSignal.value;
-    if (snap && !snap.status.identity) {
-      const ordered = sortRoomsByActivity(snap.rooms, snap.envelopes);
-      const firstOpen = ordered.find((r) => r.state === 'open') ?? ordered[0];
-      if (firstOpen && (cur.trace.kind === 'inbox' || cur.trace.kind === 'requests' || cur.trace.kind === 'timeouts')) {
-        navigate({ tab, trace: { kind: 'room', name: firstOpen.name }, selection: null, params: {} });
+    if (snap && !snap.status.identity && MAILBOX_SCOPES.has(cur.trace.kind)) {
+      const room = firstRoomScope(snap);
+      if (room) {
+        navigate({ tab, trace: room, selection: null, params: {} });
         return;
       }
     }
@@ -170,15 +247,10 @@ function applyIncomingSnapshot(snap: UiSnapshot): void {
     }
     // R1: Passive readonly bridge without identity has no mailbox; land on first room.
     const cur = routeSignal.value;
-    if (
-      !snap.status.identity &&
-      cur.tab === 'trace' &&
-      (cur.trace.kind === 'inbox' || cur.trace.kind === 'requests' || cur.trace.kind === 'timeouts')
-    ) {
-      const ordered = sortRoomsByActivity(snap.rooms, snap.envelopes);
-      const firstRoom = ordered.find((r) => r.state === 'open') ?? ordered[0];
-      if (firstRoom) {
-        const nextRoute: AppRoute = { ...cur, trace: { kind: 'room', name: firstRoom.name } };
+    if (!snap.status.identity && cur.tab === 'rooms' && MAILBOX_SCOPES.has(cur.trace.kind)) {
+      const room = firstRoomScope(snap);
+      if (room) {
+        const nextRoute: AppRoute = { ...cur, trace: room };
         routeSignal.value = nextRoute;
         if (typeof window !== 'undefined') {
           window.history.replaceState(null, '', buildHashRoute(nextRoute));
@@ -190,11 +262,18 @@ function applyIncomingSnapshot(snap: UiSnapshot): void {
 
 export function navigateTrace(trace: TraceScope): void {
   composerNoticesSignal.value = [];
-  navigate({ tab: 'trace', trace, selection: null });
+  const cur = routeSignal.value;
+  if (cur.tab !== 'rooms' || scopeKeyOf(cur.trace) !== scopeKeyOf(trace)) {
+    replyTargetIdSignal.value = null;
+  }
+  navigate({ tab: 'rooms', trace, selection: null, params: {} });
 }
 
 export function selectItem(selection: SelectionTarget | null): void {
   navigate({ selection });
+  if (selection && isNarrow()) {
+    detailsOpenSignal.value = true;
+  }
 }
 
 export function setQueryParam(key: string, value: string): void {
@@ -243,8 +322,9 @@ export async function loadArchivedRooms(): Promise<void> {
         archivedRoomsCount: Math.max(snap.archivedRoomsCount, merged.filter((r) => r.state === 'archived').length),
       };
     })
-    .catch(() => {
+    .catch((err: unknown) => {
       archivedFetchPromise = null;
+      pushToast(`Could not load archived rooms: ${err instanceof Error ? err.message : String(err)}`, 'error');
     });
   return archivedFetchPromise;
 }
@@ -263,6 +343,24 @@ export async function loadDoctor(offline = false): Promise<void> {
   }
 }
 
+/** The bus's longest-sentence limit, read from its config. null until read, or when the config does not set it. */
+export const sentenceLimitSignal = signal<number | null>(null);
+let sentenceLimitRequested = false;
+
+/** Reads the sentence limit once, for the composer's plain-language hint. */
+export function ensureSentenceLimit(): void {
+  if (sentenceLimitRequested) return;
+  sentenceLimitRequested = true;
+  busApi.getConfigExplain().then(
+    (rows) => {
+      sentenceLimitSignal.value = sentenceLimitFromConfig(rows);
+    },
+    () => {
+      sentenceLimitRequested = false;
+    },
+  );
+}
+
 export async function loadConfigAndTopology(): Promise<void> {
   configStateSignal.value = { ...configStateSignal.value, status: 'loading', error: null };
   topologyStateSignal.value = { ...topologyStateSignal.value, status: 'loading', error: null };
@@ -272,6 +370,7 @@ export async function loadConfigAndTopology(): Promise<void> {
   ]);
   if (cfgRes.status === 'fulfilled') {
     configStateSignal.value = { status: 'ready', data: cfgRes.value, error: null };
+    sentenceLimitSignal.value = sentenceLimitFromConfig(cfgRes.value);
   } else {
     configStateSignal.value = {
       status: 'error',
@@ -290,13 +389,20 @@ export async function loadConfigAndTopology(): Promise<void> {
   }
 }
 
+/**
+ * Loads one extension's detail. A slow answer for an extension you have since
+ * left is dropped, so it can never overwrite the detail you opened next.
+ */
 export async function loadExtensionDetail(name: string): Promise<void> {
-  extensionDetailSignal.value = { status: 'loading', data: null, error: null };
+  extensionDetailSignal.value = { name, status: 'loading', data: null, error: null };
   try {
     const detail = await busApi.getExtensionDetail(name);
-    extensionDetailSignal.value = { status: 'ready', data: detail, error: null };
+    if (extensionDetailSignal.value.name !== name) return;
+    extensionDetailSignal.value = { name, status: 'ready', data: detail, error: null };
   } catch (err: unknown) {
+    if (extensionDetailSignal.value.name !== name) return;
     extensionDetailSignal.value = {
+      name,
       status: 'error',
       data: null,
       error: err instanceof Error ? err.message : String(err),
@@ -325,15 +431,44 @@ export function resetExtensionLogs(): void {
   extensionLogsSignal.value = { name: null, status: 'ready', data: null, error: null };
 }
 
+export interface ActionOutcome {
+  readonly ok: boolean;
+  readonly error: string | null;
+}
+
+export interface ActionOptions {
+  /** Busy key target; defaults to the payload's name, room, adapter or id. */
+  readonly target?: string;
+  /** Toast shown on success, in words. */
+  readonly success?: string;
+  /** Prefix for the failure toast, such as "Could not restart audit-tap". */
+  readonly failure?: string;
+}
+
+function targetOf(payload: Readonly<Record<string, unknown>>): string {
+  for (const key of ['name', 'room', 'adapter', 'id']) {
+    const v = payload[key];
+    if (typeof v === 'string' && v) return v;
+  }
+  return '';
+}
+
+/**
+ * Runs one operator action. Its busy state is keyed to the action and its target,
+ * and a failure is reported as a toast wherever the action started, as well as
+ * being returned to the caller for an inline message.
+ */
 export async function runOperatorAction(
   action: string,
   payload: Readonly<Record<string, unknown>> = {},
-): Promise<boolean> {
-  actionErrorSignal.value = null;
+  options: ActionOptions = {},
+): Promise<ActionOutcome> {
+  const key = busyKey(action, options.target ?? targetOf(payload));
   const isCompose = action === 'send' || action === 'reply';
   if (isCompose) {
     composerNoticesSignal.value = [];
   }
+  setBusy(key, true);
   try {
     const res = await busApi.executeAction<Record<string, unknown> | undefined>(action, payload);
     if (isCompose && res && Array.isArray(res['notices'])) {
@@ -342,10 +477,14 @@ export async function runOperatorAction(
       );
       composerNoticesSignal.value = notices;
     }
-    return true;
+    if (options.success) pushToast(options.success);
+    return { ok: true, error: null };
   } catch (err: unknown) {
-    actionErrorSignal.value = err instanceof Error ? err.message : String(err);
-    return false;
+    const message = err instanceof Error ? err.message : String(err);
+    pushToast(`${options.failure ?? `Could not run ${action.replace(/_/g, ' ')}`}: ${message}`, 'error');
+    return { ok: false, error: message };
+  } finally {
+    setBusy(key, false);
   }
 }
 
@@ -361,6 +500,25 @@ export function startStoreLifecycle(): () => void {
   };
   mq?.addEventListener('change', onMediaChange);
 
+  // Crossing into drawer widths closes the drawers, so a panel that was a
+  // column on a wide screen does not cover the page as a modal drawer.
+  const narrowMq =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 1179px)')
+      : null;
+  const sideMq =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 899px)')
+      : null;
+  const onNarrowChange = (): void => {
+    detailsOpenSignal.value = !narrowMq?.matches;
+  };
+  const onSideChange = (): void => {
+    sideOpenSignal.value = false;
+  };
+  narrowMq?.addEventListener('change', onNarrowChange);
+  sideMq?.addEventListener('change', onSideChange);
+
   const onHashChange = (): void => {
     routeSignal.value = parseHashRoute(window.location.hash);
   };
@@ -371,13 +529,15 @@ export function startStoreLifecycle(): () => void {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       paletteOpenSignal.value = !paletteOpenSignal.value;
-    } else if (e.key === 'Escape') {
+    } else if (e.key === 'Escape' && !e.defaultPrevented) {
       if (paletteOpenSignal.value) {
         paletteOpenSignal.value = false;
+      } else if (sideOpenSignal.value) {
+        sideOpenSignal.value = false;
       } else if (routeSignal.value.selection) {
         selectItem(null);
-      } else if (railOpenSignal.value) {
-        railOpenSignal.value = false;
+      } else if (detailsOpenSignal.value && isNarrow()) {
+        detailsOpenSignal.value = false;
       }
     }
   };
@@ -398,7 +558,7 @@ export function startStoreLifecycle(): () => void {
   const sendPresence = (clear: boolean, keepalive = false): void => {
     if (modeSignal.value !== 'operator') return;
     const r = routeSignal.value;
-    const roomName = !clear && r.tab === 'trace' && r.trace.kind === 'room' ? r.trace.name : '';
+    const roomName = !clear && r.tab === 'rooms' && r.trace.kind === 'room' ? r.trace.name : '';
     const payload = roomName
       ? { presence: 'viewing', viewing_room: roomName }
       : { clear_viewing: true, presence: 'active' };
@@ -429,6 +589,8 @@ export function startStoreLifecycle(): () => void {
     stopStream();
     clearInterval(presenceTimer);
     mq?.removeEventListener('change', onMediaChange);
+    narrowMq?.removeEventListener('change', onNarrowChange);
+    sideMq?.removeEventListener('change', onSideChange);
     window.removeEventListener('hashchange', onHashChange);
     window.removeEventListener('popstate', onHashChange);
     window.removeEventListener('keydown', onKeyDown);

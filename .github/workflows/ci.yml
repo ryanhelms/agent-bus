@@ -64,6 +64,12 @@ jobs:
 
   ui:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      # @ryanhelms/tokens and @ryanhelms/ui come from GitHub Packages (ui/.npmrc).
+      NODE_AUTH_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN || github.token }}
     defaults:
       run:
         working-directory: ui

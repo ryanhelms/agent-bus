@@ -1,21 +1,22 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Button } from '../atoms/Button';
-import type { ActorKind, AsyncStatus, PriorityClass } from '../domain/types';
+import type { AsyncStatus } from '../domain/types';
 import { AsyncRegion } from '../molecules/AsyncRegion';
 import type { EmptyStateProps } from '../molecules/EmptyState';
 
-export interface BusTimelineProps<TItem, TChild = TItem> {
+export interface FeedProps<TItem, TChild = TItem> {
   readonly items: readonly TItem[];
   readonly getKey: (item: TItem) => string;
-  readonly actorTone: (item: TItem) => ActorKind;
-  readonly priorityWeight: (item: TItem) => PriorityClass;
-  readonly renderRow: (item: TItem) => ComponentChildren;
+  /** Renders the root as an `<li>`; `index` drives the entry stagger. */
+  readonly renderRow: (item: TItem, index: number) => ComponentChildren;
   readonly getChildren?: (item: TItem) => readonly TChild[];
   readonly getChildKey?: (child: TChild) => string;
-  readonly childActorTone?: (child: TChild) => ActorKind;
-  readonly childPriorityWeight?: (child: TChild) => PriorityClass;
-  readonly renderChild?: (child: TChild, parent: TItem) => ComponentChildren;
+  /** Renders a reply as an `<li>` that follows its root in the same list. */
+  readonly renderChild?: (child: TChild, parent: TItem, index: number) => ComponentChildren;
+  /** Shown above the envelopes: what this room or line is. */
+  readonly intro?: ComponentChildren;
+  readonly label: string;
   readonly collapseThreshold?: number;
   readonly scopeKey?: string;
   readonly jumpTargetKey?: string | null;
@@ -41,17 +42,20 @@ function escapeAttrValue(value: string): string {
   return value.replace(/["\\]/g, '\\$&');
 }
 
-export function BusTimeline<TItem, TChild = TItem>({
+/**
+ * The bus rail: envelopes in time order, each reply under its root. Holds the
+ * reader's place: new envelopes that arrive while the reader is scrolled up
+ * raise a Latest pill instead of moving the page.
+ */
+export function Feed<TItem, TChild = TItem>({
   items,
   getKey,
-  actorTone,
-  priorityWeight,
   renderRow,
   getChildren,
   getChildKey,
-  childActorTone,
-  childPriorityWeight,
   renderChild,
+  intro,
+  label,
   collapseThreshold = 3,
   scopeKey = '',
   jumpTargetKey = null,
@@ -61,7 +65,7 @@ export function BusTimeline<TItem, TChild = TItem>({
   error,
   empty,
   onRetry,
-}: BusTimelineProps<TItem, TChild>) {
+}: FeedProps<TItem, TChild>) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
   const prevScopeRef = useRef(scopeKey);
@@ -123,7 +127,7 @@ export function BusTimeline<TItem, TChild = TItem>({
       targetEl.scrollIntoView({ block: 'center', behavior: 'auto' });
     }
     if (focusRow) {
-      const selectBtn = targetEl.querySelector<HTMLElement>('.envelope-row__select');
+      const selectBtn = targetEl.querySelector<HTMLElement>('.ck-row-tools button:last-child');
       selectBtn?.focus();
     }
     const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
@@ -244,78 +248,62 @@ export function BusTimeline<TItem, TChild = TItem>({
     pinnedRef.current = true;
   };
 
+  let rowIndex = 0;
   return (
-    <div className="bus-timeline">
-      <div className="bus-timeline__scroll" ref={scrollRef} onScroll={handleScroll}>
-        <AsyncRegion
-          status={status}
-          data={items}
-          isEmpty={(list) => list.length === 0}
-          empty={empty}
-          error={error}
-          {...(onRetry ? { onRetry } : {})}
-        >
-          {(list) => (
-            <ol className="bus-timeline__datum" aria-label="Bus envelope timeline">
-              {list.map((item) => {
-                const rootKey = getKey(item);
-                const actor = actorTone(item);
-                const weight = priorityWeight(item);
-                const children = getChildren ? getChildren(item) : [];
-                const hasBranch = children.length > 0 && Boolean(renderChild);
-                const isExpanded = expandedThreads.has(rootKey);
-                const hiddenCount =
-                  hasBranch && !isExpanded && children.length > collapseThreshold
-                    ? children.length - collapseThreshold
-                    : 0;
-                const visibleChildren = hiddenCount > 0 ? children.slice(-collapseThreshold) : children;
-
-                return (
-                  <li
-                    key={rootKey}
-                    data-timeline-key={rootKey}
-                    className={`bus-timeline__item bus-timeline__item--${actor} bus-timeline__item--${weight}${hasBranch ? ' bus-timeline__item--has-branch' : ''}`}
-                  >
-                    {renderRow(item)}
-                    {hasBranch && renderChild ? (
-                      <ol className="bus-timeline__branch" aria-label="Replies">
-                        {hiddenCount > 0 ? (
-                          <li className="bus-timeline__branch-toggle">
-                            <button
-                              type="button"
-                              className="bus-timeline__expand-btn"
-                              onClick={() => expandThread(rootKey)}
-                            >
-                              Show {hiddenCount} earlier {hiddenCount === 1 ? 'reply' : 'replies'}
-                            </button>
-                          </li>
-                        ) : null}
-                        {visibleChildren.map((child) => {
-                          const cKey = getChildKey ? getChildKey(child) : getKey(child as unknown as TItem);
-                          const cActor = childActorTone ? childActorTone(child) : actor;
-                          const cWeight = childPriorityWeight ? childPriorityWeight(child) : 'info';
-                          return (
-                            <li
-                              key={cKey}
-                              data-timeline-key={cKey}
-                              className={`bus-timeline__child bus-timeline__child--${cActor} bus-timeline__child--${cWeight}`}
-                            >
-                              {renderChild(child, item)}
-                            </li>
-                          );
-                        })}
-                      </ol>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ol>
-          )}
-        </AsyncRegion>
+    <div className="ab-feed-wrap">
+      <div className="ck-feed" ref={scrollRef} onScroll={handleScroll} role="log" aria-label={label} tabIndex={0}>
+        <div className="ck-feed-in">
+          {intro}
+          <AsyncRegion
+            status={status}
+            data={items}
+            isEmpty={(list) => list.length === 0}
+            empty={empty}
+            error={error}
+            {...(onRetry ? { onRetry } : {})}
+          >
+            {(list) => (
+              <ol className="ck-list">
+                {list.flatMap((item) => {
+                  const rootKey = getKey(item);
+                  const children = getChildren ? getChildren(item) : [];
+                  const hasBranch = children.length > 0 && Boolean(renderChild);
+                  const isExpanded = expandedThreads.has(rootKey);
+                  const hiddenCount =
+                    hasBranch && !isExpanded && children.length > collapseThreshold
+                      ? children.length - collapseThreshold
+                      : 0;
+                  const visibleChildren = hiddenCount > 0 ? children.slice(-collapseThreshold) : children;
+                  const out: ComponentChildren[] = [renderRow(item, rowIndex++)];
+                  if (hiddenCount > 0) {
+                    out.push(
+                      <li key={`${rootKey}:more`} className="ck-row ck-more" style={{ '--i': String(Math.min(rowIndex++, 12)) }}>
+                        <button
+                          type="button"
+                          className="ck-more-b"
+                          aria-expanded="false"
+                          onClick={() => expandThread(rootKey)}
+                        >
+                          Show {hiddenCount} earlier {hiddenCount === 1 ? 'reply' : 'replies'}
+                        </button>
+                      </li>,
+                    );
+                  }
+                  if (hasBranch && renderChild) {
+                    for (const child of visibleChildren) {
+                      out.push(renderChild(child, item, rowIndex++));
+                    }
+                  }
+                  return out;
+                })}
+              </ol>
+            )}
+          </AsyncRegion>
+        </div>
       </div>
 
       {unseenCount > 0 ? (
-        <div className="bus-timeline__latest">
+        <div className="ab-latest">
           <Button variant="primary" size="sm" onClick={jumpToLatest}>
             Latest ({unseenCount} new)
           </Button>

@@ -1,6 +1,6 @@
 import type { ComponentChildren } from 'preact';
-import type { AsyncStatus } from '../domain/types';
 import { Skeleton } from '../atoms/Primitives';
+import type { AsyncStatus } from '../domain/types';
 import { EmptyState, type EmptyStateProps } from './EmptyState';
 import { ErrorState } from './ErrorState';
 
@@ -15,6 +15,7 @@ export interface AsyncRegionProps<TData> {
   readonly children: (data: TData) => ComponentChildren;
 }
 
+/** The four states of every view: loading, error, empty and data. */
 export function AsyncRegion<TData>({
   status,
   data,
@@ -27,9 +28,9 @@ export function AsyncRegion<TData>({
 }: AsyncRegionProps<TData>) {
   if (status === 'loading') {
     return (
-      <div className="async-skeleton" role="status" aria-label="Loading">
+      <div className="ck-skel" role="status" aria-label="Loading">
         {Array.from({ length: skeletonRows }, (_, idx) => (
-          <Skeleton key={idx} width={idx % 2 === 0 ? '88%' : '68%'} height="20px" />
+          <Skeleton key={idx} index={idx} />
         ))}
       </div>
     );

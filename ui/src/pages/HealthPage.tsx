@@ -1,9 +1,9 @@
+import type { ComponentChildren } from 'preact';
 import { useState } from 'preact/hooks';
 import { Badge } from '../atoms/Badge';
 import { Button } from '../atoms/Button';
 import { Mono } from '../atoms/Mono';
 import { EmptyCell } from '../atoms/Primitives';
-import { Select } from '../atoms/Select';
 import { Time } from '../atoms/Time';
 import { resolveActors } from '../domain/selectors';
 import type {
@@ -19,14 +19,16 @@ import { ActorName } from '../molecules/ActorName';
 import { AsyncRegion } from '../molecules/AsyncRegion';
 import { DataTable, type TableColumn } from '../molecules/DataTable';
 import { Disclosure } from '../molecules/Disclosure';
-import { Field } from '../molecules/Field';
+import { InlineConfirm } from '../molecules/InlineConfirm';
 import { KeyValueList, type KeyValueItem } from '../molecules/KeyValueList';
-import { StatusBadge, type StatusTone } from '../molecules/StatusBadge';
+import { SegmentedControl } from '../molecules/SegmentedControl';
+import { StateLine } from '../molecules/StateLine';
 import { ViewHeader } from '../molecules/ViewHeader';
 import {
   applyTheme,
   configStateSignal,
   doctorStateSignal,
+  isBusy,
   loadConfigAndTopology,
   loadDoctor,
   loadErrorSignal,
@@ -38,20 +40,28 @@ import {
   themeSignal,
   topologyStateSignal,
 } from '../state/store';
-import { TableViewTemplate } from '../templates/TableViewTemplate';
+import { BusViewTemplate } from '../templates/BusViewTemplate';
 
-const DOCTOR_TONES: Readonly<Record<DoctorLevel, StatusTone>> = {
-  ok: 'plain',
-  warn: 'warn',
-  fail: 'bad',
-};
+const DOCTOR_WORDS: Readonly<Record<DoctorLevel, string>> = { ok: 'passing', warn: 'warning', fail: 'failing' };
+
+function Panel({ index, title, extra, wide, children }: { readonly index: number; readonly title: string; readonly extra?: ComponentChildren; readonly wide?: boolean; readonly children: ComponentChildren }) {
+  return (
+    <section className={wide ? 'panel ck-wide' : 'panel'} style={{ '--i': String(index) }}>
+      <div className="panel-h">
+        <h2 className="label">{title}</h2>
+        {extra}
+      </div>
+      <div className="panel-b">{children}</div>
+    </section>
+  );
+}
 
 const DOCTOR_COLUMNS: readonly TableColumn<DoctorCheck>[] = [
   { key: 'id', header: 'Check', render: (c) => <Mono value={c.id} ellipsis /> },
   {
     key: 'level',
     header: 'Result',
-    render: (c) => <StatusBadge<DoctorLevel> value={c.level} tones={DOCTOR_TONES} />,
+    render: (c) => <StateLine state={c.level} word={DOCTOR_WORDS[c.level]} />,
   },
   { key: 'detail', header: 'Detail', render: (c) => c.detail },
 ];
@@ -72,7 +82,7 @@ const GRANT_COLUMNS: readonly TableColumn<NatsGrant>[] = [
     key: 'subject',
     header: 'Subject',
     render: (g) => (
-      <span className="copy-field">
+      <span className="ab-inline-v">
         <Mono value={g.subject} />
         {g.broad ? <Badge tone="warn">broad</Badge> : null}
       </span>
@@ -92,7 +102,6 @@ export function HealthPage() {
   const configState = configStateSignal.value;
   const topoState = topologyStateSignal.value;
 
-  const [busyAdapter, setBusyAdapter] = useState<string | null>(null);
   const [showAllDoctor, setShowAllDoctor] = useState(false);
   const [configLoaded, setConfigLoaded] = useState(false);
 
@@ -137,11 +146,11 @@ export function HealthPage() {
       header: 'State',
       render: (a) =>
         a.pausedViaAll ? (
-          <span className="text-muted">paused via ALL</span>
+          <StateLine state="fail" word="paused by ALL" />
         ) : a.paused ? (
-          <Badge tone="bad">paused</Badge>
+          <StateLine state="fail" word="paused" />
         ) : (
-          <span className="text-plain">active</span>
+          <StateLine state="ok" word="active" />
         ),
     },
     {
@@ -178,41 +187,63 @@ export function HealthPage() {
           {
             key: 'action',
             header: 'Action',
-            // H1: When ALL is paused, the banner is the sole place for Resume ALL.
-            // Hide Action on ALL-paused and pausedViaAll rows; auto-hide column if no row has an action.
-            hasValue: (a: AdapterState) => !(a.pausedViaAll || (a.adapter === 'ALL' && a.paused)),
-            render: (a: AdapterState) =>
-              a.pausedViaAll || (a.adapter === 'ALL' && a.paused) ? (
-                <EmptyCell />
-              ) : a.paused ? (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={busyAdapter === a.adapter}
-                  onClick={() => {
-                    setBusyAdapter(a.adapter);
-                    void runOperatorAction('adapter_resume', { adapter: a.adapter }).finally(() =>
-                      setBusyAdapter(null),
-                    );
-                  }}
-                >
-                  Resume
-                </Button>
+            srHeader: true,
+            // The banner is the one place to resume ALL; rows paused by ALL have no action of their own.
+            hasValue: (a: AdapterState) => !a.pausedViaAll,
+            render: (a: AdapterState) => {
+              if (a.pausedViaAll) return <EmptyCell />;
+              if (a.paused && a.adapter === 'ALL') {
+                return (
+                  <InlineConfirm
+                    label="Resume"
+                    prompt="Resume every adapter?"
+                    confirmLabel="Resume all"
+                    variant="primary"
+                    loading={isBusy('adapter_resume', 'ALL')}
+                    onConfirm={() =>
+                      void runOperatorAction('adapter_resume', { adapter: 'ALL' }, { success: 'Every adapter resumed.', failure: 'Could not resume' })
+                    }
+                  />
+                );
+              }
+              if (a.paused) {
+                return (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={isBusy('adapter_resume', a.adapter)}
+                    onClick={() =>
+                      void runOperatorAction('adapter_resume', { adapter: a.adapter }, { success: `${a.adapter} resumed.`, failure: `Could not resume ${a.adapter}` })
+                    }
+                  >
+                    Resume
+                  </Button>
+                );
+              }
+              return a.adapter === 'ALL' ? (
+                <InlineConfirm
+                  label="Pause all"
+                  prompt="Pause every adapter? Nothing leaves the bus until you resume."
+                  confirmLabel="Pause all"
+                  variant="danger"
+                  loading={isBusy('adapter_pause', 'ALL')}
+                  onConfirm={() =>
+                    void runOperatorAction('adapter_pause', { adapter: 'ALL' }, { success: 'Every adapter paused.', failure: 'Could not pause' })
+                  }
+                />
               ) : (
-                <Button
-                  size="sm"
-                  variant="quiet"
-                  loading={busyAdapter === a.adapter}
-                  onClick={() => {
-                    setBusyAdapter(a.adapter);
-                    void runOperatorAction('adapter_pause', { adapter: a.adapter }).finally(() =>
-                      setBusyAdapter(null),
-                    );
-                  }}
-                >
-                  Pause
-                </Button>
-              ),
+                <InlineConfirm
+                  label="Pause"
+                  prompt={`Pause ${a.adapter}?`}
+                  confirmLabel="Pause"
+                  variant="danger"
+                  loading={isBusy('adapter_pause', a.adapter)}
+                  onConfirm={() =>
+                    void runOperatorAction('adapter_pause', { adapter: a.adapter }, { success: `${a.adapter} paused.`, failure: `Could not pause ${a.adapter}` })
+                  }
+                />
+              );
+            },
           },
         ]
       : []),
@@ -224,202 +255,183 @@ export function HealthPage() {
     ? doctorChecks
     : doctorChecks.filter((c) => c.level !== 'ok');
 
-  return (
-    <TableViewTemplate
-      header={<ViewHeader title="Health" subtitle="Transport status, adapter kill switches, diagnostics, and NATS grants" />}
-      content={
-        <div>
-          <section className="page-section">
-            <h2>Status</h2>
-            <KeyValueList items={statusItems} />
-          </section>
+  const serviceItems: KeyValueItem[] = [
+    {
+      term: 'Service',
+      value: service ? <StateLine state={service.healthy ? 'ok' : 'fail'} word={service.state || (service.healthy ? 'healthy' : 'unhealthy')} /> : null,
+    },
+    { term: 'Supervisor', value: service?.supervisorId, mono: true },
+    { term: 'Started', value: service?.startedAt ? <Time iso={service.startedAt} /> : null },
+    { term: 'Uptime', value: service?.uptime },
+    { term: 'Current version', value: updates?.currentVersion ?? summary?.version, mono: true },
+    {
+      term: 'Latest version',
+      value: updates?.latestVersion ? (
+        <span className="ab-inline-v">
+          <Mono value={updates.latestVersion} />
+          {updates.updateAvailable ? <Badge tone="warn">update available</Badge> : null}
+        </span>
+      ) : null,
+    },
+    {
+      term: 'Failed extensions',
+      value:
+        service && service.failedExtensions.length > 0 ? (
+          <ul className="ab-plain-l">
+            {service.failedExtensions.map((item) => (
+              <li key={item.name}>
+                <Mono value={item.name} /> <span>{item.reason}</span>
+              </li>
+            ))}
+          </ul>
+        ) : null,
+      tone: 'fail',
+    },
+  ];
 
-          <section className="page-section">
-            <h2>Adapters</h2>
+  return (
+    <BusViewTemplate
+      header={<ViewHeader title="Health" subtitle="Transport status, adapter kill switches, diagnostics and configuration." />}
+    >
+      <div className="ck-health">
+        <Panel index={0} title="Status">
+          <KeyValueList items={statusItems} />
+        </Panel>
+
+        <Panel
+          index={1}
+          title="Doctor"
+          extra={
+            <div className="actions">
+              {doctorChecks.length > 0 ? (
+                <Button variant="quiet" size="sm" onClick={() => setShowAllDoctor((v) => !v)}>
+                  {showAllDoctor ? 'Show issues only' : `Show all (${doctorChecks.length})`}
+                </Button>
+              ) : null}
+              <Button size="sm" loading={doctorState.status === 'loading'} onClick={() => void loadDoctor(false)}>
+                Run doctor
+              </Button>
+            </div>
+          }
+        >
+          {doctorReport?.ranAt ? (
+            <p className="ck-meta">
+              Last run <Time iso={doctorReport.ranAt} /> · {doctorReport.ok} passing, {doctorReport.warn} warning, {doctorReport.fail} failing
+            </p>
+          ) : null}
+          <DataTable
+            caption="Doctor checks"
+            columns={DOCTOR_COLUMNS}
+            rows={visibleDoctorChecks}
+            getKey={(c) => c.id}
+            status={doctorState.status}
+            error={doctorState.error}
+            onRetry={() => void loadDoctor(false)}
+            empty={{
+              title: doctorReport ? 'All checks passing' : 'Doctor has not run yet',
+              description: doctorReport
+                ? `${doctorReport.ok} passing checks. Choose Show all to see every check.`
+                : 'Run doctor to verify configuration, state permissions and transport health.',
+            }}
+          />
+        </Panel>
+
+        <Panel index={2} title="Adapters" wide>
+          <DataTable
+            caption="Adapters"
+            columns={adapterColumns}
+            rows={adapters}
+            getKey={(a) => a.adapter}
+            status={status}
+            error={error}
+            onRetry={() => void refreshSnapshot()}
+            empty={{
+              title: 'No adapters reported',
+              description: 'Configured transport adapters appear here once the bus responds.',
+              command: 'agent-bus status',
+            }}
+          />
+        </Panel>
+
+        <Panel index={3} title="Service and updates">
+          <KeyValueList items={serviceItems} />
+        </Panel>
+
+        <Panel index={4} title="Config provenance">
+          <Disclosure
+            summary="Show configuration keys"
+            onToggle={(open) => {
+              if (open && !configLoaded) {
+                setConfigLoaded(true);
+                void loadConfigAndTopology();
+              }
+            }}
+          >
             <DataTable
-              columns={adapterColumns}
-              rows={adapters}
-              getKey={(a) => a.adapter}
-              status={status}
-              error={error}
-              onRetry={() => void refreshSnapshot()}
+              caption="Configuration keys"
+              columns={CONFIG_COLUMNS}
+              rows={configState.data}
+              getKey={(r) => r.key}
+              status={configState.status}
+              error={configState.error}
+              onRetry={() => void loadConfigAndTopology()}
               empty={{
-                title: 'No adapters reported',
-                description: 'Configured transport adapters appear here once the bus responds.',
-                command: 'agent-bus status',
+                title: 'No configuration rows',
+                description: 'Effective configuration keys, with secrets redacted, appear here.',
+                command: 'agent-bus config explain',
               }}
             />
-          </section>
-
-          <section className="page-section page-section--disclosure">
-            <Disclosure summary="Service and updates">
-              <KeyValueList
-                items={[
-                  { term: 'Service state', value: service?.state },
-                  { term: 'Supervisor', value: service?.supervisorId, mono: true },
-                  { term: 'Started', value: service?.startedAt ? <Time iso={service.startedAt} /> : null },
-                  { term: 'Uptime', value: service?.uptime },
-                  { term: 'Current version', value: updates?.currentVersion ?? summary?.version, mono: true },
-                  {
-                    term: 'Latest version',
-                    value: updates?.latestVersion ? (
-                      <span className="copy-field">
-                        <Mono value={updates.latestVersion} />
-                        {updates.updateAvailable ? <Badge tone="warn">update available</Badge> : null}
-                      </span>
-                    ) : null,
-                  },
-                  {
-                    term: 'Failed extensions',
-                    value:
-                      service && service.failedExtensions.length > 0 ? (
-                        <ul className="failed-ext-list">
-                          {service.failedExtensions.map((item) => (
-                            <li key={item.name} className="failed-ext-list__item">
-                              <Mono value={item.name} />
-                              <span>{item.reason}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : null,
-                  },
-                ]}
-              />
-            </Disclosure>
-          </section>
-
-          <section className="page-section page-section--disclosure">
-            <Disclosure summary="Doctor">
-              <div className="inspector__section">
-                <div className="page-section__head">
-                  <span className="view-header__sub">
-                    {doctorReport?.ranAt ? (
-                      <>
-                        Last run: <Time iso={doctorReport.ranAt} />
-                      </>
-                    ) : (
-                      'Not run yet'
-                    )}
-                  </span>
-                  <div className="inline-form__actions">
-                    {doctorChecks.length > 0 ? (
-                      <Button variant="quiet" size="sm" onClick={() => setShowAllDoctor((v) => !v)}>
-                        {showAllDoctor ? 'Show issues only' : `Show all (${doctorChecks.length})`}
-                      </Button>
-                    ) : null}
-                    <Button
-                      size="sm"
-                      loading={doctorState.status === 'loading'}
-                      onClick={() => void loadDoctor(false)}
-                    >
-                      Run doctor
-                    </Button>
-                  </div>
-                </div>
-                <DataTable
-                  columns={DOCTOR_COLUMNS}
-                  rows={visibleDoctorChecks}
-                  getKey={(c) => c.id}
-                  status={doctorState.status}
-                  error={doctorState.error}
-                  onRetry={() => void loadDoctor(false)}
-                  empty={{
-                    title: doctorReport ? 'All checks passing' : 'Doctor has not run yet',
-                    description: doctorReport
-                      ? `${doctorReport.ok} passing checks. Select Show all to inspect every check.`
-                      : 'Run doctor to verify configuration, state permissions, and transport health.',
-                  }}
-                />
-              </div>
-            </Disclosure>
-          </section>
-
-          <section className="page-section page-section--disclosure">
-            <Disclosure
-              summary="Config and NATS"
-              onToggle={(open) => {
-                if (open && !configLoaded) {
-                  setConfigLoaded(true);
-                  void loadConfigAndTopology();
-                }
-              }}
-            >
-              <div className="inspector__section">
-                <h3>Configuration provenance</h3>
-                <DataTable
-                  columns={CONFIG_COLUMNS}
-                  rows={configState.data}
-                  getKey={(r) => r.key}
-                  status={configState.status}
-                  error={configState.error}
+            {summary?.busMode === 'nats' ? (
+              <>
+                <h3 className="label">NATS stream and buckets</h3>
+                <AsyncRegion
+                  status={topoState.status}
+                  data={topoState.data}
+                  isEmpty={(t) => t === null}
+                  error={topoState.error}
                   onRetry={() => void loadConfigAndTopology()}
-                  empty={{
-                    title: 'No configuration rows',
-                    description: 'Effective configuration keys with secrets redacted appear here.',
-                    command: 'agent-bus config explain',
-                  }}
-                />
+                  empty={{ title: 'NATS topology unavailable', description: 'Stream, buckets and subject grants appear when using NATS.' }}
+                >
+                  {(topo) => (
+                    <>
+                      <KeyValueList items={[{ term: 'Stream', value: topo!.stream, mono: true }]} />
+                      <DataTable
+                        caption="KV buckets"
+                        columns={BUCKET_COLUMNS}
+                        rows={topo!.buckets}
+                        getKey={(b) => b.name}
+                        empty={{ title: 'No KV buckets reported' }}
+                      />
+                      <h3 className="label">Subject grants</h3>
+                      <DataTable
+                        caption="Subject grants"
+                        columns={GRANT_COLUMNS}
+                        rows={topo!.grants}
+                        getKey={(g) => g.subject}
+                        empty={{ title: 'No subject grants reported' }}
+                      />
+                    </>
+                  )}
+                </AsyncRegion>
+              </>
+            ) : null}
+          </Disclosure>
+        </Panel>
 
-                {summary?.busMode === 'nats' ? (
-                  <>
-                    <h3>NATS stream and buckets</h3>
-                    <AsyncRegion
-                      status={topoState.status}
-                      data={topoState.data}
-                      isEmpty={(t) => t === null}
-                      error={topoState.error}
-                      onRetry={() => void loadConfigAndTopology()}
-                      empty={{
-                        title: 'NATS topology unavailable',
-                        description: 'Stream, buckets, and subject grants appear when using NATS.',
-                      }}
-                    >
-                      {(topo) => (
-                        <div className="inspector__section">
-                          <KeyValueList items={[{ term: 'Stream', value: topo!.stream, mono: true }]} />
-                          <DataTable
-                            columns={BUCKET_COLUMNS}
-                            rows={topo!.buckets}
-                            getKey={(b) => b.name}
-                            empty={{ title: 'No KV buckets reported', description: 'JetStream buckets appear here when provisioned.' }}
-                          />
-                          <h3>Subject grants</h3>
-                          <DataTable
-                            columns={GRANT_COLUMNS}
-                            rows={topo!.grants}
-                            getKey={(g) => g.subject}
-                            empty={{
-                              title: 'No subject grants reported',
-                              description: 'Least-privilege subject permissions appear when MCP nats_grants is available.',
-                            }}
-                          />
-                        </div>
-                      )}
-                    </AsyncRegion>
-                  </>
-                ) : null}
-              </div>
-            </Disclosure>
-          </section>
-
-          <section className="page-section">
-            <div className="page-section--compact">
-              <Field id="theme-select" label="Display">
-                <Select<ThemePreference>
-                  id="theme-select"
-                  value={theme}
-                  options={[
-                    { value: 'system', label: 'System' },
-                    { value: 'dark', label: 'Dark' },
-                    { value: 'light', label: 'Light' },
-                  ]}
-                  onValueChange={applyTheme}
-                />
-              </Field>
-            </div>
-          </section>
-        </div>
-      }
-    />
+        <Panel index={5} title="Display">
+          <p className="ck-meta">Theme for this console on this device.</p>
+          <SegmentedControl<ThemePreference>
+            label="Theme"
+            value={theme}
+            options={[
+              { value: 'system', label: 'System' },
+              { value: 'dark', label: 'Dark' },
+              { value: 'light', label: 'Light' },
+            ]}
+            onChange={applyTheme}
+          />
+        </Panel>
+      </div>
+    </BusViewTemplate>
   );
 }

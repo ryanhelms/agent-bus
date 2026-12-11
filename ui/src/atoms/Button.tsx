@@ -1,4 +1,4 @@
-import type { ComponentChildren, JSX } from 'preact';
+import type { ComponentChildren, JSX, Ref } from 'preact';
 
 export type ButtonVariant = 'default' | 'primary' | 'quiet' | 'danger';
 export type ButtonSize = 'sm' | 'md';
@@ -10,6 +10,8 @@ export interface ButtonProps extends Omit<JSX.HTMLAttributes<HTMLButtonElement>,
   readonly disabled?: boolean;
   readonly type?: 'button' | 'submit' | 'reset';
   readonly children: ComponentChildren;
+  /** Function components do not forward `ref`; pass the element ref here. */
+  readonly buttonRef?: Ref<HTMLButtonElement>;
 }
 
 export function Button({
@@ -20,12 +22,13 @@ export function Button({
   type = 'button',
   className,
   children,
+  buttonRef,
   ...rest
 }: ButtonProps) {
   const classes = [
     'btn',
-    variant !== 'default' ? `btn--${variant}` : '',
-    size === 'sm' ? 'btn--sm' : '',
+    variant !== 'default' ? variant : '',
+    size === 'sm' ? 'sm' : '',
     className ?? '',
   ]
     .filter(Boolean)
@@ -34,6 +37,7 @@ export function Button({
   return (
     <button
       {...rest}
+      {...(buttonRef ? { ref: buttonRef } : {})}
       type={type}
       className={classes}
       disabled={disabled || loading}

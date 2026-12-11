@@ -1,0 +1,162 @@
+import { useState } from 'preact/hooks';
+import { Avatar } from '../atoms/Avatar';
+import { Marker } from '../atoms/Marker';
+import { StatusLight } from '../atoms/StatusLight';
+import { Time } from '../atoms/Time';
+import { avatarHostOf, avatarLetters, formatAbsoluteTime, plural, priorityOf } from '../domain/selectors';
+import type { EnvelopeRecord } from '../domain/types';
+
+export interface EnvelopeProps {
+  readonly envelope: EnvelopeRecord;
+  readonly displayName: string;
+  /** The sender's harness id from the roster, when the roster names it. */
+  readonly host?: string | null;
+  readonly leaseActive?: boolean;
+  /** True for a reply drawn under its thread root. */
+  readonly reply?: boolean;
+  readonly index?: number;
+  readonly selected: boolean;
+  readonly highlighted?: boolean;
+  /** The envelope waits for an answer (needs=answer and still open). */
+  readonly waiting?: boolean;
+  readonly showHeld?: boolean;
+  /** The thread root's subject; a reply with the same subject does not repeat it. */
+  readonly rootSubject?: string | null;
+  /** Who or what this replies to, when that is not simply the thread root. */
+  readonly parentLabel?: string | null;
+  readonly canReply?: boolean;
+  readonly canAck?: boolean;
+  readonly ackBusy?: boolean;
+  readonly onSelect: (id: string) => void;
+  readonly onReply?: (id: string) => void;
+  readonly onAck?: (id: string) => void;
+  readonly onJumpParent?: (id: string) => void;
+}
+
+const INTERACTIVE = 'button, a, input, select, textarea, summary';
+
+/**
+ * One envelope on the bus rail: the sender's tile, who sent it, its marker and
+ * time, then the subject and text. Replies sit indented under their root.
+ */
+export function Envelope({
+  envelope,
+  displayName,
+  host = null,
+  leaseActive = false,
+  reply = false,
+  index = 0,
+  selected,
+  highlighted = false,
+  waiting = false,
+  showHeld = false,
+  rootSubject = null,
+  parentLabel = null,
+  canReply = false,
+  canAck = false,
+  ackBusy = false,
+  onSelect,
+  onReply,
+  onAck,
+  onJumpParent,
+}: EnvelopeProps) {
+  const [expanded, setExpanded] = useState(false);
+  const pri = priorityOf(envelope);
+  const longBody = envelope.body.length > 320 || envelope.body.split('\n').length > 4;
+  const expiresLabel = envelope.expiresAt ? formatAbsoluteTime(envelope.expiresAt) : '';
+
+  const subject = envelope.subject.trim();
+  const showSubject =
+    Boolean(subject) && !(reply && rootSubject && subject.toLowerCase() === rootSubject.trim().toLowerCase());
+
+  const classes = ['ck-row', reply ? 'ck-reply' : '', selected ? 'is-sel' : '', highlighted ? 'is-flash' : '']
+    .filter(Boolean)
+    .join(' ');
+
+  const label = displayName || envelope.fromAlias;
+
+  return (
+    <li
+      className={classes}
+      data-timeline-key={envelope.id}
+      data-pri={pri}
+      data-needs={waiting ? '' : undefined}
+      style={{ '--i': String(Math.min(index, 12)) }}
+      onClick={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest(INTERACTIVE)) return;
+        if (typeof window !== 'undefined' && window.getSelection()?.toString()) return;
+        onSelect(envelope.id);
+      }}
+    >
+      <Avatar
+        host={avatarHostOf(envelope.actorKind, host)}
+        letters={avatarLetters(label, envelope.actorKind, host)}
+        small={reply}
+        leaseActive={leaseActive}
+      />
+      <div className="ck-row-b">
+        <p className="ck-row-h">
+          <b className="ck-who">{label}</b>
+          {envelope.actorKind === 'agent' && envelope.operator ? (
+            <span className="ck-sess">for @{envelope.operator.handle}</span>
+          ) : null}
+          <Marker marker={envelope.marker} priority={pri} />
+          {waiting ? (
+            <span className="ck-needs">
+              <StatusLight state="live" />
+              Needs answer
+            </span>
+          ) : envelope.needs === 'ack' && !envelope.handled ? (
+            <span className="ck-needs">
+              <StatusLight state="warn" />
+              Needs ack
+            </span>
+          ) : null}
+          {envelope.timedOut ? <span className="ck-meta ab-meta-fail">Timed out</span> : null}
+          <Time iso={envelope.ts} />
+          {envelope.replyTo && (parentLabel || !reply) ? (
+            <button
+              type="button"
+              className="ck-meta ab-link"
+              onClick={() => onJumpParent?.(envelope.replyTo!)}
+            >
+              reply to <b>{parentLabel || envelope.replyTo.slice(0, 8)}</b>
+            </button>
+          ) : null}
+        </p>
+        {showSubject ? <p className="ck-subject">{subject}</p> : null}
+        {envelope.body ? (
+          <p className={longBody && !expanded ? 'ck-text is-clamped' : 'ck-text'}>{envelope.body}</p>
+        ) : null}
+        {longBody || envelope.refs.length > 0 || showHeld || expiresLabel ? (
+          <div className="ck-row-f">
+            {longBody ? (
+              <button type="button" className="ck-mini" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+                {expanded ? 'Show less' : 'Show all'}
+              </button>
+            ) : null}
+            {envelope.refs.length > 0 ? <span className="ck-meta">{plural(envelope.refs.length, 'ref', 'refs')}</span> : null}
+            {showHeld ? <span className="ck-meta">Held for quiet hours</span> : null}
+            {expiresLabel ? <span className="ck-meta">Expires {expiresLabel}</span> : null}
+          </div>
+        ) : null}
+      </div>
+      <div className="ck-row-tools" role="group" aria-label={`Actions for ${envelope.marker} from ${label}`}>
+        {canReply ? (
+          <button type="button" className={waiting ? 'is-main' : undefined} onClick={() => onReply?.(envelope.id)}>
+            {waiting ? 'Answer' : 'Reply'}
+          </button>
+        ) : null}
+        {canAck ? (
+          <button type="button" disabled={ackBusy} aria-busy={ackBusy ? 'true' : undefined} onClick={() => onAck?.(envelope.id)}>
+            Ack
+          </button>
+        ) : null}
+        <button type="button" aria-pressed={selected ? 'true' : 'false'} onClick={() => onSelect(envelope.id)}>
+          Details
+        </button>
+      </div>
+    </li>
+  );
+}

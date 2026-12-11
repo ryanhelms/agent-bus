@@ -1,7 +1,7 @@
 import { Button } from '../atoms/Button';
 import { Mono } from '../atoms/Mono';
 import { Time } from '../atoms/Time';
-import { allowedExtensionActions, canUnquarantineInUi } from '../domain/selectors';
+import { allowedExtensionActions, canUnquarantineInUi, extensionLight } from '../domain/selectors';
 import type {
   AsyncStatus,
   ExtensionDetailPayload,
@@ -11,11 +11,14 @@ import type {
   UiMode,
 } from '../domain/types';
 import { AsyncRegion } from '../molecules/AsyncRegion';
-import { ConfirmButton } from '../molecules/ConfirmButton';
 import { CopyField } from '../molecules/CopyField';
 import { DataTable, type TableColumn } from '../molecules/DataTable';
 import { Disclosure } from '../molecules/Disclosure';
+import { InlineConfirm } from '../molecules/InlineConfirm';
 import { KeyValueList, type KeyValueItem } from '../molecules/KeyValueList';
+import { StateLine } from '../molecules/StateLine';
+
+export type ExtensionAction = 'pause' | 'resume' | 'restart' | 'unquarantine';
 
 export interface ExtensionLogsViewState {
   readonly name: string | null;
@@ -32,7 +35,8 @@ export interface ExtensionDetailProps {
   readonly detailError: string | null;
   readonly logsState: ExtensionLogsViewState;
   readonly mode: UiMode;
-  readonly busy: boolean;
+  /** Busy per action, so one running action does not lock the others. */
+  readonly isBusy: (action: ExtensionAction) => boolean;
   readonly onRetry: () => void;
   readonly onLoadLogs: (name: string) => void;
   readonly onPause: (name: string) => void;
@@ -64,7 +68,7 @@ export function ExtensionDetail({
   detailError,
   logsState,
   mode,
-  busy,
+  isBusy,
   onRetry,
   onLoadLogs,
   onPause,
@@ -123,36 +127,41 @@ export function ExtensionDetail({
   const logsForThis = logsState.name === extension.name ? logsState : null;
 
   return (
-    <div className="inspector__section">
+    <>
+      <section className="ck-sec">
+        <p className="ck-sec-t">
+          <StateLine state={extensionLight(extension.state)} word={extension.state} />
+          <span className="ck-meta">{extension.type}{extension.runtime ? ` · ${extension.runtime}` : ''}</span>
+        </p>
       {mode === 'operator' && hasActionButtons ? (
-        <div className="inline-form__actions">
+        <div className="actions">
           {allowUiUnquarantine ? (
-            <ConfirmButton
+            <InlineConfirm
               label="Unquarantine"
-              confirmPrompt={`Unquarantine ${extension.name}?`}
+              prompt={`Unquarantine ${extension.name}?`}
               confirmLabel="Unquarantine"
               variant="primary"
-              loading={busy}
+              loading={isBusy('unquarantine')}
               onConfirm={() => onUnquarantine(extension.name)}
             />
           ) : null}
           {actions.canResume ? (
-            <Button variant="primary" size="sm" loading={busy} onClick={() => onResume(extension.name)}>
+            <Button variant="primary" size="sm" loading={isBusy('resume')} onClick={() => onResume(extension.name)}>
               Resume
             </Button>
           ) : null}
           {actions.canPause ? (
-            <Button variant="quiet" size="sm" loading={busy} onClick={() => onPause(extension.name)}>
+            <Button variant="quiet" size="sm" loading={isBusy('pause')} onClick={() => onPause(extension.name)}>
               Pause
             </Button>
           ) : null}
           {actions.canRestart ? (
-            <ConfirmButton
+            <InlineConfirm
               label="Restart"
-              confirmPrompt={`Restart ${extension.name}?`}
+              prompt={`Restart ${extension.name}?`}
               confirmLabel="Restart"
               variant="quiet"
-              loading={busy}
+              loading={isBusy('restart')}
               onConfirm={() => onRestart(extension.name)}
             />
           ) : null}
@@ -160,8 +169,8 @@ export function ExtensionDetail({
       ) : null}
 
       {mode === 'operator' && isQuarantined && !allowUiUnquarantine ? (
-        <div className="inspector__section">
-          <p className="text-muted">
+        <div className="ab-stack-v">
+          <p className="muted">
             {quarantineReason
               ? 'Integrity quarantine must be cleared from the CLI after verifying the package.'
               : 'Quarantine reason is unknown. Clear it from the CLI after inspection.'}
@@ -175,6 +184,7 @@ export function ExtensionDetail({
       ) : null}
 
       {hasFacts ? <KeyValueList items={factItems} /> : null}
+      </section>
 
       <AsyncRegion
         status={detailStatus}
@@ -185,32 +195,34 @@ export function ExtensionDetail({
         onRetry={onRetry}
       >
         {(loaded) => (
-          <div className="inspector__section">
+          <>
             {healthItems.length > 0 ? (
-              <div className="inspector__section">
-                <h3>Health</h3>
+              <section className="ck-sec">
+                <h3 className="label">Health</h3>
                 <KeyValueList items={healthItems} />
-              </div>
+              </section>
             ) : null}
             {loaded && loaded.dlq.length > 0 ? (
-              <div className="inspector__section">
-                <h3>Dead letter queue</h3>
+              <section className="ck-sec">
+                <h3 className="label">Dead letters · {loaded.dlq.length}</h3>
                 <DataTable
                   columns={DLQ_COLUMNS}
                   rows={loaded.dlq}
                   getKey={(d) => d.id ?? `${d.seq}-${d.at ?? ''}-${d.attempts}`}
-                  empty={{ title: 'No dead letters', description: '' }}
+                  caption={`Dead letters for ${extension.name}`}
+                  empty={{ title: 'No dead letters' }}
                 />
-              </div>
+              </section>
             ) : null}
             {healthItems.length === 0 && (!loaded || loaded.dlq.length === 0) ? (
-              <p className="text-muted">No faults or dead letters.</p>
+              <p className="ck-sec muted">No faults or dead letters.</p>
             ) : null}
-          </div>
+          </>
         )}
       </AsyncRegion>
 
       {showLogs ? (
+        <section className="ck-sec">
         <Disclosure
           summary="Logs"
           onToggle={(open) => {
@@ -219,8 +231,8 @@ export function ExtensionDetail({
             }
           }}
         >
-          <div className="inspector__section">
-            <div className="inline-form__actions">
+          <div className="ab-stack-v">
+            <div className="actions">
               <Button
                 variant="quiet"
                 size="sm"
@@ -234,21 +246,22 @@ export function ExtensionDetail({
               status={logsForThis ? logsForThis.status : 'loading'}
               data={logsForThis?.data ?? null}
               isEmpty={(d) => d === null}
-              empty={{ title: 'No stderr lines.', description: '' }}
+              empty={{ title: 'No stderr lines' }}
               error={logsForThis?.error ?? null}
               onRetry={() => onLoadLogs(extension.name)}
             >
               {(loaded) =>
                 loaded && loaded.lines.length > 0 ? (
-                  <pre className="log-block">{loaded.lines.join('\n')}</pre>
+                  <pre className="ab-json">{loaded.lines.join('\n')}</pre>
                 ) : (
-                  <p className="text-muted">No stderr lines.</p>
+                  <p className="muted">No stderr lines.</p>
                 )
               }
             </AsyncRegion>
           </div>
         </Disclosure>
+        </section>
       ) : null}
-    </div>
+    </>
   );
 }

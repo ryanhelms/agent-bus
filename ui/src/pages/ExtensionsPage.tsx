@@ -1,209 +1,195 @@
-import { useEffect, useState } from 'preact/hooks';
 import { Badge } from '../atoms/Badge';
+import { Button } from '../atoms/Button';
 import { Mono } from '../atoms/Mono';
 import { EmptyCell } from '../atoms/Primitives';
+import { StatusLight } from '../atoms/StatusLight';
 import { Time } from '../atoms/Time';
-import { extensionMatchesFilter } from '../domain/selectors';
-import type { ExtensionRecord, ExtensionState, SupervisorNodeRecord } from '../domain/types';
+import {
+  allowedExtensionActions,
+  extensionLight,
+  extensionMatchesFilter,
+  extensionNeedsAttention,
+} from '../domain/selectors';
+import type { ExtensionRecord, SupervisorNodeRecord } from '../domain/types';
+import { AsyncRegion } from '../molecules/AsyncRegion';
 import { DataTable, type TableColumn } from '../molecules/DataTable';
 import { Disclosure } from '../molecules/Disclosure';
-import { FilterBar, type FilterDef } from '../molecules/FilterBar';
-import { StatusBadge, type StatusTone } from '../molecules/StatusBadge';
+import { InlineConfirm } from '../molecules/InlineConfirm';
+import { KeyValueList } from '../molecules/KeyValueList';
+import { SegmentedControl } from '../molecules/SegmentedControl';
 import { ViewHeader } from '../molecules/ViewHeader';
-import { ExtensionDetail } from '../organisms/ExtensionDetail';
-import { Inspector } from '../organisms/Inspector';
 import {
-  extensionDetailSignal,
-  extensionLogsSignal,
+  isBusy,
   loadErrorSignal,
   loadExtensionDetail,
-  loadExtensionLogs,
   loadStatusSignal,
   modeSignal,
   refreshSnapshot,
-  resetExtensionLogs,
   routeSignal,
   runOperatorAction,
   selectItem,
   setQueryParam,
   snapshotSignal,
 } from '../state/store';
-import { TableViewTemplate } from '../templates/TableViewTemplate';
+import { BusViewTemplate } from '../templates/BusViewTemplate';
 
-const EXT_TONES: Readonly<Record<ExtensionState, StatusTone>> = {
-  discovered: 'plain',
-  hydrating: 'plain',
-  verifying: 'plain',
-  starting: 'plain',
-  handshaking: 'plain',
-  ready: 'plain',
-  draining: 'plain',
-  running: 'plain',
-  idle: 'plain',
-  stopped: 'muted',
-  paused: 'warn',
-  degraded: 'warn',
-  backoff: 'warn',
-  quarantined: 'bad',
-  unsupported: 'bad',
-  failing: 'bad',
-};
-
-const EXT_COLUMNS: readonly TableColumn<ExtensionRecord>[] = [
-  { key: 'name', header: 'Name', render: (e) => <Mono value={e.name} ellipsis /> },
-  { key: 'runtime', header: 'Runtime', render: (e) => e.runtime ?? e.type },
-  { key: 'mode', header: 'Mode', render: (e) => e.mode },
-  {
-    key: 'state',
-    header: 'State',
-    render: (e) => <StatusBadge<ExtensionState> value={e.state} tones={EXT_TONES} />,
-  },
-  { key: 'checkpoint', header: 'Checkpoint', render: (e) => <Mono value={String(e.checkpoint)} /> },
-  {
-    key: 'lag',
-    header: 'Lag',
-    render: (e) => (e.lag !== null ? <Mono value={String(e.lag)} /> : <EmptyCell />),
-    hasValue: (e) => e.lag !== null,
-  },
-  {
-    key: 'dlq',
-    header: 'DLQ',
-    render: (e) =>
-      e.dlqCount > 0 ? <Badge tone="bad">{e.dlqCount}</Badge> : <Mono value="0" />,
-  },
-];
+type ExtFilter = '' | 'attention' | 'paused' | 'ready';
 
 const SUPERVISOR_COLUMNS: readonly TableColumn<SupervisorNodeRecord>[] = [
   { key: 'supervisor', header: 'Supervisor', render: (n) => <Mono value={n.supervisorId} ellipsis /> },
   { key: 'version', header: 'Version', render: (n) => (n.version ? <Mono value={n.version} /> : <EmptyCell />) },
-  {
-    key: 'runtimes',
-    header: 'Runtimes',
-    render: (n) => (n.runtimes.length > 0 ? n.runtimes.join(', ') : <EmptyCell />),
-  },
+  { key: 'runtimes', header: 'Runtimes', render: (n) => (n.runtimes.length > 0 ? n.runtimes.join(', ') : <EmptyCell />) },
   {
     key: 'leases',
     header: 'Leases',
     render: (n) => (n.activeLeases.length > 0 ? <Mono value={n.activeLeases.join(', ')} /> : <EmptyCell />),
   },
-  {
-    key: 'updated',
-    header: 'Updated',
-    render: (n) => <Time iso={n.updatedAt} emptyCell />,
-    hasValue: (n) => Boolean(n.updatedAt),
-  },
+  { key: 'updated', header: 'Updated', render: (n) => <Time iso={n.updatedAt} emptyCell />, hasValue: (n) => Boolean(n.updatedAt) },
 ];
 
+/** Runs an extension action with its own busy key, then refreshes the open detail. */
+export function runExtensionAction(action: 'pause' | 'resume' | 'restart' | 'unquarantine', name: string): void {
+  const verb = { pause: 'paused', resume: 'resumed', restart: 'restarted', unquarantine: 'released from quarantine' }[action];
+  void runOperatorAction(
+    `extension_${action}`,
+    { name },
+    { success: `${name} ${verb}.`, failure: `Could not ${action} ${name}` },
+  ).then((res) => {
+    if (res.ok && routeSignal.value.selection?.kind === 'extension' && routeSignal.value.selection.name === name) {
+      void loadExtensionDetail(name);
+    }
+  });
+}
+
+/** Extensions: bridges, wiretaps and taps, with their state, checkpoint and dead letters. */
 export function ExtensionsPage() {
   const snap = snapshotSignal.value;
   const status = loadStatusSignal.value;
   const error = loadErrorSignal.value;
   const route = routeSignal.value;
   const mode = modeSignal.value;
-  const detailState = extensionDetailSignal.value;
-  const logsState = extensionLogsSignal.value;
-  const [busy, setBusy] = useState(false);
 
-  const stateFilter = route.params['state'] ?? '';
-  const allExtensions = snap?.extensions ?? [];
+  const raw = route.params['state'] ?? '';
+  const filter: ExtFilter = raw === 'attention' || raw === 'paused' || raw === 'ready' ? raw : '';
+  const all = snap?.extensions ?? [];
   const supervisors = snap?.supervisors ?? [];
-  const filtered = allExtensions.filter((e) => extensionMatchesFilter(e, stateFilter));
+  const shown = all.filter((e) => extensionMatchesFilter(e, filter));
+  const selected = route.selection?.kind === 'extension' ? route.selection.name : null;
+  const count = (f: ExtFilter): number => all.filter((e) => extensionMatchesFilter(e, f)).length;
 
-  const sel = route.selection;
-  const selectedExt =
-    sel?.kind === 'extension'
-      ? allExtensions.find((e) => e.name === sel.name) ?? null
-      : null;
-
-  useEffect(() => {
-    resetExtensionLogs();
-    if (selectedExt) {
-      void loadExtensionDetail(selectedExt.name);
-    }
-  }, [selectedExt?.name]);
-
-  const filters: readonly FilterDef<'state'>[] = [
-    {
-      key: 'state',
-      label: 'State',
-      value: stateFilter,
-      options: [
-        { value: '', label: 'All states' },
-        { value: 'attention', label: 'Needs attention' },
-        { value: 'paused', label: 'Paused or stopped' },
-        { value: 'ready', label: 'Ready' },
-      ],
-    },
-  ];
-
-  const runExtAction = (action: string, name: string): void => {
-    setBusy(true);
-    void runOperatorAction(action, { name })
-      .then((ok) => {
-        if (ok) void loadExtensionDetail(name);
-      })
-      .finally(() => setBusy(false));
+  const card = (ext: ExtensionRecord, n: number) => {
+    const bad = extensionNeedsAttention(ext);
+    const acts = allowedExtensionActions(ext);
+    const isSel = selected === ext.name;
+    return (
+      <article
+        key={ext.name}
+        className={isSel ? 'ck-card is-sel' : 'ck-card'}
+        data-tone={bad ? 'fail' : undefined}
+        style={{ '--i': String(Math.min(n, 12)) }}
+      >
+        <header className="ck-card-h">
+          <StatusLight state={extensionLight(ext.state)} />
+          <h3>{ext.name}</h3>
+          <Badge tone={extensionLight(ext.state) === 'ok' ? 'ok' : extensionLight(ext.state) === 'fail' ? 'bad' : 'neutral'}>{ext.state}</Badge>
+          {bad ? <Badge tone="warn">Needs attention</Badge> : null}
+        </header>
+        <KeyValueList
+          inline
+          items={[
+            { term: 'Runtime', value: ext.runtime ?? ext.type },
+            { term: 'Mode', value: ext.mode },
+            { term: 'Checkpoint', value: String(ext.checkpoint), mono: true },
+            { term: 'Lag', value: ext.lag !== null ? String(ext.lag) : null, mono: true },
+            { term: 'Dead letters', value: String(ext.dlqCount), mono: true, ...(ext.dlqCount > 0 ? { tone: 'fail' as const } : {}) },
+          ]}
+        />
+        <div className="actions">
+          {mode === 'operator' && acts.canResume ? (
+            <Button size="sm" variant="primary" loading={isBusy('extension_resume', ext.name)} onClick={() => runExtensionAction('resume', ext.name)}>
+              Resume
+            </Button>
+          ) : null}
+          {mode === 'operator' && acts.canPause ? (
+            <Button size="sm" loading={isBusy('extension_pause', ext.name)} onClick={() => runExtensionAction('pause', ext.name)}>
+              Pause
+            </Button>
+          ) : null}
+          {mode === 'operator' && acts.canRestart ? (
+            <InlineConfirm
+              label="Restart"
+              prompt={`Restart ${ext.name}?`}
+              confirmLabel="Restart"
+              loading={isBusy('extension_restart', ext.name)}
+              onConfirm={() => runExtensionAction('restart', ext.name)}
+            />
+          ) : null}
+          <Button
+            size="sm"
+            variant="quiet"
+            aria-pressed={isSel ? 'true' : 'false'}
+            onClick={() => selectItem({ kind: 'extension', name: ext.name })}
+          >
+            Details
+          </Button>
+        </div>
+      </article>
+    );
   };
 
   return (
-    <TableViewTemplate
-      header={<ViewHeader title="Extensions" subtitle="Backbone bridges, wiretaps, checkpoints, and dead-letter queues" />}
-      filters={<FilterBar filters={filters} onChange={(k, v) => setQueryParam(k, v)} />}
-      content={
-        <div>
-          <DataTable
-            columns={EXT_COLUMNS}
-            rows={filtered}
-            getKey={(e) => e.name}
-            status={status}
-            error={error}
-            selectedKey={selectedExt?.name ?? null}
-            onSelect={(e) => selectItem({ kind: 'extension', name: e.name })}
-            onRetry={() => void refreshSnapshot()}
-            empty={{
-              title: 'No backbone extensions configured',
-              description: 'Configured bridges and wiretaps report checkpoints and DLQ depth here.',
-              command: 'agent-bus extension list',
-            }}
-          />
-          {supervisors.length > 0 ? (
-            <section className="page-section page-section--disclosure">
-              <Disclosure summary={`Supervisors (${supervisors.length})`}>
-                <DataTable
-                  columns={SUPERVISOR_COLUMNS}
-                  rows={supervisors}
-                  getKey={(n) => n.supervisorId}
-                  fit
-                  empty={{ title: 'No active supervisors', description: '' }}
-                />
-              </Disclosure>
-            </section>
-          ) : null}
-        </div>
-      }
-      inspector={
-        selectedExt ? (
-          <Inspector title={selectedExt.name} onClose={() => selectItem(null)}>
-            <ExtensionDetail
-              key={selectedExt.name}
-              extension={selectedExt}
-              supervisorCount={supervisors.length}
-              detailStatus={detailState.status}
-              detail={detailState.data}
-              detailError={detailState.error}
-              logsState={logsState}
-              mode={mode}
-              busy={busy}
-              onRetry={() => void loadExtensionDetail(selectedExt.name)}
-              onLoadLogs={(name) => void loadExtensionLogs(name)}
-              onPause={(name) => runExtAction('extension_pause', name)}
-              onResume={(name) => runExtAction('extension_resume', name)}
-              onRestart={(name) => runExtAction('extension_restart', name)}
-              onUnquarantine={(name) => runExtAction('extension_unquarantine', name)}
+    <BusViewTemplate
+      header={
+        <ViewHeader
+          title="Extensions"
+          subtitle="Bridges, wiretaps and taps: their state, checkpoint and dead letters."
+          actions={
+            <SegmentedControl<ExtFilter>
+              label="State"
+              value={filter}
+              options={[
+                { value: '', label: 'All states' },
+                { value: 'attention', label: 'Needs attention', count: count('attention') },
+                { value: 'paused', label: 'Paused or stopped', count: count('paused') },
+                { value: 'ready', label: 'Ready', count: count('ready') },
+              ]}
+              onChange={(v) => setQueryParam('state', v)}
             />
-          </Inspector>
-        ) : null
+          }
+        />
       }
-    />
+    >
+      <AsyncRegion
+        status={status}
+        data={shown}
+        isEmpty={(list) => list.length === 0}
+        error={error}
+        onRetry={() => void refreshSnapshot()}
+        empty={
+          filter && all.length > 0
+            ? { title: 'No extensions in this state', description: 'Choose “All states” to see every extension.' }
+            : {
+                title: 'No extensions configured',
+                description: 'Configured bridges and wiretaps report checkpoints and dead letters here.',
+                command: 'agent-bus extension list',
+              }
+        }
+      >
+        {(list) => <div className="ck-cards">{list.map(card)}</div>}
+      </AsyncRegion>
+      {supervisors.length > 0 ? (
+        <section className="ck-block" style={{ '--i': '1' }}>
+          <Disclosure summary={`Supervisors (${supervisors.length})`}>
+            <DataTable
+              caption="Supervisors"
+              columns={SUPERVISOR_COLUMNS}
+              rows={supervisors}
+              getKey={(n) => n.supervisorId}
+              empty={{ title: 'No active supervisors' }}
+            />
+          </Disclosure>
+        </section>
+      ) : null}
+    </BusViewTemplate>
   );
 }

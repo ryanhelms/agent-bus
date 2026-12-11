@@ -1,6 +1,8 @@
 import { Button } from '../atoms/Button';
+import { Marker } from '../atoms/Marker';
 import { Mono } from '../atoms/Mono';
 import { Time } from '../atoms/Time';
+import { priorityOf } from '../domain/selectors';
 import type { EnvelopeRecord } from '../domain/types';
 import { ActorName } from '../molecules/ActorName';
 import { CopyField } from '../molecules/CopyField';
@@ -12,6 +14,8 @@ export interface EnvelopeDetailProps {
   readonly displayName: string;
   readonly canReply?: boolean;
   readonly canAck?: boolean;
+  readonly ackBusy?: boolean;
+  readonly waiting?: boolean;
   readonly showDelivery?: boolean;
   readonly activeThreadFilter?: string | null;
   readonly onReply?: (id: string) => void;
@@ -24,6 +28,8 @@ export function EnvelopeDetail({
   displayName,
   canReply = false,
   canAck = false,
+  ackBusy = false,
+  waiting = false,
   showDelivery = false,
   activeThreadFilter = null,
   onReply,
@@ -62,12 +68,12 @@ export function EnvelopeDetail({
     {
       term: 'Thread',
       value: envelope.thread ? (
-        <span className="thread-field">
+        <span className="ab-inline-v">
           <Mono value={envelope.thread} />
           {onShowThread && activeThreadFilter !== envelope.thread ? (
             <button
               type="button"
-              className="envelope-row__link"
+              className="ck-mini"
               onClick={() => onShowThread(envelope.thread!)}
             >
               Show thread
@@ -85,7 +91,7 @@ export function EnvelopeDetail({
       term: 'Refs',
       value:
         envelope.refs.length > 0 ? (
-          <div className="inspector__section">
+          <div className="ab-stack-v">
             {envelope.refs.map((ref) => (
               <CopyField key={ref} value={ref} label={`Copy ref ${ref}`} truncate={16} />
             ))}
@@ -128,31 +134,43 @@ export function EnvelopeDetail({
   }));
 
   return (
-    <div className="inspector__section">
-      {(canReply && onReply) || (canAck && onAck) ? (
-        <div className="inline-form__actions">
-          {canReply && onReply ? (
-            <Button size="sm" variant="primary" onClick={() => onReply(envelope.id)}>
-              Reply
-            </Button>
-          ) : null}
-          {canAck && onAck ? (
-            <Button size="sm" onClick={() => onAck(envelope.id)}>
-              Ack
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
-      <KeyValueList items={items} />
+    <>
+      <section className="ck-sec">
+        <p className="ck-sec-t">
+          <Marker marker={envelope.marker} priority={priorityOf(envelope)} />
+          <span>{envelope.subject || 'No subject'}</span>
+        </p>
+        {envelope.body ? <p className="ck-text">{envelope.body}</p> : null}
+        {(canReply && onReply) || (canAck && onAck) ? (
+          <div className="actions">
+            {canReply && onReply ? (
+              <Button size="sm" variant="primary" onClick={() => onReply(envelope.id)}>
+                {waiting ? 'Answer' : 'Reply'}
+              </Button>
+            ) : null}
+            {canAck && onAck ? (
+              <Button size="sm" loading={ackBusy} onClick={() => onAck(envelope.id)}>
+                Ack
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
+      <section className="ck-sec">
+        <h3 className="label">Envelope</h3>
+        <KeyValueList items={items} />
+      </section>
       {fieldEntries.length > 0 ? (
-        <div className="inspector__section">
-          <h3>Fields</h3>
+        <section className="ck-sec">
+          <h3 className="label">Fields</h3>
           <KeyValueList items={fieldEntries} />
-        </div>
+        </section>
       ) : null}
-      <Disclosure summary="Raw JSON">
-        <pre className="inspector__json">{JSON.stringify(envelope, null, 2)}</pre>
-      </Disclosure>
-    </div>
+      <section className="ck-sec">
+        <Disclosure summary="Raw JSON">
+          <pre className="ab-json">{JSON.stringify(envelope, null, 2)}</pre>
+        </Disclosure>
+      </section>
+    </>
   );
 }

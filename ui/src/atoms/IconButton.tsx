@@ -1,35 +1,20 @@
 import type { JSX } from 'preact';
-import { Button, type ButtonSize, type ButtonVariant } from './Button';
 import { Icon, type IconName } from './Icon';
 
-export interface IconButtonProps extends Omit<JSX.HTMLAttributes<HTMLButtonElement>, 'size' | 'aria-label'> {
+export interface IconButtonProps extends Omit<JSX.HTMLAttributes<HTMLButtonElement>, 'aria-label'> {
   readonly icon: IconName;
   readonly label: string;
-  readonly variant?: ButtonVariant;
-  readonly size?: ButtonSize;
+  /** Quiet buttons have no border until hovered. */
+  readonly quiet?: boolean;
   readonly disabled?: boolean;
 }
 
-export function IconButton({
-  icon,
-  label,
-  variant = 'quiet',
-  size = 'sm',
-  disabled = false,
-  className,
-  ...rest
-}: IconButtonProps) {
+/** A square icon-only button. The label is its accessible name and its tooltip. */
+export function IconButton({ icon, label, quiet = false, disabled = false, className, ...rest }: IconButtonProps) {
+  const cls = ['ck-icon-btn', quiet ? 'quiet' : '', className ?? ''].filter(Boolean).join(' ');
   return (
-    <Button
-      {...rest}
-      variant={variant}
-      size={size}
-      disabled={disabled}
-      aria-label={label}
-      title={label}
-      className={className ? `btn--icon ${className}` : 'btn--icon'}
-    >
+    <button {...rest} type="button" className={cls} disabled={disabled} aria-label={label} title={label}>
       <Icon name={icon} />
-    </Button>
+    </button>
   );
 }

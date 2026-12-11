@@ -1,19 +1,20 @@
-import { useState } from 'preact/hooks';
 import { Badge } from '../atoms/Badge';
 import { Button } from '../atoms/Button';
 import { Mono } from '../atoms/Mono';
 import { EmptyCell } from '../atoms/Primitives';
 import { Time } from '../atoms/Time';
-import { resolveActors } from '../domain/selectors';
-import type { ProtocolAdoptionRow, ProtocolVersion } from '../domain/types';
+import { plural, resolveActors } from '../domain/selectors';
+import type { ProtocolVersion } from '../domain/types';
 import { ActorName } from '../molecules/ActorName';
+import { AsyncRegion } from '../molecules/AsyncRegion';
 import { CopyField } from '../molecules/CopyField';
 import { DataTable, type TableColumn } from '../molecules/DataTable';
 import { Disclosure } from '../molecules/Disclosure';
-import { KeyValueList, type KeyValueItem } from '../molecules/KeyValueList';
-import { StatusBadge } from '../molecules/StatusBadge';
+import { KeyValueList } from '../molecules/KeyValueList';
+import { StateLine } from '../molecules/StateLine';
 import { ViewHeader } from '../molecules/ViewHeader';
 import {
+  isBusy,
   loadErrorSignal,
   loadStatusSignal,
   modeSignal,
@@ -23,45 +24,42 @@ import {
   setQueryParam,
   snapshotSignal,
 } from '../state/store';
-import { TableViewTemplate } from '../templates/TableViewTemplate';
+import { BusViewTemplate } from '../templates/BusViewTemplate';
 
+/** Protocol: the signed revision in force, its history, and which identities hold it. */
 export function ProtocolPage() {
   const snap = snapshotSignal.value;
   const status = loadStatusSignal.value;
   const error = loadErrorSignal.value;
   const route = routeSignal.value;
   const mode = modeSignal.value;
-  const [reloading, setReloading] = useState(false);
 
   const head = snap?.protocol.head ?? null;
   const versions = snap?.protocol.versions ?? [];
   const adoption = snap?.protocol.adoption ?? [];
-  const identities = snap?.identities ?? [];
-  const showAllAdoption = route.params['adoption'] === 'all';
-  const visibleAdoption = showAllAdoption ? adoption : adoption.filter((a) => a.lagging);
-
+  const lagging = adoption.filter((a) => a.lagging);
+  const showAll = route.params['adoption'] === 'all';
+  const fleet = showAll ? adoption : lagging;
   const actors = resolveActors(
-    [
-      ...versions.flatMap((v) => (v.publishedBy ? [v.publishedBy] : [])),
-      ...visibleAdoption.map((a) => a.identity),
-    ],
-    identities,
+    [...versions.flatMap((v) => (v.publishedBy ? [v.publishedBy] : [])), ...fleet.map((a) => a.identity)],
+    snap?.identities ?? [],
   );
 
   const versionColumns: readonly TableColumn<ProtocolVersion>[] = [
-    { key: 'seq', header: 'Sequence', render: (v) => <Mono value={String(v.sequence)} /> },
-    { key: 'rev', header: 'Revision', render: (v) => <Mono value={v.revision} ellipsis /> },
+    { key: 'seq', header: 'Sequence', numeric: true, render: (v) => String(v.sequence) },
+    { key: 'rev', header: 'Revision', render: (v) => <Mono value={v.revision} truncate={24} /> },
     {
       key: 'by',
       header: 'Published by',
       render: (v) => {
         if (!v.publishedBy) return <EmptyCell />;
-        const resolved = actors.get(v.publishedBy);
+        const a = actors.get(v.publishedBy);
         return (
           <ActorName
-            displayName={resolved?.displayName ?? v.publishedBy}
-            actorKind={resolved?.actorKind ?? 'agent'}
-            operator={resolved?.operator ?? null}
+            displayName={a?.displayName ?? v.publishedBy}
+            actorKind={a?.actorKind ?? 'agent'}
+            operator={a?.operator ?? null}
+            host={a?.host ?? null}
             addressTitle={v.publishedBy}
           />
         );
@@ -72,65 +70,24 @@ export function ProtocolPage() {
     {
       key: 'state',
       header: 'State',
-      render: (v) => <StatusBadge value={v.state} tones={{ active: 'plain', superseded: 'plain' }} />,
+      render: (v) => (v.state === 'active' ? <Badge tone="ok">active</Badge> : <Badge>superseded</Badge>),
     },
   ];
-
-  const adoptionColumns: readonly TableColumn<ProtocolAdoptionRow>[] = [
-    {
-      key: 'identity',
-      header: 'Identity',
-      render: (a) => {
-        const resolved = actors.get(a.identity);
-        return (
-          <ActorName
-            displayName={resolved?.displayName ?? a.identity}
-            actorKind={resolved?.actorKind ?? 'agent'}
-            operator={resolved?.operator ?? null}
-            addressTitle={a.identity}
-          />
-        );
-      },
-    },
-    {
-      key: 'seq',
-      header: 'Sequence held',
-      render: (a) => (a.sequenceHeld !== null ? <Mono value={String(a.sequenceHeld)} /> : <EmptyCell />),
-    },
-    {
-      key: 'status',
-      header: 'Status',
-      render: (a) => (a.lagging ? <Badge tone="warn">lagging</Badge> : <span className="text-plain">current</span>),
-    },
-  ];
-
-  const headItems: KeyValueItem[] = head
-    ? [
-        { term: 'Active id', value: head.id, mono: true },
-        {
-          term: 'Revision',
-          value: head.revision ? <CopyField value={head.revision} label="Copy full revision digest" truncate={18} /> : null,
-        },
-        { term: 'Sequence', value: String(head.sequence), mono: true },
-        { term: 'Activated at', value: head.activatedAt ? <Time iso={head.activatedAt} /> : null },
-      ]
-    : [];
 
   return (
-    <TableViewTemplate
+    <BusViewTemplate
       header={
         <ViewHeader
           title="Protocol"
-          subtitle="Active signed protocol revision, history, and fleet adoption"
+          subtitle="The signed protocol revision in force, its history, and fleet adoption."
           actions={
             mode === 'operator' ? (
               <Button
                 size="sm"
-                loading={reloading}
-                onClick={() => {
-                  setReloading(true);
-                  void runOperatorAction('protocol_reload').finally(() => setReloading(false));
-                }}
+                loading={isBusy('protocol_reload')}
+                onClick={() =>
+                  void runOperatorAction('protocol_reload', {}, { success: 'Protocol reloaded.', failure: 'Could not reload the protocol' })
+                }
               >
                 Reload
               </Button>
@@ -138,71 +95,114 @@ export function ProtocolPage() {
           }
         />
       }
-      content={
-        <div>
-          {headItems.length > 0 ? (
-            <section className="page-section">
-              <KeyValueList items={headItems} />
-              {head && head.rules.length > 0 ? (
-                <Disclosure summary={`Rules and markers (${head.rules.length})`}>
-                  <KeyValueList
-                    items={head.rules.map((r) => ({
-                      term: r.marker,
-                      value: r.summary,
-                    }))}
-                  />
-                </Disclosure>
-              ) : null}
-            </section>
-          ) : null}
-
-          <section className="page-section">
-            <h2>Versions</h2>
-            <DataTable
-              columns={versionColumns}
-              rows={versions}
-              getKey={(v) => `${v.sequence}-${v.revision}`}
-              status={status}
-              error={error}
-              onRetry={() => void refreshSnapshot()}
-              empty={{
-                title: 'No published protocol versions',
-                description: 'Publish signed protocol bundles from the CLI to govern markers and routes.',
-                command: 'agent-bus protocol show',
-              }}
-            />
-          </section>
-
-          <section className="page-section">
-            <h2>Fleet adoption</h2>
-            <DataTable
-              columns={adoptionColumns}
-              rows={visibleAdoption}
-              getKey={(a) => a.identity}
-              status={status}
-              error={error}
-              onRetry={() => void refreshSnapshot()}
-              empty={{
-                title: showAllAdoption ? 'No tracked identities' : 'No lagging identities',
-                description: showAllAdoption
-                  ? 'Connected peers report their held protocol sequence here.'
-                  : 'All tracked identities hold the active protocol sequence.',
-              }}
-            />
-            {adoption.length > 0 ? (
-              <div className="inline-form__actions">
-                <Button
-                  variant="quiet"
-                  size="sm"
-                  onClick={() => setQueryParam('adoption', showAllAdoption ? '' : 'all')}
-                >
-                  {showAllAdoption ? 'Show lagging only' : `Show all (${adoption.length})`}
-                </Button>
+    >
+      <AsyncRegion
+        status={status}
+        data={head}
+        isEmpty={(h) => h === null}
+        error={error}
+        onRetry={() => void refreshSnapshot()}
+        empty={{
+          title: 'No active protocol',
+          description: 'Publish a signed protocol bundle from the CLI to govern markers and routes.',
+          command: 'agent-bus protocol show',
+        }}
+      >
+        {(h) => (
+          <section className="ck-block" style={{ '--i': '0' }}>
+            <dl className="ck-stats">
+              <div>
+                <dt>Active id</dt>
+                <dd>{h!.id}</dd>
               </div>
+              <div>
+                <dt>Revision</dt>
+                <dd>{h!.revision ? <CopyField value={h!.revision} label="Copy the full revision digest" truncate={18} /> : 'none'}</dd>
+              </div>
+              <div>
+                <dt>Sequence</dt>
+                <dd>{h!.sequence}</dd>
+              </div>
+              {h!.activatedAt ? (
+                <div>
+                  <dt>Activated</dt>
+                  <dd>
+                    <Time iso={h!.activatedAt} />
+                  </dd>
+                </div>
+              ) : null}
+            </dl>
+            {h!.rules.length > 0 ? (
+              <Disclosure summary={`Rules and markers (${h!.rules.length})`}>
+                <KeyValueList items={h!.rules.map((r) => ({ term: r.marker, value: r.summary }))} />
+              </Disclosure>
             ) : null}
           </section>
+        )}
+      </AsyncRegion>
+
+      <section className="ck-block" style={{ '--i': '1' }}>
+        <div className="ck-block-h">
+          <h2>Versions</h2>
+          <span className="ck-meta">{plural(versions.length, 'version', 'versions')}</span>
         </div>
-      }
-    />
+        <DataTable
+          caption="Protocol versions"
+          columns={versionColumns}
+          rows={versions}
+          getKey={(v) => `${v.sequence}-${v.revision}`}
+          status={status}
+          error={error}
+          onRetry={() => void refreshSnapshot()}
+          empty={{ title: 'No published protocol versions', command: 'agent-bus protocol show' }}
+        />
+      </section>
+
+      <section className="ck-block" style={{ '--i': '2' }}>
+        <div className="ck-block-h">
+          <h2>Fleet adoption</h2>
+          {lagging.length > 0 ? (
+            <StateLine state="warn" word={`${plural(lagging.length, 'identity', 'identities')} lagging`} />
+          ) : adoption.length > 0 ? (
+            <StateLine state="ok" word="every identity is current" />
+          ) : null}
+        </div>
+        {fleet.length > 0 ? (
+          <ul className="ck-fleet">
+            {fleet.map((row, n) => {
+              const a = actors.get(row.identity);
+              return (
+                <li key={row.identity} style={{ '--i': String(Math.min(n, 12)) }}>
+                  <span className="ck-f-t">
+                    <ActorName
+                      displayName={a?.displayName ?? row.identity}
+                      actorKind={a?.actorKind ?? 'agent'}
+                      operator={a?.operator ?? null}
+                      host={a?.host ?? null}
+                      addressTitle={row.identity}
+                    />
+                  </span>
+                  <span className="ck-meta">
+                    {row.sequenceHeld !== null ? `holds sequence ${row.sequenceHeld}` : 'sequence unknown'}
+                  </span>
+                  <StateLine state={row.lagging ? 'warn' : 'ok'} word={row.lagging ? 'lagging' : 'current'} />
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <p className="muted">
+            {showAll ? 'No identity reports its protocol sequence yet.' : 'Every tracked identity holds the active sequence.'}
+          </p>
+        )}
+        {adoption.length > 0 && adoption.length !== lagging.length ? (
+          <div className="actions">
+            <Button size="sm" variant="quiet" onClick={() => setQueryParam('adoption', showAll ? '' : 'all')}>
+              {showAll ? 'Show lagging only' : `Show all (${adoption.length})`}
+            </Button>
+          </div>
+        ) : null}
+      </section>
+    </BusViewTemplate>
   );
 }

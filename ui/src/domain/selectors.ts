@@ -1,10 +1,13 @@
 import type {
+  BusRecordItem,
   AdapterState,
+  AvatarHost,
   AppRoute,
   EnvelopeRecord,
   ExtensionRecord,
   ExtensionState,
   IdentityRecord,
+  LightState,
   NavTab,
   OperatorAttribution,
   PriorityClass,
@@ -35,25 +38,12 @@ const ACTIONABLE_MARKERS = new Set([
   'VERIFY-REQUEST',
 ]);
 
-const VALID_TABS: readonly NavTab[] = [
-  'trace',
-  'peers',
-  'records',
-  'protocol',
-  'extensions',
-  'enrollment',
-  'health',
-];
+const BUS_VIEWS: readonly NavTab[] = ['agents', 'records', 'protocol', 'extensions', 'enrollment', 'health'];
 
 export function priorityOf(env: Pick<EnvelopeRecord, 'marker' | 'needs' | 'timedOut'>): PriorityClass {
   if (env.timedOut || CONTROL_MARKERS.has(env.marker)) return 'control';
   if (env.needs !== 'none' || ACTIONABLE_MARKERS.has(env.marker)) return 'actionable';
   return 'info';
-}
-
-export function isLagging(sequenceHeld: number | null, headSequence: number): boolean {
-  if (headSequence <= 0) return false;
-  return sequenceHeld === null || sequenceHeld < headSequence;
 }
 
 export function unreadPriorityCount(envelopes: readonly EnvelopeRecord[]): number {
@@ -246,6 +236,10 @@ export interface ResolvedActor {
   readonly displayName: string;
   readonly actorKind: 'operator' | 'agent';
   readonly operator: OperatorAttribution | null;
+  /** The harness id from the roster, or null when the roster does not name this address. */
+  readonly host: string | null;
+  /** True only when the roster names this exact identity with an active lease. */
+  readonly leaseActive: boolean;
 }
 
 /**
@@ -283,6 +277,8 @@ export function resolveActors(
       displayName: labels.get(input.address) ?? input.address,
       actorKind: input.actorKind,
       operator: input.operator ?? null,
+      host: idByAddr.get(input.address)?.host ?? null,
+      leaseActive: idByAddr.get(input.address)?.active ?? false,
     });
   }
   return out;
@@ -603,27 +599,38 @@ export function serializeSelectionParam(sel: SelectionTarget | null): string | n
   }
 }
 
+/**
+ * Routes are plain paths after the hash:
+ *   #/inbox  #/requests  #/timeouts  #/room/<name>  #/direct/<peer>   (the conversation)
+ *   #/agents  #/records  #/protocol  #/extensions  #/enrollment  #/health   (bus views)
+ * Older links (#/trace/room/<name>, #/peers, ...) still open the same place.
+ */
 export function parseHashRoute(hash: string): AppRoute {
   const cleaned = hash.replace(/^#\/?/, '');
   const [pathPart = '', queryPart = ''] = cleaned.split('?');
-  const segments = pathPart.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
-
-  const first = segments[0] ?? 'trace';
-  const tab: NavTab = (VALID_TABS as readonly string[]).includes(first) ? (first as NavTab) : 'trace';
-
-  let trace: TraceScope = { kind: 'inbox' };
-  if (tab === 'trace') {
-    const sub = segments[1];
-    const target = segments[2];
-    if (sub === 'room' && target) {
-      trace = { kind: 'room', name: target };
-    } else if (sub === 'direct' && target) {
-      trace = { kind: 'direct', peer: target };
-    } else if (sub === 'requests') {
-      trace = { kind: 'requests' };
-    } else if (sub === 'timeouts') {
-      trace = { kind: 'timeouts' };
+  let segments = pathPart.split('/').filter(Boolean).map((s) => {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return s;
     }
+  });
+  if (segments[0] === 'trace') segments = segments.slice(1);
+  if (segments[0] === 'peers') segments = ['agents', ...segments.slice(1)];
+
+  const first = segments[0] ?? '';
+  let tab: NavTab = 'rooms';
+  let trace: TraceScope = { kind: 'inbox' };
+  if ((BUS_VIEWS as readonly string[]).includes(first)) {
+    tab = first as NavTab;
+  } else if (first === 'room' && segments[1]) {
+    trace = { kind: 'room', name: segments[1] };
+  } else if (first === 'direct' && segments[1]) {
+    trace = { kind: 'direct', peer: segments[1] };
+  } else if (first === 'requests') {
+    trace = { kind: 'requests' };
+  } else if (first === 'timeouts') {
+    trace = { kind: 'timeouts' };
   }
 
   const search = new URLSearchParams(queryPart);
@@ -636,20 +643,24 @@ export function parseHashRoute(hash: string): AppRoute {
   return { tab, trace, selection, params };
 }
 
-export function buildHashRoute(route: AppRoute): string {
-  let path = `#/${route.tab}`;
-  if (route.tab === 'trace') {
-    if (route.trace.kind === 'room') {
-      path = `#/trace/room/${encodeURIComponent(route.trace.name)}`;
-    } else if (route.trace.kind === 'direct') {
-      path = `#/trace/direct/${encodeURIComponent(route.trace.peer)}`;
-    } else if (route.trace.kind === 'requests') {
-      path = '#/trace/requests';
-    } else if (route.trace.kind === 'timeouts') {
-      path = '#/trace/timeouts';
-    }
+export function scopePath(scope: TraceScope): string {
+  switch (scope.kind) {
+    case 'room':
+      return `#/room/${encodeURIComponent(scope.name)}`;
+    case 'direct':
+      return `#/direct/${encodeURIComponent(scope.peer)}`;
+    case 'requests':
+      return '#/requests';
+    case 'timeouts':
+      return '#/timeouts';
+    case 'inbox':
+    default:
+      return '#/inbox';
   }
+}
 
+export function buildHashRoute(route: AppRoute): string {
+  const path = route.tab === 'rooms' ? scopePath(route.trace) : `#/${route.tab}`;
   const search = new URLSearchParams();
   for (const [k, v] of Object.entries(route.params)) {
     if (v !== '') search.set(k, v);
@@ -659,4 +670,157 @@ export function buildHashRoute(route: AppRoute): string {
 
   const qs = search.toString();
   return qs ? `${path}?${qs}` : path;
+}
+
+export function scopeKeyOf(scope: TraceScope): string {
+  if (scope.kind === 'room') return `room:${scope.name}`;
+  if (scope.kind === 'direct') return `direct:${scope.peer}`;
+  return scope.kind;
+}
+
+/* ---------- actors drawn as tiles ---------- */
+
+export function avatarHostOf(actorKind: 'operator' | 'agent', host: string | null | undefined): AvatarHost {
+  if (actorKind === 'operator') return 'operator';
+  const h = (host ?? '').trim().toLowerCase();
+  if (h === 'claude' || h.startsWith('claude')) return 'claude';
+  if (h === 'codex' || h.startsWith('codex')) return 'codex';
+  if (h === 'antigravity' || h === 'gemini' || h.startsWith('gemini')) return 'antigravity';
+  return 'tool';
+}
+
+const HOST_LETTERS: Readonly<Partial<Record<string, string>>> = {
+  claude: 'CL',
+  codex: 'CX',
+  antigravity: 'AG',
+  gemini: 'GE',
+  cursor: 'CU',
+  opencode: 'OC',
+  cli: '>_',
+};
+
+/** Two letters for a tile: the harness for an agent, the handle for an operator. */
+export function avatarLetters(displayName: string, actorKind: 'operator' | 'agent', host: string | null | undefined): string {
+  const h = (host ?? '').trim().toLowerCase();
+  if (actorKind === 'agent' && HOST_LETTERS[h]) return HOST_LETTERS[h]!;
+  const clean = displayName.replace(/^@/, '').replace(/[^A-Za-z0-9]/g, '');
+  return (clean.slice(0, 2) || '??').toUpperCase();
+}
+
+/* ---------- plain-language hint ---------- */
+
+/** The bus default for plain-English sentence length (internal/plainenglish DefaultMaxSentenceWords). */
+export const DEFAULT_SENTENCE_WORD_LIMIT = 25;
+
+export function longestSentenceWords(text: string): number {
+  let longest = 0;
+  for (const sentence of text.split(/[.!?]+(?:\s+|$)|\n+/)) {
+    const words = sentence.match(/\S+/g)?.length ?? 0;
+    if (words > longest) longest = words;
+  }
+  return longest;
+}
+
+/** Reads the configured limit from `config explain` rows when they are loaded. */
+export function sentenceLimitFromConfig(rows: readonly { readonly key: string; readonly value: string }[]): number | null {
+  for (const row of rows) {
+    if (/max_sentence_words$/.test(row.key)) {
+      const n = Number(row.value);
+      if (Number.isInteger(n) && n > 0) return n;
+    }
+  }
+  return null;
+}
+
+/* ---------- what needs a person ---------- */
+
+export interface AttentionItem {
+  readonly id: string;
+  readonly tone: 'fail' | 'warn';
+  readonly text: string;
+  readonly href: string;
+}
+
+export function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/** Real counts only. Most serious first. */
+export function busAttention(snapshot: UiSnapshot | null): readonly AttentionItem[] {
+  if (!snapshot) return [];
+  const out: AttentionItem[] = [];
+  const paused = activePausedAdapters(snapshot.adapters);
+  if (paused.length > 0) {
+    out.push({ id: 'paused', tone: 'fail', text: `${plural(paused.length, 'adapter', 'adapters')} paused`, href: '#/health' });
+  }
+  const failedExt = snapshot.extensions.filter(extensionNeedsAttention).length;
+  if (failedExt > 0) {
+    out.push({ id: 'extensions', tone: 'fail', text: `${plural(failedExt, 'extension needs', 'extensions need')} attention`, href: '#/extensions?state=attention' });
+  }
+  const failedRecords = snapshot.records.filter((r) => r.state === 'failed').length;
+  if (failedRecords > 0) {
+    out.push({ id: 'records', tone: 'fail', text: `${plural(failedRecords, 'record', 'records')} failed`, href: '#/records?state=failed' });
+  }
+  if (snapshot.timeoutIds.length > 0) {
+    out.push({ id: 'timeouts', tone: 'fail', text: `${plural(snapshot.timeoutIds.length, 'request', 'requests')} timed out`, href: '#/timeouts' });
+  }
+  if (snapshot.enrollment.pending.length > 0) {
+    out.push({ id: 'enrollment', tone: 'warn', text: plural(snapshot.enrollment.pending.length, 'enrollment request', 'enrollment requests'), href: '#/enrollment' });
+  }
+  if (snapshot.openRequestIds.length > 0) {
+    out.push({ id: 'requests', tone: 'warn', text: `${plural(snapshot.openRequestIds.length, 'request waits', 'requests wait')} for an answer`, href: '#/requests' });
+  }
+  const lagging = snapshot.protocol.adoption.filter((a) => a.lagging).length;
+  if (lagging > 0) {
+    out.push({ id: 'protocol', tone: 'warn', text: `${plural(lagging, 'identity lags', 'identities lag')} the protocol`, href: '#/protocol' });
+  }
+  return out;
+}
+
+export function waitsForAnswer(env: Pick<EnvelopeRecord, 'id' | 'needs' | 'handled'>, openRequestIds: ReadonlySet<string>): boolean {
+  return openRequestIds.has(env.id) || (env.needs === 'answer' && !env.handled);
+}
+
+/** The light beside an extension's state word. The word is always shown with it. */
+export function extensionLight(state: ExtensionRecord['state']): LightState {
+  switch (state) {
+    case 'ready':
+    case 'running':
+    case 'idle':
+      return 'ok';
+    case 'discovered':
+    case 'hydrating':
+    case 'verifying':
+    case 'starting':
+    case 'handshaking':
+    case 'draining':
+      return 'busy';
+    case 'degraded':
+    case 'backoff':
+    case 'paused':
+    case 'stopped':
+      return 'warn';
+    case 'quarantined':
+    case 'failing':
+    case 'unsupported':
+      return 'fail';
+    default:
+      return 'idle';
+  }
+}
+
+/** The light beside a durable record's state word. */
+export function recordLight(state: BusRecordItem['state']): LightState {
+  switch (state) {
+    case 'done':
+      return 'ok';
+    case 'claimed':
+      return 'busy';
+    case 'pending':
+      return 'warn';
+    case 'failed':
+      return 'fail';
+    default:
+      return 'idle';
+  }
 }

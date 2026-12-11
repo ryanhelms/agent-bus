@@ -11,15 +11,13 @@ export interface FieldProps {
 export function Field({ id, label, hint, error, children }: FieldProps) {
   return (
     <div className="field">
-      <label className="field__label" htmlFor={id}>
-        {label}
-      </label>
+      <label htmlFor={id}>{label}</label>
       {children}
-      {hint && !error ? <span className="field__hint">{hint}</span> : null}
+      {hint && !error ? <p className="help">{hint}</p> : null}
       {error ? (
-        <span className="field__error" role="alert">
+        <p className="help err" role="alert">
           {error}
-        </span>
+        </p>
       ) : null}
     </div>
   );

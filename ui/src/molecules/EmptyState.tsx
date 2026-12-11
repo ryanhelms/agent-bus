@@ -3,18 +3,23 @@ import { CopyField } from './CopyField';
 
 export interface EmptyStateProps {
   readonly title: string;
-  readonly description: string;
+  readonly description?: string;
   readonly command?: string;
   readonly action?: ComponentChildren;
+  /** Heading level inside a panel or section. */
+  readonly level?: 2 | 3;
 }
 
-export function EmptyState({ title, description, command, action }: EmptyStateProps) {
+/** An empty state says what will appear here and what to do next. It never renders an empty paragraph. */
+export function EmptyState({ title, description, command, action, level = 2 }: EmptyStateProps) {
+  const Heading = level === 3 ? 'h3' : 'h2';
+  const body = description?.trim() ?? '';
   return (
-    <div className="empty-state">
-      <p className="empty-state__title">{title}</p>
-      <p className="empty-state__body">{description}</p>
+    <div className="ck-empty">
+      <Heading>{title}</Heading>
+      {body ? <p>{body}</p> : null}
       {command ? <CopyField value={command} label={`Copy command ${command}`} block /> : null}
-      {action ? <div>{action}</div> : null}
+      {action ? <div className="ab-empty-act">{action}</div> : null}
     </div>
   );
 }

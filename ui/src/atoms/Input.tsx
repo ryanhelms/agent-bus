@@ -25,7 +25,7 @@ export function Input({
       value={value}
       disabled={disabled}
       aria-invalid={invalid ? 'true' : undefined}
-      className={className ? `input ${className}` : 'input'}
+      className={className ? `input sm ${className}` : 'input sm'}
       onInput={(e) => onValueChange(e.currentTarget.value)}
     />
   );

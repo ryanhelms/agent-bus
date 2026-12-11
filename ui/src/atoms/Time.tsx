@@ -13,7 +13,7 @@ export function Time({ iso, prefix, emptyCell = false }: TimeProps) {
     return emptyCell ? <VisuallyHidden>none</VisuallyHidden> : null;
   }
   return (
-    <time className="time" dateTime={iso} title={iso}>
+    <time className="ck-time" dateTime={iso} title={iso}>
       {prefix ? `${prefix} ${formatted}` : formatted}
     </time>
   );

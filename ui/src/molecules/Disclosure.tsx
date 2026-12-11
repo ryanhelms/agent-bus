@@ -1,27 +1,25 @@
 import type { ComponentChildren } from 'preact';
-import { Icon } from '../atoms/Icon';
 
 export interface DisclosureProps {
   readonly summary: string;
   readonly defaultOpen?: boolean;
+  readonly className?: string;
   readonly onToggle?: (open: boolean) => void;
   readonly children: ComponentChildren;
 }
 
-export function Disclosure({ summary, defaultOpen = false, onToggle, children }: DisclosureProps) {
+/** A row that opens. */
+export function Disclosure({ summary, defaultOpen = false, className, onToggle, children }: DisclosureProps) {
   return (
     <details
-      className="disclosure"
+      className={className ? `ck-disc ${className}` : 'ck-disc'}
       open={defaultOpen}
       onToggle={(e) => {
         if (onToggle) onToggle(e.currentTarget.open);
       }}
     >
-      <summary className="disclosure__summary">
-        <Icon name="chevron" className="disclosure__chevron" />
-        <span>{summary}</span>
-      </summary>
-      <div className="disclosure__body">{children}</div>
+      <summary>{summary}</summary>
+      <div className="ab-disc-b">{children}</div>
     </details>
   );
 }
