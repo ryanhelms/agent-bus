@@ -1850,7 +1850,32 @@ func (h *ExtensionHost) Health(ctx context.Context) (map[string]any, error) {
 			exts[name] = map[string]any{"ok": true, "skipped": true, "reason": reason, "dlq_count": len(dlq)}
 			continue
 		}
+		h.mu.Lock()
+		running := h.running
+		started := entry.Started
+		h.mu.Unlock()
+		ephemeralProbe := !running && !started && entry.Extension.Type() == "subprocess"
+		if ephemeralProbe {
+			if err := entry.Extension.Start(ctx, h.contextFor(entry)); err != nil {
+				allOK = false
+				exts[name] = map[string]any{
+					"ok":           false,
+					"mode":         entry.Extension.Mode(),
+					"capabilities": entry.Extension.Capabilities(),
+					"code":         buserr.Classify(err).Code,
+					"detail":       secrets.ScrubText(err.Error()),
+					"circuit":      entry.Circuit.State,
+					"dlq_count":    len(dlq),
+				}
+				continue
+			}
+		}
 		res, err := entry.Extension.Health(ctx)
+		if ephemeralProbe {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = entry.Extension.Stop(stopCtx)
+			stopCancel()
+		}
 		if err != nil {
 			allOK = false
 			exts[name] = map[string]any{"ok": false, "code": buserr.Classify(err).Code, "detail": secrets.ScrubText(err.Error()), "dlq_count": len(dlq)}

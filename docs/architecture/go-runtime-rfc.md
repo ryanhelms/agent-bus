@@ -5,12 +5,12 @@ description: Single-binary Go v2.3 module boundaries, pure-Go crypto and TLS, ty
 status: stable
 tags: [architecture, go, runtime, crypto, protobuf, mcp, plugin, v2.3]
 generated:
-  by: antigravity/2.3.8
-  at: "2026-12-11T01:30:00Z"
+  by: antigravity/2.3.9
+  at: "2026-12-11T01:45:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
-# Agent Bus Go v2 Runtime Architecture (`v2.3.8`)
+# Agent Bus Go v2 Runtime Architecture (`v2.3.9`)
 
 `agent-bus` ships as a **single static Go binary** (`github.com/ryanhelms/agent-bus`) paired with a thin, text-only multi-harness plugin under `plugins/agent-bus/`. It maintains 100% cryptographic and wire interoperability with Node v1.4.0 (`wire_version: "1.4.0"`) while adding typed Protobuf v2 wire framing (`wire_versions: ["1.4.0", "2.0.0"]`), embedded NATS JetStream with pure-Go TLS, in-process MCP (`71` tools + `2` subscribable resources + `4` resource templates), signed binary auto-updates, and Ed25519-authenticated human operator attribution (`v2.3.0`).
 

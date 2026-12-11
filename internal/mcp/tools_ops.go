@@ -1275,7 +1275,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 			"write":        boolProp("For role=directory: allow directory KV writes (default true; set false for read-only)."),
 		}, "role"),
 		Annotations: map[string]any{"readOnlyHint": true},
-		Handler: func(_ context.Context, env map[string]string, args map[string]any) (any, bool, error) {
+		Handler: func(ctx context.Context, env map[string]string, args map[string]any) (any, bool, error) {
 			cfg, _ := config.LoadConfig(config.LoadOptions{CWD: opts.CWD, Env: env})
 			role := strVal(args["role"])
 			ns := strVal(args["namespace"])
@@ -1290,8 +1290,20 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				return nil, false, err
 			}
 			agent := strVal(args["agent"])
-			if agent == "" && cfg != nil && (role == "agent" || role == "mailbox") {
-				agent = cfg.Agent()
+			if agent == "" && (role == "agent" || role == "mailbox") {
+				if cfg != nil {
+					agent = cfg.Agent()
+				}
+				if agent == "" {
+					if bc, bErr := openBus(ctx, env, func(o *bus.OpenOptions) {
+						o.ReadOnly = true
+						o.NeedProtocol = false
+						o.SkipIdentity = false
+					}); bErr == nil && bc != nil {
+						agent = bc.Endpoint
+						_ = bc.Close()
+					}
+				}
 			}
 			inboxPrefix := strVal(args["inbox_prefix"])
 			bucket := strVal(args["bucket"])

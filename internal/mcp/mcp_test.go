@@ -1240,6 +1240,38 @@ func TestNatsGrantsAndProvisioning(t *testing.T) {
 		}
 	}
 
+	// 1b. Auto-session identity (no static config.agent): nats_grants(role=agent|mailbox) without explicit agent arg
+	// must automatically resolve the active session address instead of failing with "requires agent".
+	autoCwd, _, autoEnv := setupMCPEnv(t)
+	delete(autoEnv, "AGENT_BUS_AGENT")
+	autoCfgBytes, _ := json.Marshal(map[string]any{
+		"root":   autoEnv["AGENT_BUS_ROOT"],
+		"routes": []string{"local"},
+		"adapters": map[string]any{
+			"local": map[string]any{"type": "local"},
+		},
+	})
+	if err := os.WriteFile(autoEnv["AGENT_BUS_CONFIG"], autoCfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	autoSrv := NewServer(ServerOptions{CWD: autoCwd, Env: autoEnv})
+	for _, role := range []string{"agent", "mailbox"} {
+		txt, isErr, rpcErr := callToolJSON(t, autoSrv, autoEnv, "nats_grants", map[string]any{"role": role})
+		if rpcErr != nil || isErr {
+			t.Fatalf("nats_grants(role=%s) with auto-session identity failed: isErr=%v rpcErr=%+v txt=%s", role, isErr, rpcErr, txt)
+		}
+		var out struct {
+			Agent       string                 `json:"agent"`
+			Permissions natsutil.PermissionSet `json:"permissions"`
+		}
+		if err := json.Unmarshal([]byte(txt), &out); err != nil {
+			t.Fatalf("decode auto-session nats_grants(%s): %v (%s)", role, err, txt)
+		}
+		if out.Agent == "" || len(out.Permissions.Publish.Allow) == 0 {
+			t.Fatalf("expected non-empty resolved agent and publish grants for role=%s, got %+v", role, out)
+		}
+	}
+
 	// 2. Live nats_provision and nats_provision_mailbox against an ephemeral embedded JetStream server
 	ns, err := natsserver.NewServer(&natsserver.Options{
 		Host:      "127.0.0.1",

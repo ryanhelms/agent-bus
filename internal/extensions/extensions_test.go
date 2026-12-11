@@ -322,6 +322,87 @@ func TestSubprocessPinEnvIsolationAndLifecycle(t *testing.T) {
 	}
 }
 
+func TestExtensionHostOneShotHealthProbesSubprocessExtension(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binBytes, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(binBytes)
+	actualHex := hex.EncodeToString(sum[:])
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	subOK, err := NewSubprocessExtension(SubprocessOptions{
+		Name:    "sub-oneshot",
+		Mode:    ModeReplicate,
+		Command: exe,
+		Args:    []string{"-test.run=^TestSubprocessHelperProcess$"},
+		SHA256:  actualHex,
+		EnvVars: []string{"GO_WANT_SUBPROCESS_HELPER"},
+		Env: map[string]string{
+			"PATH":                      os.Getenv("PATH"),
+			"GO_WANT_SUBPROCESS_HELPER": "1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostOK := NewExtensionHost(HostOptions{
+		Store: NewMemoryExtensionStore(),
+	})
+	if err := hostOK.Register(subOK); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hostOK.Close(context.Background()) }()
+
+	// Calling Health() directly without Start() (matching `agent-bus extension health` and MCP `extension_health`)
+	// must ephemerally verify SHA-256 + initialize + probe health + shut down cleanly.
+	rep, err := hostOK.Health(ctx)
+	if err != nil {
+		t.Fatalf("hostOK.Health: %v", err)
+	}
+	if rep["ok"] != true {
+		t.Fatalf("expected hostOK.Health ok=true, got %+v", rep)
+	}
+
+	// Bad SHA-256 pin must fail closed with digest_mismatch.
+	subBad, err := NewSubprocessExtension(SubprocessOptions{
+		Name:    "sub-bad-oneshot",
+		Mode:    ModeReplicate,
+		Command: exe,
+		Args:    []string{"-test.run=^TestSubprocessHelperProcess$"},
+		SHA256:  strings.Repeat("0", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostBad := NewExtensionHost(HostOptions{
+		Store: NewMemoryExtensionStore(),
+	})
+	if err := hostBad.Register(subBad); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hostBad.Close(context.Background()) }()
+
+	repBad, err := hostBad.Health(ctx)
+	if err != nil {
+		t.Fatalf("hostBad.Health: %v", err)
+	}
+	if repBad["ok"] != false {
+		t.Fatalf("expected hostBad.Health ok=false, got %+v", repBad)
+	}
+	extsBad, _ := repBad["extensions"].(map[string]any)
+	itemBad, _ := extsBad["sub-bad-oneshot"].(map[string]any)
+	if itemBad["code"] != "digest_mismatch" {
+		t.Fatalf("expected digest_mismatch for bad pin, got %+v", itemBad)
+	}
+}
+
 func TestExtensionHostNatsTailCircuitDLQAndBridge(t *testing.T) {
 	url, stopBroker := startExtTestNats(t)
 	defer stopBroker()
