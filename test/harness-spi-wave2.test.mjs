@@ -192,7 +192,7 @@ describe("Harness SPI Wave 2 JS integration", () => {
 
     const reg = registerAgentBusSpiProviders({ env, pluginRoot: path.resolve("plugins/agent-bus"), version: "2.9.0" });
     assert.equal(reg.ok, true);
-    assert.equal(reg.files.length, 3);
+    assert.equal(reg.files.length, 4);
 
     const ping = handleSpiRequest({ id: "1", contract: "agent-messaging@1", op: "spi.ping", params: {} }, env);
     assert.equal(ping.ok, true);
@@ -242,5 +242,70 @@ describe("Harness SPI Wave 2 JS integration", () => {
     );
     assert.equal(guardDeny.ok, true);
     assert.equal(guardDeny.result.decision, "deny");
+
+    const netOk = handleSpiRequest(
+      { id: "10", contract: "policy-guard@1", op: "evaluate-network", params: { url: "https://example.com", method: "GET" } },
+      env,
+    );
+    assert.equal(netOk.ok, true);
+    assert.equal(netOk.result.decision, "allow");
+
+    const netDeny = handleSpiRequest(
+      { id: "11", contract: "policy-guard@1", op: "evaluate-network", params: { url: "http://169.254.169.254/latest/meta-data/", method: "GET" } },
+      env,
+    );
+    assert.equal(netDeny.ok, true);
+    assert.equal(netDeny.result.decision, "deny");
+
+    const fwOk = handleSpiRequest(
+      { id: "12", contract: "policy-guard@1", op: "evaluate-file-write", params: { path: "README.md" } },
+      env,
+    );
+    assert.equal(fwOk.ok, true);
+    assert.equal(fwOk.result.decision, "allow");
+
+    const fwDeny = handleSpiRequest(
+      { id: "13", contract: "policy-guard@1", op: "evaluate-file-write", params: { path: "user/.ssh/id_rsa" } },
+      env,
+    );
+    assert.equal(fwDeny.ok, true);
+    assert.equal(fwDeny.result.decision, "deny");
+
+    const dlpMissing = handleSpiRequest(
+      { id: "14", contract: "dlp-sanitizer@0.1", op: "scan-payload", params: {} },
+      env,
+    );
+    assert.equal(dlpMissing.ok, false);
+    assert.equal(dlpMissing.error.code, "INVALID_PARAMS");
+
+    const dlpClean = handleSpiRequest(
+      { id: "15", contract: "dlp-sanitizer@0.1", op: "scan-payload", params: { text: "git status --short" } },
+      env,
+    );
+    assert.equal(dlpClean.ok, true);
+    assert.equal(dlpClean.result.decision, "allow");
+    assert.equal(dlpClean.result.clean, true);
+    assert.equal(dlpClean.result.findingCount, 0);
+
+    const dlpSecret = handleSpiRequest(
+      { id: "16", contract: "dlp-sanitizer@0.1", op: "scan-payload", params: { text: `token=${tok}`, payload: { privateKey: "abc123456" } } },
+      env,
+    );
+    assert.equal(dlpSecret.ok, true);
+    assert.equal(dlpSecret.result.decision, "deny");
+    assert.equal(dlpSecret.result.clean, false);
+    assert.ok(dlpSecret.result.findingCount >= 2);
+    assert.equal(JSON.stringify(dlpSecret.result).includes(tok), false);
+
+    const dlpRedact = handleSpiRequest(
+      { id: "17", contract: "dlp-sanitizer@0.1", op: "redact-payload", params: { text: `auth ${tok}`, payload: { ok: "yes", privateKey: "secret123" }, replacement: "[REDACTED]" } },
+      env,
+    );
+    assert.equal(dlpRedact.ok, true);
+    assert.equal(dlpRedact.result.clean, false);
+    assert.equal(dlpRedact.result.changed, true);
+    assert.equal(dlpRedact.result.redactedText.includes(tok), false);
+    assert.equal(dlpRedact.result.redactedPayload.privateKey, "[REDACTED]");
+    assert.equal(dlpRedact.result.redactedPayload.ok, "yes");
   });
 });

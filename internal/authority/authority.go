@@ -1324,8 +1324,8 @@ func (a *Authority) execSend(ctx context.Context, actor string, env envelope.Env
 	if dlpRes, handled := dlpConsumer.ScanPayload(ctx, map[string]string{
 		"subject": env.Subject,
 		"body":    env.Body,
-	}); handled && dlpRes.Blocked && len(dlpRes.Findings) > 0 {
-		return adapters.SendReceipt{}, 0, "", errors.New("secret_detected", "message blocked: secret pattern "+dlpRes.Findings[0].Rule)
+	}); handled && dlpRes.Decision == spi.PolicyDeny && len(dlpRes.Findings) > 0 {
+		return adapters.SendReceipt{}, 0, "", errors.New("secret_detected", "message blocked: secret pattern "+dlpRes.Findings[0].RuleID)
 	}
 	if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body}); len(hits) > 0 {
 		return adapters.SendReceipt{}, 0, "", errors.New("secret_detected", "message blocked: secret pattern "+hits[0].Rule)

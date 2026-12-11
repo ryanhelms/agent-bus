@@ -375,7 +375,50 @@ func BuildPolicyGuardDescriptor(opts DescriptorOptions) ProviderDescriptor {
 		Enabled:         &enabled,
 		Priority:        90,
 		Stage:           "dlp",
-		Features:        []string{"evaluate-command"},
+		Features:        []string{"evaluate-command", "evaluate-network", "evaluate-file-write"},
+		Transport:       "exec",
+		Exec: &ExecTransportConfig{
+			Command:   opts.Command,
+			Args:      opts.Args,
+			TimeoutMs: 2500,
+		},
+		Health: health,
+		Metadata: &ProviderMetadata{
+			RegisteredBy: "ryanhelms/agent-bus@" + ver,
+			RegisteredAt: time.Now().UTC().Format(time.RFC3339Nano),
+		},
+	}
+}
+
+// BuildDLPSanitizerDescriptor builds the dlp-sanitizer@0.1 pipeline descriptor for agent-bus.
+func BuildDLPSanitizerDescriptor(opts DescriptorOptions) ProviderDescriptor {
+	enabled := true
+	ver := opts.Version
+	if ver == "" {
+		ver = "2.9.0"
+	}
+	healthPath := opts.HealthPath
+	if healthPath == "" && len(opts.Args) > 0 {
+		healthPath = opts.Args[0]
+	}
+	if healthPath == "" {
+		healthPath = opts.Command
+	}
+	var health *ProviderHealthConfig
+	if healthPath != "" {
+		health = &ProviderHealthConfig{Mode: "file-exists", Path: healthPath}
+	}
+	return ProviderDescriptor{
+		SPIVersion:      SPIVersion,
+		Contract:        ContractDLPSanitizer,
+		ContractVersion: "0.1.0",
+		ID:              "agent-bus-dlp",
+		Name:            "Agent Bus Secret DLP Sanitizer",
+		Version:         ver,
+		Enabled:         &enabled,
+		Priority:        100,
+		Stage:           "dlp",
+		Features:        []string{"scan-payload", "redact-payload"},
 		Transport:       "exec",
 		Exec: &ExecTransportConfig{
 			Command:   opts.Command,

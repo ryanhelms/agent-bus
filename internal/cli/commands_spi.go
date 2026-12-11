@@ -126,6 +126,7 @@ func cmdSPI(ctx context.Context, rt *Runtime, rest []string, flags ParsedFlags) 
 			{spi.ContractAgentMessaging, "agent-bus"},
 			{spi.ContractContextProvider, "agent-bus"},
 			{spi.ContractPolicyGuard, "agent-bus-guard"},
+			{spi.ContractDLPSanitizer, "agent-bus-dlp"},
 		} {
 			ok, err := spi.UnregisterProvider(pair.contract, pair.id, runEnv)
 			if err != nil {

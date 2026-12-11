@@ -20,6 +20,7 @@ export const CONTRACT_CONTEXT_PROVIDER_VERSION = "1.0.0";
 export const CONTRACT_POLICY_GUARD = "policy-guard@1";
 export const CONTRACT_POLICY_GUARD_VERSION = "1.0.0";
 export const CONTRACT_DLP_SANITIZER = "dlp-sanitizer@0.1";
+export const CONTRACT_DLP_SANITIZER_VERSION = "0.1.0";
 
 const CONTRACT_ID_RE =
   /^(?:(?:@[a-z0-9][a-z0-9-]{0,38}|local|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)\/)?[a-z][a-z0-9-]{1,62}@(?:[1-9][0-9]*|0\.(?:0|[1-9][0-9]*))$/;
@@ -723,7 +724,7 @@ export function registerSpiProviderDescriptor(descriptor, { env = process.env } 
 }
 
 /**
- * Build and register agent-bus's SPI provider descriptors (agent-messaging@1, context-provider@1, policy-guard@1).
+ * Build and register agent-bus's SPI provider descriptors (agent-messaging@1, context-provider@1, policy-guard@1, dlp-sanitizer@0.1).
  */
 export function registerAgentBusSpiProviders({ env = process.env, pluginRoot, version = "2.9.0" } = {}) {
   if (!canWriteGlobalSpiRegistry(env)) {
@@ -783,7 +784,21 @@ export function registerAgentBusSpiProviders({ env = process.env, pluginRoot, ve
       version,
       priority: 90,
       stage: "dlp",
-      features: ["evaluate-command"],
+      features: ["evaluate-command", "evaluate-network", "evaluate-file-write"],
+      transport: "exec",
+      exec: { command: process.execPath, args: [providerScript], timeoutMs: 2500 },
+      health: { mode: "file-exists", path: providerScript },
+      metadata: { registeredBy: `ryanhelms/agent-bus@${version}` },
+    },
+    {
+      contract: CONTRACT_DLP_SANITIZER,
+      contractVersion: CONTRACT_DLP_SANITIZER_VERSION,
+      id: "agent-bus-dlp",
+      name: "Agent Bus Secret DLP Sanitizer",
+      version,
+      priority: 100,
+      stage: "dlp",
+      features: ["scan-payload", "redact-payload"],
       transport: "exec",
       exec: { command: process.execPath, args: [providerScript], timeoutMs: 2500 },
       health: { mode: "file-exists", path: providerScript },

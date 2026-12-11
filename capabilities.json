@@ -35,7 +35,16 @@
       "id": "agent-bus-guard",
       "priority": 90,
       "stage": "dlp",
-      "features": ["evaluate-command"],
+      "features": ["evaluate-command", "evaluate-network", "evaluate-file-write"],
+      "transports": ["exec"]
+    },
+    {
+      "contract": "dlp-sanitizer@0.1",
+      "contractVersion": "0.1.0",
+      "id": "agent-bus-dlp",
+      "priority": 100,
+      "stage": "dlp",
+      "features": ["scan-payload", "redact-payload"],
       "transports": ["exec"]
     }
   ],
