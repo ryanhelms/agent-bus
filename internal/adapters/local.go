@@ -564,6 +564,10 @@ func (l *LocalAdapter) Members(_ context.Context, roomName string) ([]RoomMember
 	if err != nil {
 		return nil, err
 	}
+	st, _ := l.memberStatus(rm, l.agent)
+	if rm.Private && st != "member" && st != "invited" && !slices.Contains(l.admins, l.agent) {
+		return nil, errors.New("not_member", fmt.Sprintf("%s is not a member of %s", l.agent, roomName))
+	}
 	dir, _ := l.roomDir(roomName)
 	mDir := filepath.Join(dir, "members")
 	entries, err := os.ReadDir(mDir)

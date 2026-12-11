@@ -996,7 +996,7 @@ func (a *Authority) dispatchProto(ctx context.Context, actor, op string, req *ag
 		if mr != nil {
 			roomName = mr.Room
 		}
-		members, err := a.execMembers(roomName)
+		members, err := a.execMembers(actor, roomName)
 		if err != nil {
 			return nil, err
 		}
@@ -1719,12 +1719,16 @@ func (a *Authority) opArchive(ctx context.Context, actor string, input map[strin
 	return a.execArchive(ctx, actor, name)
 }
 
-func (a *Authority) execMembers(name string) ([]adapters.RoomMember, error) {
+func (a *Authority) execMembers(actor, name string) ([]adapters.RoomMember, error) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	ent := a.rooms[name]
 	if ent == nil {
 		return nil, errors.New("no_room", "no room "+name)
+	}
+	st := ent.members[actor].Status
+	if ent.room.Private && st != "member" && st != "invited" && !a.isAdmin(actor) {
+		return nil, errors.New("not_member", actor+" is not a member of "+name)
 	}
 	out := make([]adapters.RoomMember, 0, len(ent.members))
 	for _, m := range ent.members {
@@ -1734,9 +1738,9 @@ func (a *Authority) execMembers(name string) ([]adapters.RoomMember, error) {
 	return out, nil
 }
 
-func (a *Authority) opMembers(_ string, input map[string]any) (any, error) {
+func (a *Authority) opMembers(actor string, input map[string]any) (any, error) {
 	name, _ := input["name"].(string)
-	return a.execMembers(name)
+	return a.execMembers(actor, name)
 }
 
 func (a *Authority) execLookup(actor, name string) *adapters.Room {

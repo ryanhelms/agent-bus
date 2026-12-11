@@ -476,6 +476,10 @@ func (f *FakeAdapter) Members(_ context.Context, roomName string) ([]RoomMember,
 	if !ok {
 		return nil, errors.New("no_room", "no room "+roomName)
 	}
+	st := ent.members[f.agent].Status
+	if ent.room.Private && st != "member" && st != "invited" && !slices.Contains(f.admins, f.agent) {
+		return nil, errors.New("not_member", f.agent+" is not a member of "+roomName)
+	}
 	out := make([]RoomMember, 0, len(ent.members))
 	for _, m := range ent.members {
 		out = append(out, m)

@@ -1669,3 +1669,90 @@ func TestNatsAdapterUpdateRoomClearsRefsAcrossBothCodecs(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthorityMembersPrivateRoomACLAcrossCodecs(t *testing.T) {
+	url, stopBroker := startTestJetStreamServer(t)
+	defer stopBroker()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, codec := range []string{wire.CodecProtobufV2, wire.CodecJSONV1} {
+		t.Run(codec, func(t *testing.T) {
+			ns := "memacl" + strings.ReplaceAll(codec, "-", "")
+			authJS, err := natsutil.OpenJetStream(ctx, natsutil.ClientConfig{
+				Servers:   []string{url},
+				Namespace: ns,
+				Provision: true,
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer authJS.Close()
+
+			readyCh := make(chan struct{})
+			auth, err := New(authJS, Options{
+				Client:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+				Provision: true,
+				Admins:    []string{"admin-z"},
+				OnReady:   func() { close(readyCh) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			authCtx, authCancel := context.WithCancel(ctx)
+			defer authCancel()
+			go func() { _ = auth.Serve(authCtx) }()
+			select {
+			case <-readyCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("authority did not become ready")
+			}
+
+			mkAd := func(agent string) *adapters.NatsAdapter {
+				t.Helper()
+				ad, aErr := adapters.NewNatsAdapter(adapters.NatsOptions{
+					Agent:     agent,
+					Config:    natsutil.ClientConfig{Servers: []string{url}, Namespace: ns},
+					WireCodec: codec,
+				})
+				if aErr != nil {
+					t.Fatal(aErr)
+				}
+				t.Cleanup(func() { _ = ad.Close() })
+				return ad
+			}
+			owner := mkAd("owner-a")
+			invited := mkAd("invited-b")
+			outsider := mkAd("outsider-c")
+			admin := mkAd("admin-z")
+
+			roomName := "priv-acl-" + strings.ReplaceAll(codec, "-", "")
+			if _, err := owner.CreateRoom(ctx, adapters.CreateRoomInput{
+				Name:    roomName,
+				Purpose: "ACL verification",
+				Private: true,
+			}); err != nil {
+				t.Fatalf("CreateRoom: %v", err)
+			}
+			if _, err := owner.Invite(ctx, roomName, []string{"invited-b"}); err != nil {
+				t.Fatalf("Invite: %v", err)
+			}
+
+			// Outsider MUST NOT read private room members.
+			if _, err := outsider.Members(ctx, roomName); !buserr.HasCode(err, "not_member") {
+				t.Fatalf("expected outsider Members() to fail with not_member on %s, got %v", codec, err)
+			}
+			// Owner, invited peer, and admin CAN read private room members.
+			if mems, err := owner.Members(ctx, roomName); err != nil || len(mems) != 2 {
+				t.Fatalf("owner Members() failed on %s: %+v err=%v", codec, mems, err)
+			}
+			if mems, err := invited.Members(ctx, roomName); err != nil || len(mems) != 2 {
+				t.Fatalf("invited Members() failed on %s: %+v err=%v", codec, mems, err)
+			}
+			if mems, err := admin.Members(ctx, roomName); err != nil || len(mems) != 2 {
+				t.Fatalf("admin Members() failed on %s: %+v err=%v", codec, mems, err)
+			}
+		})
+	}
+}
