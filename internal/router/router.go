@@ -369,9 +369,9 @@ func (r *Router) buildOutboundPipeline() *interceptors.Pipeline {
 				"subject": env.Subject,
 				"body":    env.Body,
 				"refs":    strings.Join(env.Refs, " "),
-			}); handled && dlpRes.Blocked && len(dlpRes.Findings) > 0 {
-				r.emit("message.secret_blocked", "router", map[string]any{"rule": dlpRes.Findings[0].Rule, "id": env.ID})
-				return nil, errors.New("secret_detected", "message blocked: secret pattern "+dlpRes.Findings[0].Rule)
+			}); handled && dlpRes.Decision == spi.PolicyDeny && len(dlpRes.Findings) > 0 {
+				r.emit("message.secret_blocked", "router", map[string]any{"rule": dlpRes.Findings[0].RuleID, "id": env.ID})
+				return nil, errors.New("secret_detected", "message blocked: secret pattern "+dlpRes.Findings[0].RuleID)
 			}
 			if hits := secrets.ScanFields(map[string]any{"subject": env.Subject, "body": env.Body, "refs": env.Refs}); len(hits) > 0 {
 				r.emit("message.secret_blocked", "router", map[string]any{"rule": hits[0].Rule, "id": env.ID})
