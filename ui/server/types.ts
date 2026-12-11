@@ -4,6 +4,7 @@ export type SignatureState = 'none' | 'signed' | 'verified';
 export type EnvelopeNeeds = 'none' | 'answer' | 'ack';
 export type RecordState = 'pending' | 'claimed' | 'done' | 'failed' | 'skipped';
 export type ExtensionState = 'running' | 'paused' | 'failing' | 'idle';
+export type EnrollAutoState = 'off' | 'env_off' | 'paused' | 'on';
 export type DoctorLevel = 'ok' | 'warn' | 'fail';
 
 export interface OperatorAttribution {
@@ -93,7 +94,11 @@ export interface EnvelopeRecord {
 
 export interface BusRecordItem {
   readonly id: string;
-  readonly sink: string;
+  readonly marker: string;
+  readonly subject: string | null;
+  readonly from: string | null;
+  readonly targetIssue: string | null;
+  readonly targetFrom: string | null;
   readonly state: RecordState;
   readonly claimedBy: string | null;
   readonly leaseUntil: string | null;
@@ -144,6 +149,7 @@ export interface ExtensionRecord {
 }
 
 export interface ExtensionDlqEntry {
+  readonly id: string | null;
   readonly seq: number;
   readonly error: string;
   readonly at: string | null;
@@ -159,15 +165,16 @@ export interface ExtensionDetailPayload {
 export interface EnrollRequest {
   readonly id: string;
   readonly requester: string;
-  readonly host: string;
+  readonly host: string | null;
   readonly fingerprint: string;
+  readonly adapters: readonly string[];
   readonly requestedAt: string | null;
   readonly expiresAt: string | null;
 }
 
 export interface EnrollAutoStatus {
-  readonly enabled: boolean;
-  readonly until: string | null;
+  readonly state: EnrollAutoState;
+  readonly ruleCount: number;
 }
 
 export interface AdapterState {
@@ -202,6 +209,7 @@ export interface ConfigExplainRow {
 
 export interface ServiceStatus {
   readonly state: string;
+  readonly startedAt: string | null;
   readonly uptime: string | null;
   readonly healthy: boolean;
 }
@@ -266,7 +274,7 @@ export interface UiSnapshot {
   };
   readonly extensions: readonly ExtensionRecord[];
   readonly enrollment: {
-    readonly autoRelease: EnrollAutoStatus;
+    readonly autoApprove: EnrollAutoStatus;
     readonly pending: readonly EnrollRequest[];
   };
   readonly doctor: DoctorReport | null;

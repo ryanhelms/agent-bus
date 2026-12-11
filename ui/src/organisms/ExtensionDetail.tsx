@@ -59,7 +59,7 @@ export function ExtensionDetail({
               Resume
             </Button>
           ) : (
-            <Button variant="danger" size="sm" loading={busy} onClick={() => onPause(extension.name)}>
+            <Button variant="quiet" size="sm" loading={busy} onClick={() => onPause(extension.name)}>
               Pause
             </Button>
           )}
@@ -88,10 +88,13 @@ export function ExtensionDetail({
                 <DataTable
                   columns={DLQ_COLUMNS}
                   rows={loaded.dlq}
-                  getKey={(d) => `${d.seq}-${d.attempts}`}
+                  getKey={(d) => d.id ?? `${d.seq}-${d.at ?? ''}-${d.attempts}`}
                   empty={{ title: 'No dead letters', description: '' }}
                 />
               </div>
+            ) : null}
+            {healthItems.length === 0 && (!loaded || loaded.dlq.length === 0) ? (
+              <p className="text-muted">No faults or dead letters.</p>
             ) : null}
           </div>
         )}

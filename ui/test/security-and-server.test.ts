@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { resolveAction } from '../server/actions.js';
 import type { BusSource } from '../server/bus-source.js';
+import { buildBusChildEnv, unwrapMcpToolResult } from '../server/bus-source.js';
 import { loadConfig, resolveRequestOperator } from '../server/config.js';
 import { BusBridgeFacade } from '../server/facade.js';
 import { scrubText } from '../server/scrub.js';
@@ -89,15 +90,79 @@ describe('server security & operator attribution', () => {
     }
   });
 
-  it('supports v2.3.1 ALL adapter pause/resume kill switch', () => {
+  it('passes signed operator attribution flags on pause, resume, extension, and protocol operator actions', () => {
     const op = { handle: 'alice', name: 'Alice' };
     expect(resolveAction('adapter_pause', 'operator', { adapter: 'ALL', reason: 'maintenance' }, op).args).toEqual([
       'pause',
+      '--as-operator',
+      '--operator-handle',
+      'alice',
+      '--operator-name',
+      'Alice',
       'ALL',
       '--reason',
       'maintenance',
     ]);
-    expect(resolveAction('adapter_resume', 'operator', { adapter: 'ALL' }, op).args).toEqual(['resume', 'ALL']);
+    expect(resolveAction('adapter_resume', 'operator', { adapter: 'ALL' }, op).args).toEqual([
+      'resume',
+      '--as-operator',
+      '--operator-handle',
+      'alice',
+      '--operator-name',
+      'Alice',
+      'ALL',
+    ]);
+    expect(resolveAction('extension_pause', 'operator', { name: 'wiretap' }, op).args).toEqual([
+      'extension',
+      'pause',
+      '--as-operator',
+      '--operator-handle',
+      'alice',
+      '--operator-name',
+      'Alice',
+      'wiretap',
+    ]);
+    expect(resolveAction('extension_resume', 'operator', { name: 'wiretap' }, op).args).toEqual([
+      'extension',
+      'resume',
+      '--as-operator',
+      '--operator-handle',
+      'alice',
+      '--operator-name',
+      'Alice',
+      'wiretap',
+    ]);
+    expect(resolveAction('protocol_reload', 'operator', {}, op).args).toEqual([
+      'protocol',
+      'reload',
+      '--as-operator',
+      '--operator-handle',
+      'alice',
+      '--operator-name',
+      'Alice',
+    ]);
+
+    // Every operator-mode action requires a resolved operator identity (never falls back to bridge agent)
+    const payloads: ReadonlyArray<[string, Record<string, unknown>]> = [
+      ['presence', { viewing_room: 'ops' }],
+      ['send', { to: 'alpha', body: 'hi' }],
+      ['reply', { id: 'env-1', body: 'ok' }],
+      ['ack', { id: 'env-1' }],
+      ['room_create', { name: 'ops' }],
+      ['room_invite', { room: 'ops', member: 'alpha' }],
+      ['room_archive', { room: 'ops' }],
+      ['adapter_pause', { adapter: 'ALL' }],
+      ['adapter_resume', { adapter: 'ALL' }],
+      ['extension_pause', { name: 'wiretap' }],
+      ['extension_resume', { name: 'wiretap' }],
+      ['protocol_reload', {}],
+    ];
+    for (const [action, payload] of payloads) {
+      expect(() => resolveAction(action, 'operator', payload, null)).toThrow(/operator identity is required/);
+      const { args } = resolveAction(action, 'operator', payload, op);
+      expect(args).toContain('--as-operator');
+      expect(args).toContain('alice');
+    }
   });
 
   it('never calls identity_ensure or mutating tools during readonly refreshAll', async () => {
@@ -421,5 +486,151 @@ describe('server security & operator attribution', () => {
       { identity: 'alpha-1111', sequenceHeld: 2, lagging: false },
       { identity: 'gamma-3333', sequenceHeld: 1, lagging: true },
     ]);
+  });
+
+  it('normalizes real Go enroll_pending, enroll_auto_status, records, extension_detail, service, and updates truthfully', async () => {
+    const mockSource: BusSource = {
+      kind: 'mcp',
+      start: async () => {},
+      stop: async () => {},
+      onResourceUpdated: () => () => {},
+      callTool: vi.fn(async (name: string) => {
+        if (name === 'status') return { version: '2.3.6', adapters: { nats: { paused: false } }, routes: ['nats'] };
+        if (name === 'enroll_pending') {
+          return {
+            local: [],
+            incoming: [
+              {
+                id: 'req-uuid-9999',
+                agent: 'worker-delta',
+                hash: 'abc123',
+                words: 'amber-cedar-delta-echo-frost-grove-haven-ivory',
+                adapters: ['nats', 'local'],
+                ts: '2026-12-11T00:10:00Z',
+                granted: false,
+              },
+            ],
+          };
+        }
+        if (name === 'enroll_auto_status') {
+          return { paused: false, env_off: false, rules: [{ index: 0, agent: 'ci-*' }, { index: 1, agent: 'qa-*' }] };
+        }
+        if (name === 'records') {
+          return [
+            {
+              id: 'rec-1001',
+              state: 'claimed',
+              marker: 'HANDOFF',
+              subject: 'Ship Cycle 4 parity',
+              from: 'alpha-1111',
+              target: { issue: 'ref-36', from: 'subject' },
+              claimed_by: 'beta-2222',
+              lease_until: '2026-12-11T01:00:00Z',
+              updated_at: '2026-12-11T00:20:00Z',
+              attempts: 1,
+              envelope: { id: 'rec-1001', refs: ['doc:web-ui'] },
+            },
+          ];
+        }
+        if (name === 'service_status') {
+          return { running: true, healthy: true, started_at: '2026-12-11T00:00:00Z' };
+        }
+        if (name === 'update_status') {
+          return { version: '2.3.6', update_available: false, staged_version: null };
+        }
+        if (name === 'extension_health') {
+          return { ok: false, extensions: { slack: { ok: false, detail: 'socket token revoked' } } };
+        }
+        if (name === 'extension_dlq') {
+          return [
+            { id: 'dlq-1', seq: 7, error: { code: 'rate_limited', message: '429 retry after 30s' }, at: '2026-12-11T00:12:00Z', attempts: 2 },
+            { id: 'dlq-2', seq: 7, error: { message: 'timeout' }, at: '2026-12-11T00:13:00Z', attempts: 2 },
+          ];
+        }
+        return [];
+      }) as BusSource['callTool'],
+      runCli: vi.fn(async () => ({})) as BusSource['runCli'],
+    };
+
+    const facade = new BusBridgeFacade(loadConfig({ AGENT_BUS_UI_MODE: 'readonly' }), mockSource);
+    await facade.refreshAll();
+    const snap = facade.getSnapshot();
+
+    // Enrollment: no fabricated 'cli' host, real adapters, truthful autoApprove state
+    expect(snap.enrollment.autoApprove).toEqual({ state: 'on', ruleCount: 2 });
+    expect(snap.enrollment.pending).toHaveLength(1);
+    expect(snap.enrollment.pending[0]).toMatchObject({
+      id: 'req-uuid-9999',
+      requester: 'worker-delta',
+      host: null,
+      fingerprint: 'amber-cedar-delta-echo-frost-grove-haven-ivory',
+      adapters: ['nats', 'local'],
+    });
+
+    // Records: no fabricated 'default' sink; parses target object + marker + subject + from
+    expect(snap.records[0]).toMatchObject({
+      id: 'rec-1001',
+      marker: 'HANDOFF',
+      subject: 'Ship Cycle 4 parity',
+      from: 'alpha-1111',
+      targetIssue: 'ref-36',
+      targetFrom: 'subject',
+      claimedBy: 'beta-2222',
+      refs: ['doc:web-ui'],
+    });
+
+    // Service & Updates: ISO started_at separated from duration uptime; latestVersion null when unchecked
+    expect(snap.service).toEqual({
+      state: 'running',
+      startedAt: '2026-12-11T00:00:00Z',
+      uptime: null,
+      healthy: true,
+    });
+    expect(snap.updates).toEqual({
+      currentVersion: '2.3.6',
+      latestVersion: null,
+      updateAvailable: false,
+    });
+
+    // Extension detail: reads SlackExtension detail error and preserves DLQ ids
+    const extDetail = await facade.getExtensionDetail('slack');
+    expect(extDetail.health['Last error']).toBe('socket token revoked');
+    expect(extDetail.dlq.map((d) => d.id)).toEqual(['dlq-1', 'dlq-2']);
+
+    // MCP isError structured reports for unhealthy extension_health and failing doctor are preserved
+    expect(
+      unwrapMcpToolResult('extension_health', {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, extensions: { slack: { ok: false, detail: 'missing token' } } }) }],
+      }),
+    ).toEqual({ ok: false, extensions: { slack: { ok: false, detail: 'missing token' } } });
+    expect(
+      unwrapMcpToolResult('doctor', {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ checks: [{ id: 'nats', level: 'fail', text: 'unreachable' }] }) }],
+      }),
+    ).toEqual({ checks: [{ id: 'nats', level: 'fail', text: 'unreachable' }] });
+    expect(() =>
+      unwrapMcpToolResult('status', {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error: { message: 'boom' } }) }],
+      }),
+    ).toThrow(/boom/);
+
+    // buildBusChildEnv aligns MCP + CLI sessions to the same signed operator session in operator mode
+    const opCfg = loadConfig({
+      AGENT_BUS_UI_MODE: 'operator',
+      AGENT_BUS_OPERATOR_HANDLE: 'ryan',
+      AGENT_BUS_OPERATOR_NAME: 'Ryan Helms',
+    });
+    const opChildEnv = buildBusChildEnv(opCfg, {});
+    expect(opChildEnv['AGENT_BUS_ACTOR_KIND']).toBe('operator');
+    expect(opChildEnv['AGENT_BUS_OPERATOR_HANDLE']).toBe('ryan');
+    expect(opChildEnv['AGENT_BUS_SESSION_ID']).toBe('ui-operator-ryan');
+    expect(opChildEnv['AGENT_BUS_NO_REGISTER']).toBeUndefined();
+
+    const roChildEnv = buildBusChildEnv(loadConfig({}), {});
+    expect(roChildEnv['AGENT_BUS_NO_REGISTER']).toBe('1');
+    expect(roChildEnv['AGENT_BUS_ACTOR_KIND']).toBeUndefined();
   });
 });

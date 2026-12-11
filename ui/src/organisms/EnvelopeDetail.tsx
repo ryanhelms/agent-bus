@@ -78,7 +78,7 @@ export function EnvelopeDetail({
     },
     {
       term: 'Reply to',
-      value: envelope.replyTo ? <CopyField value={envelope.replyTo} label="Copy parent envelope id" truncate={18} /> : null,
+      value: envelope.replyTo ? <CopyField value={envelope.replyTo} label="Copy parent envelope id" truncate={16} /> : null,
     },
     { term: 'Needs', value: envelope.needs !== 'none' ? envelope.needs : null },
     {
@@ -87,7 +87,7 @@ export function EnvelopeDetail({
         envelope.refs.length > 0 ? (
           <div className="inspector__section">
             {envelope.refs.map((ref) => (
-              <CopyField key={ref} value={ref} label={`Copy ref ${ref}`} truncate={24} />
+              <CopyField key={ref} value={ref} label={`Copy ref ${ref}`} truncate={16} />
             ))}
           </div>
         ) : null,

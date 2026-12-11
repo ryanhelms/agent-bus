@@ -41,15 +41,24 @@ export function RecordsPage() {
   const identities = snap?.identities ?? [];
   const filtered = stateFilter ? allRecords.filter((r) => r.state === stateFilter) : allRecords;
 
-  // H2: Resolve claimed_by addresses through shared resolveActors helper
-  const claimActors = resolveActors(
-    filtered.filter((r) => Boolean(r.claimedBy)).map((r) => r.claimedBy!),
+  // Resolve claimed_by and from addresses through shared resolveActors helper
+  const recordActors = resolveActors(
+    [
+      ...filtered.flatMap((r) => (r.claimedBy ? [r.claimedBy] : [])),
+      ...filtered.flatMap((r) => (r.from ? [r.from] : [])),
+    ],
     identities,
   );
 
   const columns: readonly TableColumn<BusRecordItem>[] = [
-    { key: 'id', header: 'Id', render: (r) => <Mono value={r.id} ellipsis /> },
-    { key: 'sink', header: 'Sink', render: (r) => r.sink },
+    { key: 'subject', header: 'Subject', render: (r) => r.subject || r.marker },
+    { key: 'marker', header: 'Marker', render: (r) => <Mono value={r.marker} className="mono--nowrap" /> },
+    {
+      key: 'target',
+      header: 'Target',
+      render: (r) => (r.targetIssue ? <Mono value={r.targetIssue} /> : <EmptyCell />),
+      hasValue: (r) => Boolean(r.targetIssue),
+    },
     {
       key: 'state',
       header: 'State',
@@ -60,7 +69,7 @@ export function RecordsPage() {
       header: 'Claimed by',
       render: (r) => {
         if (!r.claimedBy) return <EmptyCell />;
-        const resolved = claimActors.get(r.claimedBy);
+        const resolved = recordActors.get(r.claimedBy);
         return (
           <ActorName
             displayName={resolved?.displayName ?? r.claimedBy}
@@ -108,16 +117,30 @@ export function RecordsPage() {
       ? allRecords.find((r) => r.id === sel.id) ?? null
       : null;
 
+  const selectedFrom = selected?.from ? recordActors.get(selected.from) : null;
+
   const detailItems: KeyValueItem[] = selected
     ? [
-        { term: 'Id', value: <CopyField value={selected.id} label="Copy record id" truncate={22} /> },
+        { term: 'Id', value: <CopyField value={selected.id} label="Copy record id" truncate={16} /> },
+        {
+          term: 'From',
+          value: selected.from ? (
+            <ActorName
+              displayName={selectedFrom?.displayName ?? selected.from}
+              actorKind={selectedFrom?.actorKind ?? 'agent'}
+              operator={selectedFrom?.operator ?? null}
+              addressTitle={selected.from}
+            />
+          ) : null,
+        },
+        { term: 'Target from', value: selected.targetFrom },
         {
           term: 'Claimed by',
           value: selected.claimedBy ? (
-            <CopyField value={selected.claimedBy} label="Copy claimer address" truncate={22} />
+            <CopyField value={selected.claimedBy} label="Copy claimer address" truncate={16} />
           ) : null,
         },
-        { term: 'Attempts', value: String(selected.attempts) },
+        { term: 'Attempts', value: selected.attempts > 0 ? String(selected.attempts) : null },
         { term: 'Last error', value: selected.lastError },
         {
           term: 'Refs',
@@ -125,7 +148,7 @@ export function RecordsPage() {
             selected.refs.length > 0 ? (
               <div className="inspector__section">
                 {selected.refs.map((ref) => (
-                  <CopyField key={ref} value={ref} label={`Copy ref ${ref}`} truncate={24} />
+                  <CopyField key={ref} value={ref} label={`Copy ref ${ref}`} truncate={16} />
                 ))}
               </div>
             ) : null,
@@ -156,7 +179,7 @@ export function RecordsPage() {
       }
       inspector={
         selected ? (
-          <Inspector title={selected.id.slice(0, 12)} onClose={() => selectItem(null)}>
+          <Inspector title={selected.subject || selected.marker} onClose={() => selectItem(null)}>
             <KeyValueList items={detailItems} />
           </Inspector>
         ) : null

@@ -192,6 +192,11 @@
   overflow-wrap: normal;
 }
 
+.mono--nowrap {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
 .time {
   font-family: var(--font-sans);
   font-size: var(--text-xs);

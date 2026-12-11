@@ -68,6 +68,29 @@ const TOOL_TO_CLI: Readonly<Record<string, (args: Record<string, unknown>) => st
   update_status: () => ['update', 'status'],
 };
 
+export function buildBusChildEnv(
+  config: UiConfig,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  envExtra?: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...baseEnv };
+  if (config.mode === 'readonly') {
+    out['AGENT_BUS_NO_REGISTER'] = '1';
+  } else if (config.configuredOperator) {
+    out['AGENT_BUS_ACTOR_KIND'] = 'operator';
+    out['AGENT_BUS_OPERATOR_HANDLE'] = config.configuredOperator.handle;
+    out['AGENT_BUS_OPERATOR_NAME'] = config.configuredOperator.name;
+    if (config.configuredOperator.email) {
+      out['AGENT_BUS_OPERATOR_EMAIL'] = config.configuredOperator.email;
+    }
+    out['AGENT_BUS_SESSION_ID'] = `ui-operator-${config.configuredOperator.handle}`;
+  }
+  if (envExtra) {
+    Object.assign(out, envExtra);
+  }
+  return out;
+}
+
 export class CliBusSource implements BusSource {
   readonly kind = 'cli' as const;
   private readonly config: UiConfig;
@@ -89,7 +112,7 @@ export class CliBusSource implements BusSource {
       throw new Error(`CLI fallback does not support tool "${name}"`);
     }
     const cliArgs = mapper(args);
-    return this.runCli<T>(cliArgs, { allowExit4: name === 'doctor' });
+    return this.runCli<T>(cliArgs, { allowExit4: name === 'doctor' || name === 'extension_health' });
   }
 
   async runCli<T>(args: readonly string[], options: CliRunOptions = {}): Promise<T> {
@@ -99,11 +122,7 @@ export class CliBusSource implements BusSource {
     }
     fullArgs.push(...args, '--json');
 
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...(this.config.mode === 'readonly' ? { AGENT_BUS_NO_REGISTER: '1' } : {}),
-      ...(options.envExtra ?? {}),
-    };
+    const env = buildBusChildEnv(this.config, process.env, options.envExtra);
 
     try {
       const { stdout } = await execFileAsync(this.config.busBin, fullArgs, {
@@ -130,6 +149,36 @@ export class CliBusSource implements BusSource {
       }
       throw new Error(scrubText(detail.trim()));
     }
+  }
+}
+
+export function unwrapMcpToolResult<T>(
+  name: string,
+  res: { isError?: boolean; content?: Array<{ type?: string; text?: string }> },
+): T {
+  const text = res.content?.find((c) => typeof c.text === 'string')?.text ?? '{}';
+  if (res.isError) {
+    let msg = text;
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      // doctor and extension_health return structured JSON reports alongside isError: true when checks fail
+      if (
+        (name === 'doctor' && Array.isArray(parsed['checks'])) ||
+        (name === 'extension_health' && typeof parsed['ok'] === 'boolean' && !('error' in parsed))
+      ) {
+        return parsed as T;
+      }
+      const errObj = parsed['error'] as { message?: string } | undefined;
+      msg = errObj?.message ?? (typeof parsed['message'] === 'string' ? parsed['message'] : text);
+    } catch {
+      // plain error text
+    }
+    throw new Error(scrubText(msg));
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return text as unknown as T;
   }
 }
 
@@ -187,22 +236,7 @@ export class McpBusSource implements BusSource {
       isError?: boolean;
       content?: Array<{ type?: string; text?: string }>;
     };
-    const text = res.content?.find((c) => typeof c.text === 'string')?.text ?? '{}';
-    if (res.isError) {
-      let msg = text;
-      try {
-        const parsed = JSON.parse(text) as { error?: { message?: string }; message?: string };
-        msg = parsed.error?.message ?? parsed.message ?? text;
-      } catch {
-        // plain error text
-      }
-      throw new Error(scrubText(msg));
-    }
-    try {
-      return JSON.parse(text) as T;
-    } catch {
-      return text as unknown as T;
-    }
+    return unwrapMcpToolResult<T>(name, res);
   }
 
   private async ensureConnected(): Promise<void> {
@@ -226,10 +260,7 @@ export class McpBusSource implements BusSource {
     args.push('mcp');
 
     const child = spawn(this.config.busBin, args, {
-      env: {
-        ...process.env,
-        ...(this.config.mode === 'readonly' ? { AGENT_BUS_NO_REGISTER: '1' } : {}),
-      },
+      env: buildBusChildEnv(this.config, process.env),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;

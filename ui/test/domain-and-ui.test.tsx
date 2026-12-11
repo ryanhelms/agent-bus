@@ -4,6 +4,7 @@ import {
   buildActorDisplayMap,
   buildHashRoute,
   canOperatorAck,
+  formatAbsoluteTime,
   formatRoomPresence,
   isLagging,
   middleTruncate,
@@ -24,6 +25,9 @@ import { Inspector } from '../src/organisms/Inspector';
 import { KillSwitchBanner } from '../src/organisms/KillSwitchBanner';
 import { RoomDetail } from '../src/organisms/RoomDetail';
 import { RoomRail } from '../src/organisms/RoomRail';
+import { EnrollmentPage } from '../src/pages/EnrollmentPage';
+import { RecordsPage } from '../src/pages/RecordsPage';
+import { loadStatusSignal, routeSignal, snapshotSignal } from '../src/state/store';
 
 describe('domain selectors', () => {
   it('classifies envelope priority accurately', () => {
@@ -551,5 +555,146 @@ describe('EnvelopeRow, EnvelopeDetail, KeyValueList, StatusBadge & KillSwitchBan
     expect(extView.getByText('Health')).toBeTruthy();
     expect(extView.queryByText('Dead letter queue')).toBeNull();
     extView.unmount();
+
+    // Cycle 4: healthy extension with zero health keys and empty DLQ displays factual quiet line
+    const quietExtView = render(
+      <ExtensionDetail
+        extension={{ name: 'slack', type: 'slack', mode: 'bridge', state: 'running', checkpoint: 12, lag: 0, dlqCount: 0 }}
+        detailStatus="ready"
+        detail={{ name: 'slack', health: {}, dlq: [] }}
+        detailError={null}
+        mode="readonly"
+        busy={false}
+        onRetry={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
+      />,
+    );
+    expect(quietExtView.getByText('No faults or dead letters.')).toBeTruthy();
+    quietExtView.unmount();
+  });
+
+  it('renders EnrollmentPage with non-prefilled approve template and RecordsPage without fabricated sink (Cycle 4)', () => {
+    const prevSnap = snapshotSignal.value;
+    const prevStatus = loadStatusSignal.value;
+    const prevRoute = routeSignal.value;
+    try {
+      loadStatusSignal.value = 'ready';
+      snapshotSignal.value = {
+        ts: '2026-12-11T00:25:00Z',
+        ready: true,
+        connected: true,
+        lastSyncAt: '2026-12-11T00:25:00Z',
+        lastError: null,
+        mode: 'readonly',
+        actingOperator: null,
+        sourceKind: 'mcp',
+        wiretapConfigured: false,
+        archivedRoomsCount: 0,
+        status: { version: '2.3.6', busMode: 'nats', routes: ['nats'], endpointHost: '127.0.0.1:4222', identity: null },
+        adapters: [],
+        service: { state: 'running', startedAt: '2026-12-11T00:00:00Z', uptime: null, healthy: true },
+        updates: { currentVersion: '2.3.6', latestVersion: null, updateAvailable: false },
+        identities: [
+          {
+            address: 'alpha-1111',
+            agentName: 'alpha',
+            alias: 'alpha',
+            host: 'claude',
+            actorKind: 'agent',
+            operator: null,
+            repository: null,
+            active: true,
+            leaseUntil: null,
+            presence: null,
+            viewingRoom: null,
+            collisionPolicy: null,
+            sessionFingerprint: null,
+            metadata: {},
+          },
+        ],
+        rooms: [],
+        envelopes: [],
+        openRequestIds: [],
+        timeoutIds: [],
+        records: [
+          {
+            id: 'rec-uuid-7777',
+            marker: 'HANDOFF',
+            subject: 'Handoff schema check',
+            from: 'alpha-1111',
+            targetIssue: 'item-77',
+            targetFrom: 'subject',
+            state: 'claimed',
+            claimedBy: 'alpha-1111',
+            leaseUntil: '2026-12-11T01:00:00Z',
+            updatedAt: '2026-12-11T00:20:00Z',
+            refs: ['doc:web-ui'],
+            attempts: 1,
+            lastError: null,
+          },
+        ],
+        protocol: { head: null, versions: [], adoption: [] },
+        extensions: [],
+        enrollment: {
+          autoApprove: { state: 'on', ruleCount: 2 },
+          pending: [
+            {
+              id: 'req-uuid-8888',
+              requester: 'worker-delta',
+              host: null,
+              fingerprint: 'amber-cedar-delta-echo-frost-grove-haven-ivory',
+              adapters: ['nats'],
+              requestedAt: '2026-12-11T00:10:00Z',
+              expiresAt: null,
+            },
+          ],
+        },
+        doctor: null,
+      };
+
+      routeSignal.value = {
+        tab: 'enrollment',
+        trace: { kind: 'inbox' },
+        selection: { kind: 'enroll', id: 'req-uuid-8888' },
+        params: {},
+      };
+      const enrollView = render(<EnrollmentPage />);
+      expect(enrollView.getByText('Auto-approve on')).toBeTruthy();
+      expect(enrollView.getByText('2 rules')).toBeTruthy();
+      expect(enrollView.container.textContent?.toLowerCase()).not.toContain('release');
+      expect(enrollView.queryByText('Host')).toBeNull();
+      expect(enrollView.getByText('agent-bus enroll approve <words the requester read to you>')).toBeTruthy();
+      expect(enrollView.container.textContent).not.toContain('enroll approve req-uuid-8888');
+      expect(enrollView.container.textContent).not.toContain('enroll approve amber-cedar');
+      expect(enrollView.getByText('Adapters')).toBeTruthy();
+      enrollView.unmount();
+
+      // K4: <Time> / formatAbsoluteTime shows HH:MM for today and "Mon D, HH:MM" for other dates
+      const todayRef = new Date(2026, 11, 10, 15, 0, 0);
+      const sameDayTs = new Date(2026, 11, 10, 9, 5, 0).toISOString();
+      const prevDayTs = new Date(2026, 11, 9, 19, 0, 0).toISOString();
+      expect(formatAbsoluteTime(sameDayTs, todayRef)).toBe('09:05');
+      expect(formatAbsoluteTime(prevDayTs, todayRef)).toBe('Dec 9, 19:00');
+
+      routeSignal.value = {
+        tab: 'records',
+        trace: { kind: 'inbox' },
+        selection: { kind: 'record', id: 'rec-uuid-7777' },
+        params: {},
+      };
+      const recView = render(<RecordsPage />);
+      expect(recView.queryByText('Sink')).toBeNull();
+      expect(recView.getAllByText('Handoff schema check').length).toBeGreaterThanOrEqual(1);
+      expect(recView.getByText('HANDOFF')).toBeTruthy();
+      expect(recView.getByText('item-77')).toBeTruthy();
+      expect(recView.getByText('From')).toBeTruthy();
+      expect(recView.getByText('Target from')).toBeTruthy();
+      recView.unmount();
+    } finally {
+      snapshotSignal.value = prevSnap;
+      loadStatusSignal.value = prevStatus;
+      routeSignal.value = prevRoute;
+    }
   });
 });

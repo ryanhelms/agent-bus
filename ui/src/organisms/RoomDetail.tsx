@@ -79,7 +79,7 @@ export function RoomDetail({ room, identities, mode, onInvite, onArchive }: Room
         room.refs.length > 0 ? (
           <div className="inspector__section">
             {room.refs.map((ref) => (
-              <CopyField key={ref} value={ref} label={`Copy ref ${ref}`} truncate={20} />
+              <CopyField key={ref} value={ref} label={`Copy ref ${ref}`} truncate={16} />
             ))}
           </div>
         ) : null,

@@ -102,18 +102,32 @@ export function HealthPage() {
   const service = snap?.service;
   const updates = snap?.updates;
 
-  // H2: Resolve paused_by addresses through shared resolveActors helper
-  const pauseActors = resolveActors(
-    adapters.filter((a) => !a.pausedViaAll && Boolean(a.pausedBy)).map((a) => a.pausedBy!),
+  // H2 + K5: Resolve paused_by and status.identity addresses through shared resolveActors helper
+  const resolvedActors = resolveActors(
+    [
+      ...adapters.filter((a) => !a.pausedViaAll && Boolean(a.pausedBy)).map((a) => a.pausedBy!),
+      ...(summary?.identity ? [summary.identity] : []),
+    ],
     identities,
   );
 
+  const identityActor = summary?.identity ? resolvedActors.get(summary.identity) : null;
   const statusItems: KeyValueItem[] = [
     { term: 'Version', value: summary?.version, mono: true },
     { term: 'Mode', value: summary?.busMode },
     { term: 'Routes', value: summary && summary.routes.length > 0 ? summary.routes.join(', ') : null },
     { term: 'Endpoint', value: summary?.endpointHost ?? 'local', mono: true },
-    { term: 'Identity', value: summary?.identity, mono: true },
+    {
+      term: 'Identity',
+      value: summary?.identity ? (
+        <ActorName
+          displayName={identityActor?.displayName ?? summary.identity}
+          actorKind={identityActor?.actorKind ?? 'agent'}
+          operator={identityActor?.operator ?? null}
+          addressTitle={summary.identity}
+        />
+      ) : null,
+    },
   ];
 
   const adapterColumns: readonly TableColumn<AdapterState>[] = [
@@ -141,7 +155,7 @@ export function HealthPage() {
       header: 'Paused by',
       render: (a) => {
         if (a.pausedViaAll || !a.pausedBy) return <EmptyCell />;
-        const resolved = pauseActors.get(a.pausedBy);
+        const resolved = resolvedActors.get(a.pausedBy);
         return (
           <ActorName
             displayName={resolved?.displayName ?? a.pausedBy}
@@ -187,7 +201,7 @@ export function HealthPage() {
               ) : (
                 <Button
                   size="sm"
-                  variant="danger"
+                  variant="quiet"
                   loading={busyAdapter === a.adapter}
                   onClick={() => {
                     setBusyAdapter(a.adapter);
@@ -242,9 +256,18 @@ export function HealthPage() {
               <KeyValueList
                 items={[
                   { term: 'Service state', value: service?.state },
+                  { term: 'Started', value: service?.startedAt ? <Time iso={service.startedAt} /> : null },
                   { term: 'Uptime', value: service?.uptime },
                   { term: 'Current version', value: updates?.currentVersion ?? summary?.version, mono: true },
-                  { term: 'Latest version', value: updates?.latestVersion, mono: true },
+                  {
+                    term: 'Latest version',
+                    value: updates?.latestVersion ? (
+                      <span className="copy-field">
+                        <Mono value={updates.latestVersion} />
+                        {updates.updateAvailable ? <Badge tone="warn">update available</Badge> : null}
+                      </span>
+                    ) : null,
+                  },
                 ]}
               />
             </Disclosure>

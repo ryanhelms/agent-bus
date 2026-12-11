@@ -75,6 +75,9 @@
 }
 
 .page-note {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
   padding: var(--space-sm) var(--space-lg);
   border-bottom: var(--rule-hair) solid var(--line-100);
   font-size: var(--text-sm);
