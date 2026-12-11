@@ -16,6 +16,7 @@ const ALLOWED_RULE_KEYS = new Set([
   'harnesses',
   'priority',
   'overrides',
+  'locked',
 ]);
 
 function stripInlineComment(raw) {
@@ -381,7 +382,13 @@ function validateRuleFrontmatter(data, relPath = '<rule>') {
   if (data.overrides !== undefined) {
     if (typeof data.overrides !== 'string' || !data.overrides.trim()) {
       errors.push(`${relPath}: "overrides" must be a non-empty relative path to a hub rule`);
+    } else if (data.overrides.split(/[\\/]/).includes('..')) {
+      errors.push(`${relPath}: "overrides" path cannot contain ".." traversal segments`);
     }
+  }
+
+  if (data.locked !== undefined && typeof data.locked !== 'boolean') {
+    errors.push(`${relPath}: "locked" must be a boolean (true or false)`);
   }
 
   return { errors, warnings };
@@ -703,7 +710,7 @@ function fromCommaGlobs(rawGlobs, { stripLeadingGlobstar = false } = {}) {
 }
 
 
-// Repository & global config, canonical rule discovery, and safe path utilities.
+// Repository & global config (v3), canonical rule discovery, v2->v3 config migration, and safe path utilities.
 
 
 
@@ -715,12 +722,14 @@ const LOCAL_CONFIG_FILE_NAME = 'local.json';
 const MANIFEST_FILE_NAME = '.manifest.json';
 const HUB_LOCK_FILE_NAME = 'hub-lock.json';
 const HUB_SUBDIR_NAME = 'hub';
+const CONFIG_VERSION = 3;
+const HUB_LOCK_VERSION = 2;
 
 const PLUGIN_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.2.0';
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.3.0';
   } catch {
-    return '0.2.0';
+    return '0.3.0';
   }
 })();
 
@@ -733,7 +742,7 @@ const DEFAULT_BUDGETS = Object.freeze({
 });
 
 const DEFAULT_CONFIG = Object.freeze({
-  version: 2,
+  version: CONFIG_VERSION,
   initialized: true,
   scope: 'project',
   harnesses: ['claude', 'codex', 'antigravity'],
@@ -742,10 +751,11 @@ const DEFAULT_CONFIG = Object.freeze({
   claudeManual: 'skill', // 'skill' | 'index-only'
   codexIndex: true,
   budgets: DEFAULT_BUDGETS,
+  hubs: [],
 });
 
 const DEFAULT_GLOBAL_CONFIG = Object.freeze({
-  version: 2,
+  version: CONFIG_VERSION,
   initialized: false,
   defaultHarnesses: ['claude', 'codex', 'antigravity'],
   global: {
@@ -756,6 +766,7 @@ const DEFAULT_GLOBAL_CONFIG = Object.freeze({
     claudeManual: 'skill',
     codexIndex: true,
     budgets: DEFAULT_BUDGETS,
+    hubs: [],
   },
   hubs: {},
   defaultHub: null,
@@ -767,6 +778,46 @@ function toPosix(filePath) {
 
 function isHubRuleRelPath(relPath) {
   return toPosix(relPath).startsWith(`${HUB_SUBDIR_NAME}/`);
+}
+
+function extractHubNameFromRelPath(relPath) {
+  const posix = toPosix(relPath);
+  if (!posix.startsWith(`${HUB_SUBDIR_NAME}/`)) return null;
+  const rest = posix.slice(HUB_SUBDIR_NAME.length + 1);
+  const slash = rest.indexOf('/');
+  return slash === -1 ? null : rest.slice(0, slash);
+}
+
+// Normalize an `overrides:` frontmatter target from either project form ("hub/<hub>/<rel>" or ".rules/hub/<hub>/<rel>")
+// or child-hub form ("<hub>/<rel>") into canonical materialized relPath ("hub/<hub>/<rel>").
+function normalizeOverrideTarget(rawTarget) {
+  if (typeof rawTarget !== 'string' || !rawTarget.trim()) return null;
+  let cleaned = toPosix(rawTarget.trim()).replace(/^\/+/, '');
+  if (cleaned.startsWith(`${RULES_DIR_NAME}/`)) {
+    cleaned = cleaned.slice(RULES_DIR_NAME.length + 1);
+  }
+  if (!cleaned.startsWith(`${HUB_SUBDIR_NAME}/`)) {
+    // Child-hub shorthand: "<hubName>/<relPath>" (optional "rules/" after hubName stripped)
+    const slash = cleaned.indexOf('/');
+    if (slash > 0) {
+      const hubPart = cleaned.slice(0, slash);
+      const rest = cleaned.slice(slash + 1).replace(/^rules\//, '');
+      cleaned = `${HUB_SUBDIR_NAME}/${hubPart}/${rest}`;
+    } else {
+      cleaned = `${HUB_SUBDIR_NAME}/${cleaned}`;
+    }
+  } else {
+    // Strip accidental "rules/" after hub/<name>/
+    const afterHub = cleaned.slice(HUB_SUBDIR_NAME.length + 1);
+    const slash = afterHub.indexOf('/');
+    if (slash > 0) {
+      const hubPart = afterHub.slice(0, slash);
+      const rest = afterHub.slice(slash + 1).replace(/^rules\//, '');
+      cleaned = `${HUB_SUBDIR_NAME}/${hubPart}/${rest}`;
+    }
+  }
+  if (!cleaned.endsWith('.md')) cleaned += '.md';
+  return cleaned;
 }
 
 // Resolve a relative path safely inside a base root (prevents path traversal).
@@ -863,37 +914,57 @@ function normalizeHubSubscription(raw) {
   if (raw.remote) sub.remote = String(raw.remote);
   if (raw.path) sub.path = String(raw.path);
   if (raw.ref) sub.ref = String(raw.ref);
-  sub.packs = Array.isArray(raw.packs) ? raw.packs.map(String) : [];
-  sub.include = Array.isArray(raw.include) ? raw.include.map(String) : [];
-  sub.exclude = Array.isArray(raw.exclude) ? raw.exclude.map(String) : [];
+  sub.packs = Array.isArray(raw.packs) ? [...new Set(raw.packs.map(String))] : [];
+  sub.include = Array.isArray(raw.include)
+    ? [...new Set(raw.include.map((p) => toPosix(String(p)).replace(/^rules\//, '')))]
+    : [];
+  sub.exclude = Array.isArray(raw.exclude)
+    ? [...new Set(raw.exclude.map((p) => toPosix(String(p)).replace(/^rules\//, '')))]
+    : [];
   return sub;
 }
 
+function normalizeHubSubscriptions(rawHubs) {
+  if (!Array.isArray(rawHubs)) return [];
+  return rawHubs
+    .map((entry) => normalizeHubSubscription(entry))
+    .filter(Boolean);
+}
+
 function normalizeConfig(raw = {}) {
+  const cleanRaw = { ...raw };
+  delete cleanRaw.hub; // v3 uses hubs[] only; legacy raw.hub is checked during validation
   const merged = {
     ...DEFAULT_CONFIG,
-    ...raw,
-    version: raw.version ?? 2,
+    ...cleanRaw,
+    version: raw.version ?? CONFIG_VERSION,
     initialized: raw.initialized !== false,
     scope: raw.scope || 'project',
     budgets: {
       ...DEFAULT_BUDGETS,
       ...(raw.budgets && typeof raw.budgets === 'object' ? raw.budgets : {}),
     },
+    hubs: normalizeHubSubscriptions(raw.hubs),
   };
-  if (raw.hub !== undefined) {
-    merged.hub = normalizeHubSubscription(raw.hub);
-  }
   return merged;
 }
 
-function validateConfig(cfg) {
+function validateConfig(cfg, raw = null) {
   const errors = [];
   if (!cfg || typeof cfg !== 'object') {
     return ['Config must be a JSON object'];
   }
-  if (![1, 2].includes(cfg.version)) {
-    errors.push(`Unsupported config version "${cfg.version}" (expected 1 or 2)`);
+  const source = raw && typeof raw === 'object' ? raw : cfg;
+
+  if (cfg.version !== CONFIG_VERSION) {
+    errors.push(
+      `Unsupported config version "${cfg.version}" (rulebook v3 requires version ${CONFIG_VERSION} with "hubs: [...]"). Run "rulebook config migrate --apply" (or MCP tool rules_migrate_config).`,
+    );
+  }
+  if (source.hub !== undefined) {
+    errors.push(
+      'Legacy singular "hub" field is not supported in config v3 (replaced by ordered "hubs: [...]"). Run "rulebook config migrate --apply" (or MCP tool rules_migrate_config).',
+    );
   }
   if (!Array.isArray(cfg.harnesses) || cfg.harnesses.length === 0) {
     errors.push(`"harnesses" must be a non-empty array of: ${VALID_HARNESSES.join(', ')}`);
@@ -916,11 +987,25 @@ function validateConfig(cfg) {
   if (typeof cfg.codexIndex !== 'boolean') {
     errors.push('"codexIndex" must be a boolean');
   }
-  if (cfg.hub !== undefined) {
-    if (!cfg.hub || typeof cfg.hub !== 'object') {
-      errors.push('"hub" must be an object when present');
-    } else if (cfg.hub.enabled !== false && !cfg.hub.name && !cfg.hub.path && !cfg.hub.remote) {
-      errors.push('"hub" subscription requires at least one of "name", "path", or "remote"');
+  if (source.hubs !== undefined && !Array.isArray(source.hubs)) {
+    errors.push('"hubs" must be an array of hub subscription objects');
+  } else if (Array.isArray(cfg.hubs)) {
+    const seenNames = new Set();
+    for (let i = 0; i < cfg.hubs.length; i += 1) {
+      const sub = cfg.hubs[i];
+      if (!sub || typeof sub !== 'object') {
+        errors.push(`"hubs[${i}]" must be an object`);
+        continue;
+      }
+      if (sub.enabled !== false && !sub.name && !sub.path && !sub.remote) {
+        errors.push(`"hubs[${i}]" requires at least one of "name", "path", or "remote"`);
+      }
+      if (sub.name) {
+        if (seenNames.has(sub.name)) {
+          errors.push(`Duplicate hub subscription "${sub.name}" in "hubs[]"`);
+        }
+        seenNames.add(sub.name);
+      }
     }
   }
   return errors;
@@ -929,17 +1014,20 @@ function validateConfig(cfg) {
 function loadConfig(repoRoot) {
   const file = configPath(repoRoot);
   if (!fs.existsSync(file)) {
-    return { exists: false, config: normalizeConfig({ initialized: false }), errors: [] };
+    return { exists: false, config: normalizeConfig({ initialized: false }), raw: null, needsMigration: false, errors: [] };
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     const config = normalizeConfig(parsed);
-    const errors = validateConfig(config);
-    return { exists: true, config, errors };
+    const errors = validateConfig(config, parsed);
+    const needsMigration = parsed.version !== CONFIG_VERSION || parsed.hub !== undefined;
+    return { exists: true, config, raw: parsed, needsMigration, errors };
   } catch (err) {
     return {
       exists: true,
       config: normalizeConfig({ initialized: false }),
+      raw: null,
+      needsMigration: false,
       errors: [`Failed to parse ${RULES_DIR_NAME}/${CONFIG_FILE_NAME}: ${err.message}`],
     };
   }
@@ -948,7 +1036,8 @@ function loadConfig(repoRoot) {
 function saveProjectConfig(repoRoot, cfg) {
   const file = configPath(repoRoot);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+  const normalized = normalizeConfig({ ...cfg, version: CONFIG_VERSION });
+  fs.writeFileSync(file, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
 }
 
 function ensureRulesGitignore(repoRoot) {
@@ -970,12 +1059,20 @@ function ensureRulesGitignore(repoRoot) {
 
 function loadProjectLocalConfig(repoRoot) {
   const file = localConfigPath(repoRoot);
-  if (!fs.existsSync(file)) return { exists: false, data: {} };
+  if (!fs.existsSync(file)) return { exists: false, data: { hubLocalPaths: {} } };
   try {
-    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return { exists: true, data: data && typeof data === 'object' ? data : {} };
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const raw = parsed && typeof parsed === 'object' ? parsed : {};
+    const hubLocalPaths = raw.hubLocalPaths && typeof raw.hubLocalPaths === 'object' ? { ...raw.hubLocalPaths } : {};
+    return {
+      exists: true,
+      data: {
+        ...raw,
+        hubLocalPaths,
+      },
+    };
   } catch {
-    return { exists: true, data: {} };
+    return { exists: true, data: { hubLocalPaths: {} } };
   }
 }
 
@@ -983,24 +1080,26 @@ function saveProjectLocalConfig(repoRoot, data) {
   ensureRulesGitignore(repoRoot);
   const file = localConfigPath(repoRoot);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  const clean = { ...data };
+  delete clean.hubLocalPath; // v3 uses hubLocalPaths map
+  fs.writeFileSync(file, `${JSON.stringify(clean, null, 2)}\n`, 'utf8');
 }
 
 function normalizeGlobalConfig(raw = {}) {
   const rawGlobal = raw.global && typeof raw.global === 'object' ? raw.global : {};
+  const cleanGlobal = { ...rawGlobal };
+  delete cleanGlobal.hub;
   const globalSection = {
     ...DEFAULT_GLOBAL_CONFIG.global,
-    ...rawGlobal,
+    ...cleanGlobal,
     budgets: {
       ...DEFAULT_BUDGETS,
       ...(rawGlobal.budgets && typeof rawGlobal.budgets === 'object' ? rawGlobal.budgets : {}),
     },
+    hubs: normalizeHubSubscriptions(rawGlobal.hubs),
   };
-  if (rawGlobal.hub !== undefined) {
-    globalSection.hub = normalizeHubSubscription(rawGlobal.hub);
-  }
   return {
-    version: raw.version ?? 2,
+    version: raw.version ?? CONFIG_VERSION,
     initialized: Boolean(raw.initialized),
     ...(raw.initializedAt ? { initializedAt: raw.initializedAt } : {}),
     ...(raw.pluginVersion ? { pluginVersion: raw.pluginVersion } : {}),
@@ -1008,24 +1107,66 @@ function normalizeGlobalConfig(raw = {}) {
       ? raw.defaultHarnesses.filter((h) => VALID_HARNESSES.includes(h))
       : [...DEFAULT_GLOBAL_CONFIG.defaultHarnesses],
     global: globalSection,
-    hubs: raw.hubs && typeof raw.hubs === 'object' ? { ...raw.hubs } : {},
+    hubs: raw.hubs && typeof raw.hubs === 'object' && !Array.isArray(raw.hubs) ? { ...raw.hubs } : {},
     defaultHub: raw.defaultHub ?? null,
   };
+}
+
+function validateGlobalConfig(cfg, raw = null) {
+  const errors = [];
+  const source = raw && typeof raw === 'object' ? raw : cfg;
+  if (cfg.version !== CONFIG_VERSION) {
+    errors.push(
+      `Unsupported global config version "${cfg.version}" (rulebook v3 requires version ${CONFIG_VERSION} with "global.hubs: [...]"). Run "rulebook config migrate --global --apply" (or MCP tool rules_migrate_config with scope="global").`,
+    );
+  }
+  if (source?.global?.hub !== undefined) {
+    errors.push(
+      'Legacy singular "global.hub" field is not supported in config v3 (replaced by "global.hubs: [...]"). Run "rulebook config migrate --global --apply".',
+    );
+  }
+  if (source?.global?.hubs !== undefined && !Array.isArray(source.global.hubs)) {
+    errors.push('"global.hubs" must be an array of hub subscription objects');
+  } else if (Array.isArray(cfg.global?.hubs)) {
+    const seenNames = new Set();
+    for (let i = 0; i < cfg.global.hubs.length; i += 1) {
+      const sub = cfg.global.hubs[i];
+      if (!sub || typeof sub !== 'object') {
+        errors.push(`"global.hubs[${i}]" must be an object`);
+        continue;
+      }
+      if (sub.enabled !== false && !sub.name && !sub.path && !sub.remote) {
+        errors.push(`"global.hubs[${i}]" requires at least one of "name", "path", or "remote"`);
+      }
+      if (sub.name) {
+        if (seenNames.has(sub.name)) {
+          errors.push(`Duplicate hub subscription "${sub.name}" in "global.hubs[]"`);
+        }
+        seenNames.add(sub.name);
+      }
+    }
+  }
+  return errors;
 }
 
 function loadGlobalConfig(env = process.env) {
   const file = globalConfigPath(env);
   if (!fs.existsSync(file)) {
-    return { exists: false, path: file, config: normalizeGlobalConfig({}), errors: [] };
+    return { exists: false, path: file, config: normalizeGlobalConfig({}), raw: null, needsMigration: false, errors: [] };
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return { exists: true, path: file, config: normalizeGlobalConfig(parsed), errors: [] };
+    const config = normalizeGlobalConfig(parsed);
+    const errors = validateGlobalConfig(config, parsed);
+    const needsMigration = parsed.version !== CONFIG_VERSION || parsed.global?.hub !== undefined;
+    return { exists: true, path: file, config, raw: parsed, needsMigration, errors };
   } catch (err) {
     return {
       exists: true,
       path: file,
       config: normalizeGlobalConfig({}),
+      raw: null,
+      needsMigration: false,
       errors: [`Failed to parse ${file}: ${err.message}`],
     };
   }
@@ -1034,7 +1175,7 @@ function loadGlobalConfig(env = process.env) {
 function saveGlobalConfig(cfg, env = process.env) {
   const file = globalConfigPath(env);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const normalized = normalizeGlobalConfig(cfg);
+  const normalized = normalizeGlobalConfig({ ...cfg, version: CONFIG_VERSION });
   fs.writeFileSync(file, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
   return file;
 }
@@ -1102,13 +1243,19 @@ function loadCanonicalRulesFromDir(baseDir, sourcePrefix = RULES_DIR_NAME) {
     const absPath = path.join(baseDir, relPath);
     const raw = fs.readFileSync(absPath, 'utf8');
     const parsed = parseFrontmatter(raw);
-    const slug = parsed.data.id || slugFromRelPath(relPath);
+    const hasExplicitId = typeof parsed.data.id === 'string' && parsed.data.id.trim() !== '';
+    const slug = hasExplicitId ? parsed.data.id : slugFromRelPath(relPath);
+    const hubName = extractHubNameFromRelPath(relPath);
     return {
       relPath,
       sourcePath: `${sourcePrefix}/${relPath}`,
       absPath,
       slug,
-      fromHub: isHubRuleRelPath(relPath),
+      explicitId: hasExplicitId ? parsed.data.id : null,
+      hasExplicitId,
+      hubName,
+      fromHub: Boolean(hubName),
+      locked: parsed.data.locked === true,
       raw,
       bytes: Buffer.byteLength(raw, 'utf8'),
       lines: raw.split(/\r?\n/).length,
@@ -1150,6 +1297,223 @@ function readHubLockAt(file) {
   } catch {
     return null;
   }
+}
+
+function upgradeHubLockV1ToV2(lock, fallbackSub = null) {
+  if (!lock || typeof lock !== 'object' || lock.version === HUB_LOCK_VERSION) return null;
+  const hubName = lock.hub || fallbackSub?.name || null;
+  const nextFiles = {};
+  const prevFiles = lock.files && typeof lock.files === 'object' ? lock.files : {};
+  for (const [matRel, meta] of Object.entries(prevFiles)) {
+    const fileHub = extractHubNameFromRelPath(matRel) || hubName;
+    nextFiles[matRel] = {
+      hub: fileHub,
+      source: meta.source,
+      sha256: meta.sha256,
+      locked: Boolean(meta.locked),
+      viaHubs: [],
+    };
+  }
+  const hubs = {};
+  if (hubName) {
+    hubs[hubName] = {
+      direct: true,
+      via: [],
+      parents: [],
+      ...(lock.remote ? { remote: lock.remote } : {}),
+      ...(lock.ref ? { ref: lock.ref } : {}),
+      commit: lock.commit ?? null,
+      packs: Array.isArray(fallbackSub?.packs) ? [...fallbackSub.packs].sort() : [],
+      requiredPacks: [],
+      include: Array.isArray(fallbackSub?.include) ? [...fallbackSub.include].sort() : [],
+      exclude: Array.isArray(fallbackSub?.exclude) ? [...fallbackSub.exclude].sort() : [],
+    };
+  }
+  return {
+    version: HUB_LOCK_VERSION,
+    resolvedOrder: hubName ? [hubName] : [],
+    pulledAt: lock.pulledAt || new Date().toISOString(),
+    hubs,
+    files: nextFiles,
+  };
+}
+
+// Explicit v1/v2 -> v3 migration for project or global config, local.json, and hub-lock.json.
+function migrateConfig({
+  repoRoot = null,
+  scope = 'project',
+  dryRun = true,
+  env = process.env,
+} = {}) {
+  const isGlobal = scope === 'global';
+  const changes = [];
+  const warnings = [];
+
+  if (isGlobal) {
+    const cfgFile = globalConfigPath(env);
+    const lockFile = globalHubLockPath(env);
+    if (!fs.existsSync(cfgFile)) {
+      return {
+        ok: false,
+        scope: 'global',
+        dryRun,
+        error: `Global config "${cfgFile}" does not exist. Run rulebook init --global first.`,
+      };
+    }
+
+    const rawCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    const legacyHub = rawCfg.global?.hub ? normalizeHubSubscription(rawCfg.global.hub) : null;
+    const existingHubs = normalizeHubSubscriptions(rawCfg.global?.hubs);
+    const mergedHubs = [...existingHubs];
+    if (legacyHub && !mergedHubs.some((h) => h.name && h.name === legacyHub.name)) {
+      mergedHubs.push(legacyHub);
+    }
+
+    const cfgNeedsUpdate = rawCfg.version !== CONFIG_VERSION || rawCfg.global?.hub !== undefined;
+    const nextCfg = normalizeGlobalConfig({
+      ...rawCfg,
+      version: CONFIG_VERSION,
+      pluginVersion: PLUGIN_VERSION,
+      global: {
+        ...(rawCfg.global || {}),
+        hubs: mergedHubs,
+      },
+    });
+
+    if (cfgNeedsUpdate) {
+      changes.push({
+        file: cfgFile,
+        action: 'migrate_config_v3',
+        fromVersion: rawCfg.version ?? 1,
+        toVersion: CONFIG_VERSION,
+        migratedHubCount: mergedHubs.length,
+      });
+    }
+
+    const rawLock = readHubLockAt(lockFile);
+    const nextLock = upgradeHubLockV1ToV2(rawLock, legacyHub);
+    if (nextLock) {
+      changes.push({
+        file: lockFile,
+        action: 'migrate_hub_lock_v2',
+        fromVersion: rawLock.version ?? 1,
+        toVersion: HUB_LOCK_VERSION,
+      });
+    }
+
+    if (!dryRun) {
+      if (cfgNeedsUpdate) saveGlobalConfig(nextCfg, env);
+      if (nextLock) fs.writeFileSync(lockFile, `${JSON.stringify(nextLock, null, 2)}\n`, 'utf8');
+    }
+
+    return {
+      ok: true,
+      scope: 'global',
+      dryRun,
+      alreadyCurrent: changes.length === 0,
+      changes,
+      warnings,
+      config: nextCfg,
+    };
+  }
+
+  if (!repoRoot) {
+    return { ok: false, scope: 'project', dryRun, error: 'repoRoot is required for project config migration' };
+  }
+
+  const root = path.resolve(repoRoot);
+  const cfgFile = configPath(root);
+  const locFile = localConfigPath(root);
+  const lockFile = hubLockPath(root);
+
+  if (!fs.existsSync(cfgFile)) {
+    return {
+      ok: false,
+      scope: 'project',
+      repoRoot: root,
+      dryRun,
+      error: `Project config "${cfgFile}" does not exist. Run rulebook init first.`,
+    };
+  }
+
+  const rawCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  const legacyHub = rawCfg.hub ? normalizeHubSubscription(rawCfg.hub) : null;
+  const existingHubs = normalizeHubSubscriptions(rawCfg.hubs);
+  const mergedHubs = [...existingHubs];
+  if (legacyHub && !mergedHubs.some((h) => h.name && h.name === legacyHub.name)) {
+    mergedHubs.push(legacyHub);
+  }
+
+  const cfgNeedsUpdate = rawCfg.version !== CONFIG_VERSION || rawCfg.hub !== undefined;
+  const nextCfg = normalizeConfig({
+    ...rawCfg,
+    version: CONFIG_VERSION,
+    pluginVersion: PLUGIN_VERSION,
+    hubs: mergedHubs,
+  });
+
+  if (cfgNeedsUpdate) {
+    changes.push({
+      file: `${RULES_DIR_NAME}/${CONFIG_FILE_NAME}`,
+      action: 'migrate_config_v3',
+      fromVersion: rawCfg.version ?? 1,
+      toVersion: CONFIG_VERSION,
+      migratedHubCount: mergedHubs.length,
+    });
+  }
+
+  // Migrate .rules/local.json hubLocalPath -> hubLocalPaths
+  let nextLocal = null;
+  if (fs.existsSync(locFile)) {
+    try {
+      const rawLocal = JSON.parse(fs.readFileSync(locFile, 'utf8'));
+      if (rawLocal && typeof rawLocal === 'object' && typeof rawLocal.hubLocalPath === 'string') {
+        const hubName = legacyHub?.name || mergedHubs[0]?.name || path.basename(rawLocal.hubLocalPath);
+        const hubLocalPaths = {
+          ...(rawLocal.hubLocalPaths && typeof rawLocal.hubLocalPaths === 'object' ? rawLocal.hubLocalPaths : {}),
+          [hubName]: rawLocal.hubLocalPath,
+        };
+        const rest = { ...rawLocal };
+        delete rest.hubLocalPath;
+        nextLocal = { ...rest, hubLocalPaths };
+        changes.push({
+          file: `${RULES_DIR_NAME}/${LOCAL_CONFIG_FILE_NAME}`,
+          action: 'migrate_local_paths',
+          hubName,
+        });
+      }
+    } catch {
+      warnings.push(`Could not parse ${RULES_DIR_NAME}/${LOCAL_CONFIG_FILE_NAME}; left unchanged`);
+    }
+  }
+
+  const rawLock = readHubLockAt(lockFile);
+  const nextLock = upgradeHubLockV1ToV2(rawLock, legacyHub);
+  if (nextLock) {
+    changes.push({
+      file: `${RULES_DIR_NAME}/${HUB_LOCK_FILE_NAME}`,
+      action: 'migrate_hub_lock_v2',
+      fromVersion: rawLock.version ?? 1,
+      toVersion: HUB_LOCK_VERSION,
+    });
+  }
+
+  if (!dryRun) {
+    if (cfgNeedsUpdate) saveProjectConfig(root, nextCfg);
+    if (nextLocal) saveProjectLocalConfig(root, nextLocal);
+    if (nextLock) fs.writeFileSync(lockFile, `${JSON.stringify(nextLock, null, 2)}\n`, 'utf8');
+  }
+
+  return {
+    ok: true,
+    scope: 'project',
+    repoRoot: root,
+    dryRun,
+    alreadyCurrent: changes.length === 0,
+    changes,
+    warnings,
+    config: nextCfg,
+  };
 }
 
 
@@ -1272,13 +1636,57 @@ function renderAgentsMd(repoRoot, alwaysRules, modularRules, config) {
   return `${lines.join('\n')}\n`;
 }
 
+function computeBudgetByOrigin(validRules) {
+  const byOrigin = {};
+  for (const rule of validRules) {
+    const origin = rule.hubName || 'local';
+    if (!byOrigin[origin]) {
+      byOrigin[origin] = {
+        origin,
+        isHub: Boolean(rule.hubName),
+        ruleCount: 0,
+        alwaysRuleCount: 0,
+        modularRuleCount: 0,
+        alwaysBytes: 0,
+        alwaysLines: 0,
+        alwaysEstimatedTokens: 0,
+        totalBytes: 0,
+        totalLines: 0,
+      };
+    }
+    const bucket = byOrigin[origin];
+    bucket.ruleCount += 1;
+    bucket.totalBytes += rule.bytes;
+    bucket.totalLines += rule.lines;
+    if (rule.frontmatter.mode === 'always') {
+      const bodyBytes = Buffer.byteLength(rule.body || '', 'utf8');
+      const bodyLines = rule.body ? rule.body.split(/\r?\n/).length : 0;
+      bucket.alwaysRuleCount += 1;
+      bucket.alwaysBytes += bodyBytes;
+      bucket.alwaysLines += bodyLines;
+      bucket.alwaysEstimatedTokens = Math.ceil(bucket.alwaysBytes / 4);
+    } else {
+      bucket.modularRuleCount += 1;
+    }
+  }
+  return byOrigin;
+}
+
 /**
- * Validate a list of parsed rules and resolve local overrides over pulled `hub/` rules.
- * Local rules may override a hub rule via `overrides: "hub/<name>/<path>"` or by declaring the same `id` / slug.
+ * Validate a list of parsed rules and resolve layered overrides across hubs and local rules.
+ *
+ * Precedence order (lowest -> highest):
+ *   parent hub < child hub < later subscribed hub < repo local
+ *
+ * Coexistence & override semantics:
+ *   - Rules from different hubs with generic filenames (e.g. global/core.md) coexist cleanly
+ *     unless they share an explicit frontmatter `id:` or declare `overrides: "<hub>/<rel>"`.
+ *   - Rules marked `locked: true` cannot be overridden by any higher-precedence hub or local rule.
  */
-function resolveValidRulesWithOverrides(rules) {
+function resolveValidRulesWithOverrides(rules, { hubOrder = [], lock = null } = {}) {
   const errors = [];
   const warnings = [];
+  const lockedViolations = [];
   const parsedValid = [];
 
   for (const rule of rules) {
@@ -1309,66 +1717,172 @@ function resolveValidRulesWithOverrides(rules) {
     }
   }
 
-  const localRules = parsedValid.filter((r) => !isHubRuleRelPath(r.relPath));
-  const hubRules = parsedValid.filter((r) => isHubRuleRelPath(r.relPath));
-
-  // Detect collisions within local rules and collect explicit override targets
-  const localSlugs = new Map();
-  const explicitOverrideTargets = new Map(); // normalized hub relPath -> localRule
-  const keptLocal = [];
-
-  for (const rule of localRules) {
-    if (localSlugs.has(rule.slug)) {
-      errors.push(
-        `${rule.sourcePath}: slug "${rule.slug}" collides with ${localSlugs.get(rule.slug)} (set a unique "id" or rename the file)`,
-      );
-      continue;
-    }
-    localSlugs.set(rule.slug, rule.sourcePath);
-    keptLocal.push(rule);
-    if (typeof rule.frontmatter.overrides === 'string' && rule.frontmatter.overrides.trim()) {
-      let target = toPosix(rule.frontmatter.overrides.trim()).replace(/^\/+/, '');
-      if (target.startsWith(`${RULES_DIR_NAME}/`)) target = target.slice(RULES_DIR_NAME.length + 1);
-      explicitOverrideTargets.set(target, rule);
+  // Build deterministic hub precedence ranks from lockfile resolvedOrder (or provided hubOrder)
+  const effectiveHubOrder = [];
+  const seenHubs = new Set();
+  for (const h of hubOrder) {
+    if (h && !seenHubs.has(h)) {
+      seenHubs.add(h);
+      effectiveHubOrder.push(h);
     }
   }
+  const extraHubs = [...new Set(parsedValid.map((r) => r.hubName).filter((h) => h && !seenHubs.has(h)))].sort();
+  for (const h of extraHubs) {
+    seenHubs.add(h);
+    effectiveHubOrder.push(h);
+  }
 
-  // Filter hub rules: drop any explicitly overridden or slug-overridden by a local rule
-  const hubSlugs = new Map();
-  const keptHub = [];
+  const hubRankMap = new Map(effectiveHubOrder.map((h, idx) => [h, idx]));
+  const lockFiles = lock?.files && typeof lock.files === 'object' ? lock.files : {};
+
+  // Annotate every valid rule with its layer rank, effective locked state, and viaHubs
+  const annotated = parsedValid.map((rule) => {
+    const layerRank = rule.hubName ? (hubRankMap.get(rule.hubName) ?? effectiveHubOrder.length) : Infinity;
+    const lockMeta = lockFiles[rule.relPath] || null;
+    const isLocked = rule.locked === true || lockMeta?.locked === true;
+    return {
+      ...rule,
+      layerRank,
+      originHub: rule.hubName || null,
+      viaHubs: Array.isArray(lockMeta?.viaHubs) ? [...lockMeta.viaHubs] : [],
+      locked: isLocked,
+      overriddenRules: [],
+    };
+  });
+
+  // Process rules strictly from lowest precedence layer (base hubs) to highest (repo local)
+  annotated.sort((a, b) => {
+    if (a.layerRank !== b.layerRank) return a.layerRank - b.layerRank;
+    return a.relPath.localeCompare(b.relPath);
+  });
+
+  const activeByRelPath = new Map(); // relPath -> annotated rule
+  const activeByExplicitId = new Map(); // explicitId -> annotated rule
+  const seenSameLayerSlug = new Map(); // "<hubName|__local__>:<slug>" -> sourcePath
+  const allSeenRelPaths = new Map(); // relPath -> annotated rule (including already-overridden rules)
   const overrides = [];
 
-  for (const hRule of hubRules) {
-    const explicitLocal = explicitOverrideTargets.get(hRule.relPath);
-    if (explicitLocal) {
-      overrides.push({ overridden: hRule.sourcePath, by: explicitLocal.sourcePath, reason: 'explicit overrides' });
-      continue;
-    }
-    if (localSlugs.has(hRule.slug)) {
-      overrides.push({ overridden: hRule.sourcePath, by: localSlugs.get(hRule.slug), reason: 'matching slug/id' });
-      continue;
-    }
-    if (hubSlugs.has(hRule.slug)) {
+  for (const rule of annotated) {
+    const layerKey = `${rule.hubName || '__local__'}:${rule.slug}`;
+    if (seenSameLayerSlug.has(layerKey)) {
       errors.push(
-        `${hRule.sourcePath}: hub rule slug "${hRule.slug}" collides with ${hubSlugs.get(hRule.slug)} (exclude one or assign unique ids)`,
+        `${rule.sourcePath}: slug "${rule.slug}" collides with ${seenSameLayerSlug.get(layerKey)} within the same ${rule.hubName ? `hub "${rule.hubName}"` : 'local scope'} (set a unique "id" or rename the file)`,
       );
       continue;
     }
-    hubSlugs.set(hRule.slug, hRule.sourcePath);
-    keptHub.push(hRule);
+    seenSameLayerSlug.set(layerKey, rule.sourcePath);
+    allSeenRelPaths.set(rule.relPath, rule);
+
+    let blockedByLock = false;
+
+    // 1. Explicit `overrides:` target
+    if (typeof rule.frontmatter.overrides === 'string' && rule.frontmatter.overrides.trim()) {
+      const targetRel = normalizeOverrideTarget(rule.frontmatter.overrides);
+      const target = targetRel ? activeByRelPath.get(targetRel) : null;
+      if (target) {
+        if (target.layerRank >= rule.layerRank) {
+          errors.push(
+            `${rule.sourcePath}: "overrides" target "${targetRel}" is not in a lower-precedence layer than "${rule.sourcePath}"`,
+          );
+          continue;
+        }
+        if (target.locked) {
+          const msg = `${rule.sourcePath}: cannot override locked rule "${target.sourcePath}" (marked locked: true in hub "${target.hubName}")`;
+          errors.push(msg);
+          lockedViolations.push({
+            code: 'locked_rule_override_attempt',
+            file: rule.sourcePath,
+            target: target.sourcePath,
+            hub: target.hubName,
+            message: msg,
+          });
+          blockedByLock = true;
+        } else {
+          activeByRelPath.delete(target.relPath);
+          if (target.explicitId && activeByExplicitId.get(target.explicitId) === target) {
+            activeByExplicitId.delete(target.explicitId);
+          }
+          const rec = {
+            overridden: target.sourcePath,
+            overriddenRelPath: target.relPath,
+            overriddenHub: target.hubName,
+            by: rule.sourcePath,
+            byRelPath: rule.relPath,
+            byHub: rule.hubName,
+            reason: 'explicit overrides',
+          };
+          overrides.push(rec);
+          rule.overriddenRules.push(rec);
+        }
+      } else if (targetRel && !allSeenRelPaths.has(targetRel)) {
+        warnings.push(`${rule.sourcePath}: "overrides" target "${targetRel}" does not match any pulled hub rule`);
+      }
+    }
+
+    if (blockedByLock) continue;
+
+    // 2. Explicit `id:` replacement across layers (or local file slug matching a lower hub's explicit `id:`)
+    const idLookupKey = rule.hasExplicitId ? rule.explicitId : (!rule.fromHub ? rule.slug : null);
+    if (idLookupKey) {
+      const existing = activeByExplicitId.get(idLookupKey);
+      if (existing && existing.layerRank < rule.layerRank) {
+        if (existing.locked) {
+          const msg = `${rule.sourcePath}: cannot override locked rule "${existing.sourcePath}" via matching id "${idLookupKey}" (marked locked: true in hub "${existing.hubName}")`;
+          errors.push(msg);
+          lockedViolations.push({
+            code: 'locked_rule_override_attempt',
+            file: rule.sourcePath,
+            target: existing.sourcePath,
+            hub: existing.hubName,
+            message: msg,
+          });
+          blockedByLock = true;
+        } else {
+          activeByRelPath.delete(existing.relPath);
+          activeByExplicitId.delete(idLookupKey);
+          const rec = {
+            overridden: existing.sourcePath,
+            overriddenRelPath: existing.relPath,
+            overriddenHub: existing.hubName,
+            by: rule.sourcePath,
+            byRelPath: rule.relPath,
+            byHub: rule.hubName,
+            reason: rule.hasExplicitId ? 'matching explicit id' : 'matching hub explicit id',
+          };
+          overrides.push(rec);
+          rule.overriddenRules.push(rec);
+        }
+      }
+    }
+
+    if (blockedByLock) continue;
+
+    activeByRelPath.set(rule.relPath, rule);
+    if (rule.hasExplicitId) {
+      activeByExplicitId.set(rule.explicitId, rule);
+    }
   }
 
-  // Warn if an explicit `overrides` points to a non-existent hub rule
-  const hubRelSet = new Set(hubRules.map((h) => h.relPath));
-  for (const [target, localRule] of explicitOverrideTargets.entries()) {
-    if (!hubRelSet.has(target)) {
-      warnings.push(`${localRule.sourcePath}: "overrides" target "${target}" does not match any pulled hub rule`);
+  // Final check: ensure no two active rules collide on flat output slug (for .agents/rules/<slug>.md & Claude skills)
+  const finalSlugMap = new Map();
+  const validRules = [];
+  for (const rule of activeByRelPath.values()) {
+    if (finalSlugMap.has(rule.slug)) {
+      errors.push(
+        `${rule.sourcePath}: output slug "${rule.slug}" collides with ${finalSlugMap.get(rule.slug)} (assign unique "id" values)`,
+      );
+      continue;
     }
+    finalSlugMap.set(rule.slug, rule.sourcePath);
+    validRules.push(rule);
   }
 
   return {
-    validRules: [...keptHub, ...keptLocal],
+    validRules,
+    resolvedHubOrder: effectiveHubOrder,
     overrides,
+    lockedViolations,
+    budgetByOrigin: computeBudgetByOrigin(validRules),
     errors,
     warnings,
   };
@@ -1377,9 +1891,13 @@ function resolveValidRulesWithOverrides(rules) {
 // Pure planning step: compute every desired output projection from `.rules/` without touching disk.
 function planProjections(repoRoot) {
   const root = path.resolve(repoRoot);
-  const { exists: configExists, config, errors: configErrors } = loadConfig(root);
+  const { exists: configExists, config, needsMigration, errors: configErrors } = loadConfig(root);
+  const lock = readHubLockAt(hubLockPath(root));
+  const hubOrder = Array.isArray(lock?.resolvedOrder) && lock.resolvedOrder.length > 0
+    ? lock.resolvedOrder
+    : (config.hubs || []).map((h) => h.name).filter(Boolean);
   const rules = loadCanonicalRules(root);
-  const resolved = resolveValidRulesWithOverrides(rules);
+  const resolved = resolveValidRulesWithOverrides(rules, { hubOrder, lock });
   const errors = [...configErrors, ...resolved.errors];
   const warnings = [...resolved.warnings];
   const validRules = resolved.validRules;
@@ -1395,6 +1913,7 @@ function planProjections(repoRoot) {
       const pa = a.frontmatter.priority ?? 50;
       const pb = b.frontmatter.priority ?? 50;
       if (pa !== pb) return pa - pb;
+      if (a.layerRank !== b.layerRank) return a.layerRank - b.layerRank;
       return a.relPath.localeCompare(b.relPath);
     });
 
@@ -1560,10 +2079,15 @@ function planProjections(repoRoot) {
 
   return {
     configExists,
+    needsMigration,
     config,
+    lock,
+    resolvedHubOrder: resolved.resolvedHubOrder,
     rules,
     validRules,
     overrides: resolved.overrides,
+    lockedViolations: resolved.lockedViolations,
+    budgetByOrigin: resolved.budgetByOrigin,
     projections,
     ruleProjections,
     errors,
@@ -1781,7 +2305,7 @@ console.log(
   return `${header}${chunks.join('\n\n')}\n${footer}`;
 }
 
-// Initialize `.rules/` in a repository with v2 config & starter core rule (if none exist), then sync.
+// Initialize `.rules/` in a repository with v3 config & starter core rule (if none exist), then sync.
 function initRepo(
   repoRoot,
   {
@@ -1801,7 +2325,7 @@ function initRepo(
   const now = new Date().toISOString();
   const cfg = normalizeConfig({
     ...(existingCfg.exists && !force ? existingCfg.config : {}),
-    version: 2,
+    version: CONFIG_VERSION,
     initialized: true,
     initializedAt: existingCfg.exists && existingCfg.config.initializedAt ? existingCfg.config.initializedAt : now,
     pluginVersion: PLUGIN_VERSION,
@@ -1880,7 +2404,7 @@ function initRepo(
 // Create or update a canonical rule under `.rules/` and immediately sync projections.
 function upsertRule(
   repoRoot,
-  { name, mode, description, paths, harnesses, priority, id, overrides, body, sync = true, force = false },
+  { name, mode, description, paths, harnesses, priority, id, overrides, locked, body, sync = true, force = false },
 ) {
   const root = path.resolve(repoRoot);
   const relPath = normalizeRuleRelPath(name);
@@ -1894,6 +2418,7 @@ function upsertRule(
   if (Array.isArray(harnesses) && harnesses.length > 0) fmData.harnesses = harnesses;
   if (priority !== undefined && priority !== null) fmData.priority = priority;
   if (overrides !== undefined && overrides !== '') fmData.overrides = overrides;
+  if (locked !== undefined) fmData.locked = Boolean(locked);
 
   const validation = validateRuleFrontmatter(fmData, `${RULES_DIR_NAME}/${relPath}`);
   const globErrors = [];
@@ -1911,7 +2436,7 @@ function upsertRule(
   }
 
   const fm = serializeFrontmatter(fmData, {
-    keyOrder: ['id', 'description', 'mode', 'paths', 'harnesses', 'priority', 'overrides'],
+    keyOrder: ['id', 'description', 'mode', 'paths', 'harnesses', 'priority', 'overrides', 'locked'],
     alwaysQuoteKeys: new Set(['description', 'paths', 'overrides']),
   });
   const cleanBody = String(body ?? '').replace(/\r\n/g, '\n').trim();

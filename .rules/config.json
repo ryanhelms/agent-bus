@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "initialized": true,
   "scope": "project",
   "harnesses": [
@@ -18,16 +18,18 @@
     "antigravityRuleMaxBytes": 24000,
     "antigravityAlwaysMaxTokens": 20000
   },
+  "hubs": [
+    {
+      "enabled": true,
+      "name": "plugin-site-rulebook-hub",
+      "remote": "https://github.com/ryanhelms/plugin-site-rulebook-hub.git",
+      "packs": [
+        "plugin-full"
+      ],
+      "include": [],
+      "exclude": []
+    }
+  ],
   "initializedAt": "2026-12-10T20:08:48.382Z",
-  "pluginVersion": "0.2.0",
-  "hub": {
-    "enabled": true,
-    "name": "plugin-site-rulebook-hub",
-    "remote": "https://github.com/ryanhelms/plugin-site-rulebook-hub.git",
-    "packs": [
-      "plugin-full"
-    ],
-    "include": [],
-    "exclude": []
-  }
+  "pluginVersion": "0.4.1"
 }
