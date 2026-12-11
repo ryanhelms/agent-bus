@@ -1,3 +1,4 @@
+import { Button } from '../atoms/Button';
 import { Kbd } from '../atoms/Primitives';
 import {
   buildActorDisplayMap,
@@ -33,6 +34,7 @@ import {
   routeSignal,
   runOperatorAction,
   selectItem,
+  setQueryParam,
   snapshotSignal,
 } from '../state/store';
 import { WorkspaceTemplate } from '../templates/WorkspaceTemplate';
@@ -59,11 +61,15 @@ export function TracePage() {
 
   const idByAddr = new Map(identities.map((i) => [i.address, i]));
   const scope = route.trace;
+  const threadFilter = route.params['thread'] ?? '';
   const scopedEnvelopes = filterEnvelopesByScope(envelopes, scope, openRequestIds, timeoutIds);
+  const visibleEnvelopes = threadFilter
+    ? scopedEnvelopes.filter((e) => e.thread === threadFilter)
+    : scopedEnvelopes;
   const envById = new Map(envelopes.map((e) => [e.id, e]));
 
   // G3: Build collision-aware display names for visible envelope senders
-  const visibleActors = scopedEnvelopes.map((e) => {
+  const visibleActors = visibleEnvelopes.map((e) => {
     const id = idByAddr.get(e.from);
     return {
       address: e.from,
@@ -138,6 +144,14 @@ export function TracePage() {
   let inspectorNode = null;
   if (selectedEnv) {
     const canAckSelected = mode === 'operator' && canOperatorAck(selectedEnv, operator, selfIdentity);
+    const isOwnMailbox = Boolean(
+      selfIdentity &&
+        !selectedEnv.room &&
+        (selectedEnv.to.toLowerCase() === selfIdentity.toLowerCase() ||
+          (operator &&
+            (selectedEnv.to.toLowerCase() === operator.handle.toLowerCase() ||
+              selectedEnv.to.toLowerCase() === `@${operator.handle.toLowerCase()}`))),
+    );
     const selectedLabel = actorLabels.get(selectedEnv.from) ?? selectedEnv.fromAlias;
     inspectorNode = (
       <Inspector
@@ -149,12 +163,15 @@ export function TracePage() {
           displayName={selectedLabel}
           canReply={mode === 'operator'}
           canAck={canAckSelected}
+          showDelivery={isOwnMailbox}
+          activeThreadFilter={threadFilter || null}
           onReply={(id) => {
             replyTargetIdSignal.value = id;
           }}
           onAck={(id) => {
             void runOperatorAction('ack', { id });
           }}
+          onShowThread={(thread) => setQueryParam('thread', thread)}
         />
       </Inspector>
     );
@@ -163,6 +180,7 @@ export function TracePage() {
       <Inspector title={`#${selectedRoom.name}`} onClose={() => selectItem(null)}>
         <RoomDetail
           room={selectedRoom}
+          identities={identities}
           mode={mode}
           onInvite={(roomName, member) => runOperatorAction('room_invite', { room: roomName, member })}
           onArchive={(roomName) => runOperatorAction('room_archive', { room: roomName })}
@@ -196,6 +214,8 @@ export function TracePage() {
           title={headerTitle}
           subtitle={headerSubtitle}
           presenceLine={presenceLine}
+          threadFilter={threadFilter || null}
+          {...(threadFilter ? { onClearThread: () => setQueryParam('thread', '') } : {})}
           {...(activeRoom
             ? {
                 onPresenceClick: () => selectItem({ kind: 'room', name: activeRoom.name }),
@@ -205,7 +225,7 @@ export function TracePage() {
       }
       timeline={
         <BusTimeline<EnvelopeRecord>
-          items={scopedEnvelopes}
+          items={visibleEnvelopes}
           getKey={(env) => env.id}
           actorTone={(env) => env.actorKind}
           priorityWeight={priorityOf}
@@ -213,7 +233,17 @@ export function TracePage() {
           error={loadError}
           onRetry={() => void refreshSnapshot()}
           empty={
-            !hasIdentity && !wiretapConfigured && scope.kind === 'room'
+            threadFilter
+              ? {
+                  title: 'No envelopes in this thread',
+                  description: 'No loaded envelopes match this thread in the current view.',
+                  action: (
+                    <Button size="sm" onClick={() => setQueryParam('thread', '')}>
+                      Clear thread filter
+                    </Button>
+                  ),
+                }
+              : !hasIdentity && !wiretapConfigured && scope.kind === 'room'
               ? {
                   title: 'Room traffic is not visible',
                   description: 'This bridge has no wiretap source.',

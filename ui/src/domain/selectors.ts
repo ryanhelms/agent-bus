@@ -126,6 +126,53 @@ export function buildActorDisplayMap(
   return out;
 }
 
+export interface ResolvedActor {
+  readonly address: string;
+  readonly displayName: string;
+  readonly actorKind: 'operator' | 'agent';
+  readonly operator: OperatorAttribution | null;
+}
+
+/**
+ * Shared G3/H2 actor resolver: resolves any list of raw addresses against known
+ * identities into collision-aware display labels, tones, and operator metadata.
+ */
+export function resolveActors(
+  addresses: readonly string[],
+  identities: readonly IdentityRecord[],
+): ReadonlyMap<string, ResolvedActor> {
+  const idByAddr = new Map(identities.map((i) => [i.address, i]));
+  const uniqueAddrs: string[] = [];
+  const seen = new Set<string>();
+  for (const addr of addresses) {
+    if (addr && !seen.has(addr)) {
+      seen.add(addr);
+      uniqueAddrs.push(addr);
+    }
+  }
+  const inputs: ActorDisplayInput[] = uniqueAddrs.map((address) => {
+    const id = idByAddr.get(address);
+    return {
+      address,
+      actorKind: id?.actorKind ?? 'agent',
+      operator: id?.operator ?? null,
+      alias: id?.alias ?? null,
+      agentName: id?.agentName ?? null,
+    };
+  });
+  const labels = buildActorDisplayMap(inputs);
+  const out = new Map<string, ResolvedActor>();
+  for (const input of inputs) {
+    out.set(input.address, {
+      address: input.address,
+      displayName: labels.get(input.address) ?? input.address,
+      actorKind: input.actorKind,
+      operator: input.operator ?? null,
+    });
+  }
+  return out;
+}
+
 export function formatPeerFacts(identity: IdentityRecord | null): string | null {
   if (!identity) return null;
   const who =

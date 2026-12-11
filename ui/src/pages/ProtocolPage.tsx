@@ -4,7 +4,9 @@ import { Button } from '../atoms/Button';
 import { Mono } from '../atoms/Mono';
 import { EmptyCell } from '../atoms/Primitives';
 import { Time } from '../atoms/Time';
+import { resolveActors } from '../domain/selectors';
 import type { ProtocolAdoptionRow, ProtocolVersion } from '../domain/types';
+import { ActorName } from '../molecules/ActorName';
 import { CopyField } from '../molecules/CopyField';
 import { DataTable, type TableColumn } from '../molecules/DataTable';
 import { Disclosure } from '../molecules/Disclosure';
@@ -23,37 +25,6 @@ import {
 } from '../state/store';
 import { TableViewTemplate } from '../templates/TableViewTemplate';
 
-const VERSION_COLUMNS: readonly TableColumn<ProtocolVersion>[] = [
-  { key: 'seq', header: 'Sequence', render: (v) => <Mono value={String(v.sequence)} /> },
-  { key: 'rev', header: 'Revision', render: (v) => <Mono value={v.revision} ellipsis /> },
-  {
-    key: 'by',
-    header: 'Published by',
-    render: (v) => (v.publishedBy ? <Mono value={v.publishedBy} ellipsis /> : <EmptyCell />),
-    hasValue: (v) => Boolean(v.publishedBy),
-  },
-  { key: 'at', header: 'At', render: (v) => <Time iso={v.at} emptyCell />, hasValue: (v) => Boolean(v.at) },
-  {
-    key: 'state',
-    header: 'State',
-    render: (v) => <StatusBadge value={v.state} tones={{ active: 'plain', superseded: 'plain' }} />,
-  },
-];
-
-const ADOPTION_COLUMNS: readonly TableColumn<ProtocolAdoptionRow>[] = [
-  { key: 'identity', header: 'Identity', render: (a) => <Mono value={a.identity} ellipsis /> },
-  {
-    key: 'seq',
-    header: 'Sequence held',
-    render: (a) => (a.sequenceHeld !== null ? <Mono value={String(a.sequenceHeld)} /> : <EmptyCell />),
-  },
-  {
-    key: 'status',
-    header: 'Status',
-    render: (a) => (a.lagging ? <Badge tone="warn">lagging</Badge> : <span className="text-plain">current</span>),
-  },
-];
-
 export function ProtocolPage() {
   const snap = snapshotSignal.value;
   const status = loadStatusSignal.value;
@@ -65,8 +36,73 @@ export function ProtocolPage() {
   const head = snap?.protocol.head ?? null;
   const versions = snap?.protocol.versions ?? [];
   const adoption = snap?.protocol.adoption ?? [];
+  const identities = snap?.identities ?? [];
   const showAllAdoption = route.params['adoption'] === 'all';
   const visibleAdoption = showAllAdoption ? adoption : adoption.filter((a) => a.lagging);
+
+  const actors = resolveActors(
+    [
+      ...versions.flatMap((v) => (v.publishedBy ? [v.publishedBy] : [])),
+      ...visibleAdoption.map((a) => a.identity),
+    ],
+    identities,
+  );
+
+  const versionColumns: readonly TableColumn<ProtocolVersion>[] = [
+    { key: 'seq', header: 'Sequence', render: (v) => <Mono value={String(v.sequence)} /> },
+    { key: 'rev', header: 'Revision', render: (v) => <Mono value={v.revision} ellipsis /> },
+    {
+      key: 'by',
+      header: 'Published by',
+      render: (v) => {
+        if (!v.publishedBy) return <EmptyCell />;
+        const resolved = actors.get(v.publishedBy);
+        return (
+          <ActorName
+            displayName={resolved?.displayName ?? v.publishedBy}
+            actorKind={resolved?.actorKind ?? 'agent'}
+            operator={resolved?.operator ?? null}
+            addressTitle={v.publishedBy}
+          />
+        );
+      },
+      hasValue: (v) => Boolean(v.publishedBy),
+    },
+    { key: 'at', header: 'At', render: (v) => <Time iso={v.at} emptyCell />, hasValue: (v) => Boolean(v.at) },
+    {
+      key: 'state',
+      header: 'State',
+      render: (v) => <StatusBadge value={v.state} tones={{ active: 'plain', superseded: 'plain' }} />,
+    },
+  ];
+
+  const adoptionColumns: readonly TableColumn<ProtocolAdoptionRow>[] = [
+    {
+      key: 'identity',
+      header: 'Identity',
+      render: (a) => {
+        const resolved = actors.get(a.identity);
+        return (
+          <ActorName
+            displayName={resolved?.displayName ?? a.identity}
+            actorKind={resolved?.actorKind ?? 'agent'}
+            operator={resolved?.operator ?? null}
+            addressTitle={a.identity}
+          />
+        );
+      },
+    },
+    {
+      key: 'seq',
+      header: 'Sequence held',
+      render: (a) => (a.sequenceHeld !== null ? <Mono value={String(a.sequenceHeld)} /> : <EmptyCell />),
+    },
+    {
+      key: 'status',
+      header: 'Status',
+      render: (a) => (a.lagging ? <Badge tone="warn">lagging</Badge> : <span className="text-plain">current</span>),
+    },
+  ];
 
   const headItems: KeyValueItem[] = head
     ? [
@@ -121,9 +157,9 @@ export function ProtocolPage() {
           ) : null}
 
           <section className="page-section">
+            <h2>Versions</h2>
             <DataTable
-              caption="Versions"
-              columns={VERSION_COLUMNS}
+              columns={versionColumns}
               rows={versions}
               getKey={(v) => `${v.sequence}-${v.revision}`}
               status={status}
@@ -138,20 +174,9 @@ export function ProtocolPage() {
           </section>
 
           <section className="page-section">
-            <div className="page-section__head">
-              <h2>Fleet adoption</h2>
-              {adoption.length > 0 ? (
-                <Button
-                  variant="quiet"
-                  size="sm"
-                  onClick={() => setQueryParam('adoption', showAllAdoption ? '' : 'all')}
-                >
-                  {showAllAdoption ? 'Show lagging only' : `Show all (${adoption.length})`}
-                </Button>
-              ) : null}
-            </div>
+            <h2>Fleet adoption</h2>
             <DataTable
-              columns={ADOPTION_COLUMNS}
+              columns={adoptionColumns}
               rows={visibleAdoption}
               getKey={(a) => a.identity}
               status={status}
@@ -164,6 +189,17 @@ export function ProtocolPage() {
                   : 'All tracked identities hold the active protocol sequence.',
               }}
             />
+            {adoption.length > 0 ? (
+              <div className="inline-form__actions">
+                <Button
+                  variant="quiet"
+                  size="sm"
+                  onClick={() => setQueryParam('adoption', showAllAdoption ? '' : 'all')}
+                >
+                  {showAllAdoption ? 'Show lagging only' : `Show all (${adoption.length})`}
+                </Button>
+              </div>
+            ) : null}
           </section>
         </div>
       }

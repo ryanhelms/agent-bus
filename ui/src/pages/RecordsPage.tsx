@@ -1,7 +1,7 @@
 import { Mono } from '../atoms/Mono';
 import { EmptyCell } from '../atoms/Primitives';
 import { Time } from '../atoms/Time';
-import { buildActorDisplayMap } from '../domain/selectors';
+import { resolveActors } from '../domain/selectors';
 import type { BusRecordItem, RecordState } from '../domain/types';
 import { ActorName } from '../molecules/ActorName';
 import { CopyField } from '../molecules/CopyField';
@@ -41,22 +41,10 @@ export function RecordsPage() {
   const identities = snap?.identities ?? [];
   const filtered = stateFilter ? allRecords.filter((r) => r.state === stateFilter) : allRecords;
 
-  // H2: Resolve claimed_by addresses through G3 collision-aware ActorName
-  const idByAddr = new Map(identities.map((i) => [i.address, i]));
-  const claimActorLabels = buildActorDisplayMap(
-    filtered
-      .filter((r) => Boolean(r.claimedBy))
-      .map((r) => {
-        const addr = r.claimedBy!;
-        const id = idByAddr.get(addr);
-        return {
-          address: addr,
-          actorKind: id?.actorKind ?? 'agent',
-          operator: id?.operator ?? null,
-          alias: id?.alias ?? null,
-          agentName: id?.agentName ?? null,
-        };
-      }),
+  // H2: Resolve claimed_by addresses through shared resolveActors helper
+  const claimActors = resolveActors(
+    filtered.filter((r) => Boolean(r.claimedBy)).map((r) => r.claimedBy!),
+    identities,
   );
 
   const columns: readonly TableColumn<BusRecordItem>[] = [
@@ -72,12 +60,12 @@ export function RecordsPage() {
       header: 'Claimed by',
       render: (r) => {
         if (!r.claimedBy) return <EmptyCell />;
-        const id = idByAddr.get(r.claimedBy);
+        const resolved = claimActors.get(r.claimedBy);
         return (
           <ActorName
-            displayName={claimActorLabels.get(r.claimedBy) ?? r.claimedBy}
-            actorKind={id?.actorKind ?? 'agent'}
-            operator={id?.operator ?? null}
+            displayName={resolved?.displayName ?? r.claimedBy}
+            actorKind={resolved?.actorKind ?? 'agent'}
+            operator={resolved?.operator ?? null}
             addressTitle={r.claimedBy}
           />
         );

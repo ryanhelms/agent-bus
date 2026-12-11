@@ -9,6 +9,7 @@ import {
   middleTruncate,
   parseHashRoute,
   priorityOf,
+  resolveActors,
 } from '../src/domain/selectors';
 import type { EnvelopeRecord, RoomRecord } from '../src/domain/types';
 import { ActorName } from '../src/molecules/ActorName';
@@ -16,9 +17,12 @@ import { DataTable, type TableColumn } from '../src/molecules/DataTable';
 import { EnvelopeRow } from '../src/molecules/EnvelopeRow';
 import { KeyValueList } from '../src/molecules/KeyValueList';
 import { StatusBadge } from '../src/molecules/StatusBadge';
+import { ViewHeader } from '../src/molecules/ViewHeader';
 import { EnvelopeDetail } from '../src/organisms/EnvelopeDetail';
+import { ExtensionDetail } from '../src/organisms/ExtensionDetail';
 import { Inspector } from '../src/organisms/Inspector';
 import { KillSwitchBanner } from '../src/organisms/KillSwitchBanner';
+import { RoomDetail } from '../src/organisms/RoomDetail';
 import { RoomRail } from '../src/organisms/RoomRail';
 
 describe('domain selectors', () => {
@@ -396,5 +400,156 @@ describe('EnvelopeRow, EnvelopeDetail, KeyValueList, StatusBadge & KillSwitchBan
     expect(view.getByText('portable-ui-cli')).toBeTruthy();
     expect(view.getByText('operator @ryan')).toBeTruthy();
     view.unmount();
+  });
+
+  it('supports thread focus URL round-trip, Show thread action, and ViewHeader Clear (Cycle 3 B)', () => {
+    const parsed = parseHashRoute('#/trace/room/ops-triage?thread=cycle-1-sync');
+    expect(parsed.trace).toEqual({ kind: 'room', name: 'ops-triage' });
+    expect(parsed.params['thread']).toBe('cycle-1-sync');
+    expect(buildHashRoute(parsed)).toBe('#/trace/room/ops-triage?thread=cycle-1-sync');
+
+    const onShowThread = vi.fn();
+    const env: EnvelopeRecord = {
+      id: 'env-t1',
+      seq: 1,
+      ts: '2026-12-10T14:30:00Z',
+      from: 'alpha-1111',
+      fromAlias: 'alpha',
+      actorKind: 'agent',
+      operator: null,
+      signatureState: 'signed',
+      to: 'ops-triage',
+      room: 'ops-triage',
+      thread: 'cycle-1-sync',
+      marker: 'PROGRESS',
+      subject: 'Thread test',
+      body: 'Body',
+      needs: 'none',
+      replyTo: null,
+      refs: [],
+      ttl: null,
+      expiresAt: null,
+      via: ['nats'],
+      protocol: null,
+      fields: {},
+      handled: false,
+      timedOut: false,
+    };
+    const detail = render(
+      <EnvelopeDetail envelope={env} displayName="alpha" onShowThread={onShowThread} />,
+    );
+    // J2: mono slug + Show thread button shown when inactive; J4: Delivery omitted by default
+    expect(detail.getByText('cycle-1-sync')).toBeTruthy();
+    expect(detail.queryByText('Delivery')).toBeNull();
+    const btn = detail.getByRole('button', { name: 'Show thread' });
+    fireEvent.click(btn);
+    expect(onShowThread).toHaveBeenCalledWith('cycle-1-sync');
+    detail.unmount();
+
+    // J2: Show thread hidden when that thread is already the active filter; J4: Delivery shown when showDelivery=true
+    const filteredDetail = render(
+      <EnvelopeDetail
+        envelope={env}
+        displayName="alpha"
+        showDelivery={true}
+        activeThreadFilter="cycle-1-sync"
+        onShowThread={onShowThread}
+      />,
+    );
+    expect(filteredDetail.getByText('cycle-1-sync')).toBeTruthy();
+    expect(filteredDetail.queryByRole('button', { name: 'Show thread' })).toBeNull();
+    expect(filteredDetail.getByText('Delivery')).toBeTruthy();
+    filteredDetail.unmount();
+
+    const onClearThread = vi.fn();
+    const activeHeader = render(
+      <ViewHeader title="#ops-triage" threadFilter="cycle-1-sync" onClearThread={onClearThread} />,
+    );
+    expect(activeHeader.container.textContent).toContain('Thread');
+    expect(activeHeader.getByText('cycle-1-sync')).toBeTruthy();
+    fireEvent.click(activeHeader.getByRole('button', { name: 'Clear' }));
+    expect(onClearThread).toHaveBeenCalledTimes(1);
+    activeHeader.unmount();
+
+    const inactiveHeader = render(<ViewHeader title="#ops-triage" />);
+    expect(inactiveHeader.queryByText('Clear')).toBeNull();
+    expect(inactiveHeader.container.querySelector('.view-header__thread')).toBeNull();
+    inactiveHeader.unmount();
+  });
+
+  it('omits empty detail sections in RoomDetail and ExtensionDetail and resolves actors (Cycle 3 A)', () => {
+    const resolved = resolveActors(
+      ['alpha-1111', 'ryan-2222'],
+      [
+        {
+          address: 'alpha-1111',
+          agentName: 'alpha',
+          alias: 'alpha-claude',
+          host: 'claude',
+          actorKind: 'agent',
+          operator: null,
+          repository: null,
+          active: true,
+          leaseUntil: null,
+          presence: null,
+          viewingRoom: null,
+          collisionPolicy: null,
+          sessionFingerprint: null,
+          metadata: {},
+        },
+        {
+          address: 'ryan-2222',
+          agentName: null,
+          alias: 'ryan',
+          host: 'console',
+          actorKind: 'operator',
+          operator: { handle: 'ryan', name: 'Ryan' },
+          repository: null,
+          active: true,
+          leaseUntil: null,
+          presence: null,
+          viewingRoom: null,
+          collisionPolicy: null,
+          sessionFingerprint: null,
+          metadata: {},
+        },
+      ],
+    );
+    expect(resolved.get('alpha-1111')?.displayName).toBe('alpha-claude');
+    expect(resolved.get('ryan-2222')?.displayName).toBe('@ryan');
+
+    const emptyRoom: RoomRecord = {
+      name: 'quiet',
+      owner: 'alpha-1111',
+      purpose: 'Quiet room',
+      isPrivate: true,
+      state: 'open',
+      archivedAt: null,
+      refs: [],
+      membersKnown: false,
+      members: [],
+      viewers: [],
+    };
+    const rView = render(<RoomDetail room={emptyRoom} identities={[]} mode="readonly" />);
+    expect(rView.queryByText('Members')).toBeNull();
+    expect(rView.queryByText('Viewers')).toBeNull();
+    rView.unmount();
+
+    const extView = render(
+      <ExtensionDetail
+        extension={{ name: 'tap', type: 'wiretap', mode: 'tap', state: 'running', checkpoint: 4, lag: 0, dlqCount: 0 }}
+        detailStatus="ready"
+        detail={{ name: 'tap', health: { 'Events written': '4' }, dlq: [] }}
+        detailError={null}
+        mode="readonly"
+        busy={false}
+        onRetry={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
+      />,
+    );
+    expect(extView.getByText('Health')).toBeTruthy();
+    expect(extView.queryByText('Dead letter queue')).toBeNull();
+    extView.unmount();
   });
 });

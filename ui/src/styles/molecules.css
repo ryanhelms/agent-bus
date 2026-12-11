@@ -68,6 +68,36 @@
   color: var(--text-300);
 }
 
+.actor-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.actor-list__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.actor-list__meta {
+  font-size: var(--text-xs);
+  color: var(--text-300);
+}
+
+.thread-field {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
 .copy-field {
   display: inline-flex;
   align-items: center;
@@ -77,28 +107,33 @@
 }
 
 .copy-field--block {
-  display: flex;
-  align-items: center;
+  display: inline-flex;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: var(--space-xs);
-  width: 100%;
+  gap: var(--space-sm);
+  width: fit-content;
+  max-width: 100%;
   padding: var(--space-xs) var(--space-sm);
   border-radius: var(--radius-sm);
   border: var(--rule-hair) solid var(--line-100);
   background: var(--bg-100);
 }
 
+.inspector .copy-field--block {
+  display: flex;
+  width: 100%;
+}
+
 .copy-field__value {
   min-width: 0;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .copy-field__value--wrap {
   min-width: 0;
   white-space: normal;
-  overflow-wrap: anywhere;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 .disclosure {
@@ -300,6 +335,15 @@
   color: var(--text-100);
 }
 
+.view-header__thread {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-xs);
+  color: var(--text-200);
+}
+
 .view-header__actions {
   display: flex;
   align-items: center;
@@ -469,6 +513,12 @@
 .data-table--fit {
   width: auto;
   min-width: min(100%, 40rem);
+  max-width: min(100%, 64rem);
+}
+
+.data-table--fit td:not(:first-child) .mono {
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .data-table caption {
