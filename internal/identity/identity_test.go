@@ -390,3 +390,240 @@ func TestLookupRejectsUntrustedPrincipalSpoofAndAllowsSharedMailbox(t *testing.T
 		t.Fatalf("Lookup(team-shared) for shared mailbox failed: found=%+v err=%v", found, err)
 	}
 }
+
+func TestRenewLeasePreservesConcurrentRenameMetadataAndPresence(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	_ = os.MkdirAll(work, 0o755)
+	dir := &countingDirectory{Directory: NewFileDirectory(filepath.Join(base, "dir"))}
+	gammaRoot := filepath.Join(base, "gamma")
+	alphaRoot := filepath.Join(base, "alpha")
+
+	// Long-lived watcher process starts with default alias and initial metadata.
+	watcher, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: gammaRoot, CWD: work, Host: "antigravity",
+		Metadata: map[string]string{"role": "watcher"}, Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("initial watcher EnsureIdentity: %v", err)
+	}
+	alpha, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: alphaRoot, CWD: work, Host: "claude", Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("initial alpha EnsureIdentity: %v", err)
+	}
+
+	// Sibling CLI processes rename the same session, update metadata, and update presence.
+	if _, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: gammaRoot, CWD: work, Host: "antigravity",
+		Rename: "custom-gamma-alias", Directory: dir,
+	}); err != nil {
+		t.Fatalf("sibling rename: %v", err)
+	}
+	sibling, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: gammaRoot, CWD: work, Host: "antigravity",
+		Metadata: map[string]string{"role": "reviewer", "tier": "gold"}, HasMetadata: true,
+		Presence: PresenceViewing, ViewingRoom: "debate-room", HasPresence: true, HasViewingRoom: true,
+		Directory: dir,
+	})
+	if err != nil {
+		t.Fatalf("sibling meta/presence update: %v", err)
+	}
+	if sibling.Alias != "custom-gamma-alias" {
+		t.Fatalf("sibling update lost alias: got %q, want custom-gamma-alias", sibling.Alias)
+	}
+
+	// Background watcher's 20s RenewLease() heartbeat MUST remain O(1) and MUST NOT clobber
+	// the concurrent rename, metadata, or presence updates!
+	dir.listCalls = 0
+	if err := watcher.RenewLease(ctx); err != nil {
+		t.Fatalf("watcher RenewLease: %v", err)
+	}
+	if dir.listCalls != 0 {
+		t.Fatalf("RenewLease called Directory.List %d times, want 0", dir.listCalls)
+	}
+	if watcher.Alias != "custom-gamma-alias" {
+		t.Fatalf("watcher in-memory alias was not synced after RenewLease: got %q", watcher.Alias)
+	}
+	if watcher.Metadata["role"] != "reviewer" || watcher.Metadata["tier"] != "gold" {
+		t.Fatalf("watcher in-memory metadata was not synced after RenewLease: got %v", watcher.Metadata)
+	}
+	if watcher.Presence != PresenceViewing || watcher.ViewingRoom != "debate-room" {
+		t.Fatalf("watcher presence not preserved after RenewLease: presence=%q viewing=%q", watcher.Presence, watcher.ViewingRoom)
+	}
+
+	// Peer lookup MUST resolve the renamed alias and observe preserved metadata/presence.
+	found, err := alpha.Lookup("custom-gamma-alias")
+	if err != nil || found == nil || found.ID != watcher.ID {
+		t.Fatalf("alpha.Lookup(custom-gamma-alias) after RenewLease failed: got %+v err=%v", found, err)
+	}
+	if found.Metadata["role"] != "reviewer" || found.Metadata["tier"] != "gold" {
+		t.Fatalf("directory metadata clobbered by RenewLease: %+v", found.Metadata)
+	}
+	if found.Presence != PresenceViewing || found.ViewingRoom != "debate-room" {
+		t.Fatalf("directory presence clobbered by RenewLease: presence=%q viewing=%q", found.Presence, found.ViewingRoom)
+	}
+
+	// Sibling clear-meta must stay cleared even after another watcher RenewLease()!
+	if _, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: gammaRoot, CWD: work, Host: "antigravity", ClearMeta: true, Directory: dir,
+	}); err != nil {
+		t.Fatalf("sibling clear-meta: %v", err)
+	}
+	if err := watcher.RenewLease(ctx); err != nil {
+		t.Fatalf("watcher RenewLease after clear-meta: %v", err)
+	}
+	raw, err := dir.Read(ctx, "sessions."+watcher.ID)
+	if err != nil || raw == nil {
+		t.Fatalf("read gamma row: %v", err)
+	}
+	row, err := parseAndVerifyDirRow(raw)
+	if err != nil {
+		t.Fatalf("verify gamma row: %v", err)
+	}
+	if len(row.Data.Metadata) != 0 {
+		t.Fatalf("RenewLease restored cleared metadata: %+v", row.Data.Metadata)
+	}
+	if row.Data.Alias != "custom-gamma-alias" {
+		t.Fatalf("clear-meta or RenewLease lost alias: %q", row.Data.Alias)
+	}
+
+	// watcher.SetPresence must intentionally update presence while still preserving alias.
+	if err := watcher.SetPresence(ctx, PresenceActive, ""); err != nil {
+		t.Fatalf("watcher SetPresence: %v", err)
+	}
+	raw, _ = dir.Read(ctx, "sessions."+watcher.ID)
+	row, err = parseAndVerifyDirRow(raw)
+	if err != nil {
+		t.Fatalf("verify gamma row after SetPresence: %v", err)
+	}
+	if row.Data.Presence != PresenceActive || row.Data.ViewingRoom != "" || row.Data.Alias != "custom-gamma-alias" {
+		t.Fatalf("unexpected row after SetPresence: presence=%q viewing=%q alias=%q", row.Data.Presence, row.Data.ViewingRoom, row.Data.Alias)
+	}
+}
+
+type hookBeforeChangeDirectory struct {
+	Directory
+	mu        sync.Mutex
+	triggered bool
+	onChange  func(ctx context.Context, key string)
+}
+
+func (h *hookBeforeChangeDirectory) Change(ctx context.Context, key string, fn func(cur map[string]any) (map[string]any, any, error)) (any, error) {
+	h.mu.Lock()
+	shouldRun := !h.triggered && h.onChange != nil
+	if shouldRun {
+		h.triggered = true
+	}
+	cb := h.onChange
+	h.mu.Unlock()
+	if shouldRun {
+		cb(ctx, key)
+	}
+	return h.Directory.Change(ctx, key, fn)
+}
+
+func TestEnsureIdentity_ConcurrentCASPreservesRenameAndMetadata(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	_ = os.MkdirAll(work, 0o755)
+	underlying := NewFileDirectory(filepath.Join(base, "dir"))
+	gammaRoot := filepath.Join(base, "gamma")
+
+	// Register initial session.
+	initSess, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: gammaRoot, CWD: work, Host: "antigravity", Directory: underlying,
+	})
+	if err != nil {
+		t.Fatalf("initial EnsureIdentity: %v", err)
+	}
+
+	// Simulate Cycle 23 TOCTOU race: a non-mutating caller (e.g. `wait` / `inbox`) reads the
+	// old pre-rename row, then `identity rename` + `--meta` commits right before the
+	// non-mutating caller enters dir.Change(...).
+	var raceErr error
+	racedDir := &hookBeforeChangeDirectory{
+		Directory: underlying,
+		onChange: func(cbCtx context.Context, _ string) {
+			_, raceErr = EnsureIdentity(cbCtx, EnsureOptions{
+				Root: gammaRoot, CWD: work, Host: "antigravity",
+				Rename: "race-winner-alias", Metadata: map[string]string{"env": "prod"}, HasMetadata: true,
+				Directory: underlying,
+			})
+		},
+	}
+
+	nonMutating, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: gammaRoot, CWD: work, Host: "antigravity", Directory: racedDir,
+	})
+	if err != nil {
+		t.Fatalf("non-mutating EnsureIdentity: %v", err)
+	}
+	if raceErr != nil {
+		t.Fatalf("concurrent rename failed: %v", raceErr)
+	}
+	if nonMutating.ID != initSess.ID {
+		t.Fatalf("session ID changed: %s vs %s", nonMutating.ID, initSess.ID)
+	}
+	if nonMutating.Alias != "race-winner-alias" {
+		t.Fatalf("concurrent EnsureIdentity clobbered rename: got alias %q, want race-winner-alias", nonMutating.Alias)
+	}
+	if nonMutating.Metadata["env"] != "prod" {
+		t.Fatalf("concurrent EnsureIdentity clobbered metadata: got %v, want env=prod", nonMutating.Metadata)
+	}
+
+	raw, err := underlying.Read(ctx, "sessions."+initSess.ID)
+	if err != nil || raw == nil {
+		t.Fatalf("read committed row: %v", err)
+	}
+	row, err := parseAndVerifyDirRow(raw)
+	if err != nil {
+		t.Fatalf("verify committed row: %v", err)
+	}
+	if row.Data.Alias != "race-winner-alias" || row.Data.Metadata["env"] != "prod" {
+		t.Fatalf("committed directory row lost concurrent rename/metadata: alias=%q meta=%v", row.Data.Alias, row.Data.Metadata)
+	}
+}
+
+func TestLookupRefreshesOnCacheMissForNewlyRenamedPeer(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	_ = os.MkdirAll(work, 0o755)
+	dir := NewFileDirectory(filepath.Join(base, "dir"))
+
+	alpha, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "a"), CWD: work, Host: "claude", Session: "s-a", Directory: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beta, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "b"), CWD: work, Host: "codex", Session: "s-b", Directory: dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm alpha's full directory cache.
+	if err := alpha.Refresh(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Beta later renames itself in a separate process.
+	if _, err := EnsureIdentity(ctx, EnsureOptions{
+		Root: filepath.Join(base, "b"), CWD: work, Host: "codex", Session: "s-b",
+		Rename: "fresh-alias-peer", Directory: dir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Alpha's Lookup MUST refresh on cache miss and discover beta's new alias!
+	found, err := alpha.Lookup("fresh-alias-peer")
+	if err != nil || found == nil || found.ID != beta.ID {
+		t.Fatalf("expected Lookup(fresh-alias-peer) to refresh on miss and find %s, got %+v err=%v", beta.ID, found, err)
+	}
+}

@@ -412,10 +412,12 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 	writable := true
 	var outErr error
 	committed, chErr := s.dir.Change(ctx, "sessions."+s.ID, func(cur map[string]any) (map[string]any, any, error) {
+		var curRow *DirRow
 		if cur != nil {
-			var curRow DirRow
+			var parsed DirRow
 			raw, _ := json.Marshal(cur)
-			if json.Unmarshal(raw, &curRow) == nil {
+			if json.Unmarshal(raw, &parsed) == nil {
+				curRow = &parsed
 				if curRow.Data.Lease.Owner != "" && curRow.Data.Lease.Owner != s.LeaseOwner && curRow.Data.Lease.Until > now && !takeover {
 					writable = false
 					s.Address = curRow.Data.Address
@@ -430,11 +432,48 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 			}
 		}
 
-		if res.NeedsName && cur != nil {
+		nextAddr := s.Address
+		nextAlias := s.Alias
+		nextMailbox := s.Mailbox
+		nextPolicy := s.CollisionPolicy
+		nextNeedsName := s.NeedsName
+		nextLegacy := s.Legacy
+		nextMeta := cloneStringMap(s.Metadata)
+		nextPresence := s.Presence
+		nextViewingRoom := s.ViewingRoom
+
+		// Merge concurrent verified mutations committed to the same session row before our
+		// CAS attempt so non-mutating callers (`wait`, `watch`, `inbox`, `send`) never clobber
+		// a concurrent `identity rename`, `--meta`, `clear-meta`, or `presence` update.
+		if curRow != nil && curRow.Data.ID == s.ID {
+			if rename == "" && curRow.Data.Alias != "" {
+				nextAlias = curRow.Data.Alias
+				if curRow.Data.Policy == nextPolicy && !curRow.Data.NeedsName && nextNeedsName && curRow.Data.Alias != baseAlias {
+					nextNeedsName = false
+				}
+			}
+			if join == "" && curRow.Data.Policy == nextPolicy {
+				if curRow.Data.Address != "" && s.Address == defaultAddr {
+					nextAddr = curRow.Data.Address
+				}
+				if curRow.Data.Mailbox != "" && nextPolicy == "shared" {
+					nextMailbox = curRow.Data.Mailbox
+				}
+			}
+			if !hasMetadata && !clearMeta {
+				nextMeta = cloneStringMap(curRow.Data.Metadata)
+			}
+			if !hasPresence && curRow.Data.Presence != "" {
+				nextPresence = curRow.Data.Presence
+			}
+			if !hasViewingRoom && curRow.Data.ViewingRoom != "" {
+				nextViewingRoom = curRow.Data.ViewingRoom
+			}
+		}
+
+		if nextNeedsName && curRow != nil {
 			// Enforce ask policy name_required when refreshing writable an unnamed duplicate
-			var curRow DirRow
-			raw, _ := json.Marshal(cur)
-			if json.Unmarshal(raw, &curRow) == nil && curRow.Data.NeedsName && rename == "" && s.LeaseOwner == curRow.Data.Lease.Owner {
+			if curRow.Data.NeedsName && rename == "" && s.LeaseOwner == curRow.Data.Lease.Owner {
 				// First call allocates provisional; subsequent refresh write refuses until renamed
 				if write && s.LeaseUntil > 0 {
 					return nil, nil, errors.New("name_required", "duplicate session alias requires --rename")
@@ -445,20 +484,20 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 		s.LeaseUntil = now + s.leaseTTL()
 		data := SessionData{
 			ID:          s.ID,
-			Address:     s.Address,
-			Alias:       s.Alias,
+			Address:     nextAddr,
+			Alias:       nextAlias,
 			Source:      s.Source,
 			Host:        s.Host,
 			Repository:  s.Repository,
-			Mailbox:     s.Mailbox,
-			Policy:      s.CollisionPolicy,
-			NeedsName:   s.NeedsName,
-			Legacy:      s.Legacy,
+			Mailbox:     nextMailbox,
+			Policy:      nextPolicy,
+			NeedsName:   nextNeedsName,
+			Legacy:      nextLegacy,
 			ActorKind:   s.ActorKind,
 			Operator:    CloneOperator(s.Operator),
-			Presence:    s.Presence,
-			ViewingRoom: s.ViewingRoom,
-			Metadata:    s.Metadata,
+			Presence:    nextPresence,
+			ViewingRoom: nextViewingRoom,
+			Metadata:    nextMeta,
 			Lease: Lease{
 				Owner: s.LeaseOwner,
 				Until: s.LeaseUntil,
@@ -498,12 +537,14 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 
 	// Merge the committed verified self row directly into existingRows to avoid
 	// a redundant full directory scan over remote NATS KV.
+	var verifiedSelf *DirRow
 	if rawRow, ok := committed.(map[string]any); ok && rawRow != nil {
 		verified, vErr := parseAndVerifyDirRow(rawRow)
 		if vErr != nil {
 			return vErr
 		}
 		if verified != nil {
+			verifiedSelf = verified
 			for k, r := range existingRows {
 				if r != nil && r.Data.ID == s.ID {
 					delete(existingRows, k)
@@ -516,6 +557,9 @@ func (s *Session) upsertAndRefresh(ctx context.Context, policy CollisionPolicy, 
 		}
 	}
 	s.mu.Lock()
+	if verifiedSelf != nil {
+		s.applyCommittedDataLocked(verifiedSelf.Data)
+	}
 	s.rows = existingRows
 	s.rowsFull = usedFullScan
 	s.mu.Unlock()
@@ -557,8 +601,94 @@ func (s *Session) RenewLease(ctx context.Context) error {
 	return s.Refresh(ctx, true)
 }
 
+type leaseWriteOptions struct {
+	updatePresence bool
+	presence       string
+	viewingRoom    string
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func operatorsEqual(a, b *OperatorInfo) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Handle == b.Handle && a.Name == b.Name && a.Email == b.Email && a.Source == b.Source
+}
+
+func (s *Session) applyCommittedDataLocked(d SessionData) {
+	if d.Address != "" && d.Address != s.Address {
+		s.Address = d.Address
+	}
+	if d.Alias != s.Alias {
+		s.Alias = d.Alias
+	}
+	if d.Mailbox != "" && d.Mailbox != s.Mailbox {
+		s.Mailbox = d.Mailbox
+	}
+	if d.Policy != "" && d.Policy != s.CollisionPolicy {
+		s.CollisionPolicy = d.Policy
+	}
+	if d.NeedsName != s.NeedsName {
+		s.NeedsName = d.NeedsName
+	}
+	if d.Legacy != s.Legacy {
+		s.Legacy = d.Legacy
+	}
+	if d.ActorKind != "" && d.ActorKind != s.ActorKind {
+		s.ActorKind = d.ActorKind
+	}
+	if !operatorsEqual(d.Operator, s.Operator) {
+		s.Operator = CloneOperator(d.Operator)
+	}
+	if d.Presence != s.Presence {
+		s.Presence = d.Presence
+	}
+	if d.ViewingRoom != s.ViewingRoom {
+		s.ViewingRoom = d.ViewingRoom
+	}
+	if !stringMapsEqual(d.Metadata, s.Metadata) {
+		if len(d.Metadata) > 0 {
+			s.Metadata = cloneStringMap(d.Metadata)
+		} else {
+			s.Metadata = map[string]string{}
+		}
+	}
+	wantAgent := s.Principal
+	if wantAgent == "" {
+		wantAgent = s.Address
+	}
+	if s.Agent != wantAgent {
+		s.Agent = wantAgent
+	}
+}
+
 // SetPresence updates the session's signed presence state (`active` | `viewing`) and observed room,
-// publishing the updated signed DirRow immediately.
+// publishing the updated signed DirRow immediately while preserving concurrent alias/metadata updates.
 func (s *Session) SetPresence(ctx context.Context, presence, viewingRoom string) error {
 	if s == nil {
 		return nil
@@ -574,111 +704,30 @@ func (s *Session) SetPresence(ctx context.Context, presence, viewingRoom string)
 	if room != "" && normPres == "" {
 		normPres = PresenceViewing
 	}
-	if normPres == "" && s.ActorKind == ActorKindOperator {
+	s.mu.RLock()
+	actorKind := s.ActorKind
+	s.mu.RUnlock()
+	if normPres == "" && actorKind == ActorKindOperator {
 		normPres = PresenceActive
 	}
-	s.mu.Lock()
-	s.Presence = normPres
-	s.ViewingRoom = room
-	s.mu.Unlock()
 	if s.dir == nil {
+		s.mu.Lock()
+		s.Presence = normPres
+		s.ViewingRoom = room
+		s.mu.Unlock()
 		return nil
 	}
-	return s.Refresh(ctx, true)
+	return s.writeLeaseRefresh(ctx, leaseWriteOptions{
+		updatePresence: true,
+		presence:       normPres,
+		viewingRoom:    room,
+	})
 }
 
 // Refresh reloads verified sessions from Directory and optionally validates/extends lease.
 func (s *Session) Refresh(ctx context.Context, write bool) error {
 	if write {
-		s.leaseMu.Lock()
-		defer s.leaseMu.Unlock()
-		if s.NeedsName {
-			return errors.New("name_required", "duplicate session alias requires --rename")
-		}
-		now := s.now()
-		var blockedErr error
-		var nextUntil int64
-		committed, err := s.dir.Change(ctx, "sessions."+s.ID, func(cur map[string]any) (map[string]any, any, error) {
-			if cur != nil {
-				var curRow DirRow
-				raw, _ := json.Marshal(cur)
-				if json.Unmarshal(raw, &curRow) == nil {
-					if curRow.Data.Lease.Owner != "" && curRow.Data.Lease.Owner != s.LeaseOwner && curRow.Data.Lease.Until > now {
-						s.mu.Lock()
-						s.Writable = false
-						s.mu.Unlock()
-						blockedErr = errors.New("lease_held", "session lease held by another client")
-						return nil, nil, nil
-					}
-				}
-			}
-			nextUntil = now + s.leaseTTL()
-			s.mu.RLock()
-			curActorKind := s.ActorKind
-			curOp := CloneOperator(s.Operator)
-			curPresence := s.Presence
-			curViewingRoom := s.ViewingRoom
-			s.mu.RUnlock()
-			data := SessionData{
-				ID:          s.ID,
-				Address:     s.Address,
-				Alias:       s.Alias,
-				Source:      s.Source,
-				Host:        s.Host,
-				Repository:  s.Repository,
-				Mailbox:     s.Mailbox,
-				Policy:      s.CollisionPolicy,
-				NeedsName:   s.NeedsName,
-				Legacy:      s.Legacy,
-				ActorKind:   curActorKind,
-				Operator:    curOp,
-				Presence:    curPresence,
-				ViewingRoom: curViewingRoom,
-				Metadata:    s.Metadata,
-				Lease: Lease{
-					Owner: s.LeaseOwner,
-					Until: nextUntil,
-				},
-			}
-			sig, _ := signTuple(s.sessionKey, []any{DirRowTag, map[string]any{
-				"cert":        s.cert,
-				"endorsement": s.endorse,
-				"data":        data,
-			}})
-			row := map[string]any{
-				"cert":        s.cert,
-				"endorsement": s.endorse,
-				"data":        data,
-				"sig":         sig,
-			}
-			return row, row, nil
-		})
-		if err != nil {
-			return err
-		}
-		if blockedErr != nil {
-			return blockedErr
-		}
-		var verifiedSelf *DirRow
-		if rawRow, ok := committed.(map[string]any); ok && rawRow != nil {
-			if v, vErr := parseAndVerifyDirRow(rawRow); vErr == nil {
-				verifiedSelf = v
-			}
-		}
-		s.mu.Lock()
-		s.LeaseUntil = nextUntil
-		s.Writable = true
-		if verifiedSelf != nil {
-			if s.rows == nil {
-				s.rows = map[string]*DirRow{}
-			}
-			s.rows[verifiedSelf.Data.ID] = verifiedSelf
-			if verifiedSelf.Data.Address != "" {
-				s.rows[verifiedSelf.Data.Address] = verifiedSelf
-			}
-		}
-		s.mu.Unlock()
-		return nil
+		return s.writeLeaseRefresh(ctx, leaseWriteOptions{})
 	}
 	reloaded, err := loadVerifiedRows(ctx, s.dir)
 	if err != nil {
@@ -691,34 +740,203 @@ func (s *Session) Refresh(ctx context.Context, write bool) error {
 	return nil
 }
 
+func (s *Session) writeLeaseRefresh(ctx context.Context, wopts leaseWriteOptions) error {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+
+	s.mu.RLock()
+	snap := SessionData{
+		ID:          s.ID,
+		Address:     s.Address,
+		Alias:       s.Alias,
+		Source:      s.Source,
+		Host:        s.Host,
+		Repository:  s.Repository,
+		Mailbox:     s.Mailbox,
+		Policy:      s.CollisionPolicy,
+		NeedsName:   s.NeedsName,
+		Legacy:      s.Legacy,
+		ActorKind:   s.ActorKind,
+		Operator:    CloneOperator(s.Operator),
+		Presence:    s.Presence,
+		ViewingRoom: s.ViewingRoom,
+		Metadata:    cloneStringMap(s.Metadata),
+	}
+	s.mu.RUnlock()
+
+	now := s.now()
+	var blockedErr error
+	var nextUntil int64
+	committed, err := s.dir.Change(ctx, "sessions."+s.ID, func(cur map[string]any) (map[string]any, any, error) {
+		data := snap
+		data.Operator = CloneOperator(snap.Operator)
+		data.Metadata = cloneStringMap(snap.Metadata)
+
+		if cur != nil {
+			var curRow DirRow
+			raw, _ := json.Marshal(cur)
+			if json.Unmarshal(raw, &curRow) == nil {
+				if curRow.Data.Lease.Owner != "" && curRow.Data.Lease.Owner != s.LeaseOwner && curRow.Data.Lease.Until > now {
+					s.mu.Lock()
+					s.Writable = false
+					s.mu.Unlock()
+					blockedErr = errors.New("lease_held", "session lease held by another client")
+					return nil, nil, nil
+				}
+				// Carry forward live directory fields committed by sibling processes sharing
+				// this session (e.g. `identity rename`, `--meta`, `clear-meta`, `presence`).
+				if curRow.Data.ID == s.ID {
+					if curRow.Data.Address != "" {
+						data.Address = curRow.Data.Address
+					}
+					if curRow.Data.Alias != "" {
+						data.Alias = curRow.Data.Alias
+					}
+					if curRow.Data.Source != "" {
+						data.Source = curRow.Data.Source
+					}
+					if curRow.Data.Host != "" {
+						data.Host = curRow.Data.Host
+					}
+					if curRow.Data.Repository != nil {
+						repoCopy := *curRow.Data.Repository
+						data.Repository = &repoCopy
+					}
+					if curRow.Data.Mailbox != "" {
+						data.Mailbox = curRow.Data.Mailbox
+					}
+					if curRow.Data.Policy != "" {
+						data.Policy = curRow.Data.Policy
+					}
+					data.NeedsName = curRow.Data.NeedsName
+					data.Legacy = curRow.Data.Legacy
+					if curRow.Data.ActorKind != "" {
+						data.ActorKind = curRow.Data.ActorKind
+					}
+					if curRow.Data.Operator != nil {
+						data.Operator = CloneOperator(curRow.Data.Operator)
+					}
+					data.Metadata = cloneStringMap(curRow.Data.Metadata)
+					data.Presence = curRow.Data.Presence
+					data.ViewingRoom = curRow.Data.ViewingRoom
+				}
+			}
+		}
+		if data.NeedsName {
+			return nil, nil, errors.New("name_required", "duplicate session alias requires --rename")
+		}
+		if wopts.updatePresence {
+			data.Presence = wopts.presence
+			data.ViewingRoom = wopts.viewingRoom
+		}
+
+		nextUntil = now + s.leaseTTL()
+		data.Lease = Lease{
+			Owner: s.LeaseOwner,
+			Until: nextUntil,
+		}
+		sig, err := signTuple(s.sessionKey, []any{DirRowTag, map[string]any{
+			"cert":        s.cert,
+			"endorsement": s.endorse,
+			"data":        data,
+		}})
+		if err != nil {
+			return nil, nil, err
+		}
+		row := map[string]any{
+			"cert":        s.cert,
+			"endorsement": s.endorse,
+			"data":        data,
+			"sig":         sig,
+		}
+		return row, row, nil
+	})
+	if err != nil {
+		return err
+	}
+	if blockedErr != nil {
+		return blockedErr
+	}
+	var verifiedSelf *DirRow
+	if rawRow, ok := committed.(map[string]any); ok && rawRow != nil {
+		if v, vErr := parseAndVerifyDirRow(rawRow); vErr == nil {
+			verifiedSelf = v
+		}
+	}
+	s.mu.Lock()
+	s.LeaseUntil = nextUntil
+	s.Writable = true
+	if verifiedSelf != nil {
+		s.applyCommittedDataLocked(verifiedSelf.Data)
+		if s.rows == nil {
+			s.rows = map[string]*DirRow{}
+		}
+		for k, r := range s.rows {
+			if r != nil && r.Data.ID == s.ID {
+				delete(s.rows, k)
+			}
+		}
+		s.rows[verifiedSelf.Data.ID] = verifiedSelf
+		if verifiedSelf.Data.Address != "" {
+			s.rows[verifiedSelf.Data.Address] = verifiedSelf
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
+
 // Lookup resolves a session address, alias, or principal name from verified directory rows.
 func (s *Session) Lookup(target string) (*SessionData, error) {
 	if target == "" {
 		return nil, nil
 	}
-	copyRowData := func(r *DirRow) *SessionData {
-		d := r.Data
-		if r.Cert.Principal != nil {
-			d.Principal = *r.Cert.Principal
-		}
-		return &d
-	}
 	s.mu.RLock()
 	if row, ok := s.rows[target]; ok {
+		res := copyDirRowData(row)
 		s.mu.RUnlock()
-		return copyRowData(row), nil
+		return res, nil
 	}
 	needFull := !s.rowsFull && s.dir != nil
 	s.mu.RUnlock()
+
+	refreshed := false
 	if needFull {
-		_ = s.Refresh(context.Background(), false)
+		if err := s.Refresh(context.Background(), false); err == nil {
+			refreshed = true
+		}
 	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	res, err := s.lookupInRowsLocked(target)
+	s.mu.RUnlock()
+	if err != nil || res != nil {
+		return res, err
+	}
 
+	// On a cache miss against a previously loaded directory, refresh once so long-lived
+	// sessions discover newly joined or newly renamed peers immediately.
+	if !refreshed && s.dir != nil {
+		if rErr := s.Refresh(context.Background(), false); rErr == nil {
+			s.mu.RLock()
+			res, err = s.lookupInRowsLocked(target)
+			s.mu.RUnlock()
+			return res, err
+		}
+	}
+	return nil, nil
+}
+
+func copyDirRowData(r *DirRow) *SessionData {
+	d := r.Data
+	if r.Cert.Principal != nil {
+		d.Principal = *r.Cert.Principal
+	}
+	return &d
+}
+
+func (s *Session) lookupInRowsLocked(target string) (*SessionData, error) {
 	if row, ok := s.rows[target]; ok {
-		return copyRowData(row), nil
+		return copyDirRowData(row), nil
 	}
 
 	now := s.now()
@@ -734,7 +952,7 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 		}
 		seenIDs[r.Data.ID] = struct{}{}
 		if r.Data.Address == target {
-			return copyRowData(r), nil
+			return copyDirRowData(r), nil
 		}
 		if r.Data.Alias == target || r.Data.Alias == slug {
 			exactAlias = append(exactAlias, r)
@@ -749,7 +967,7 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 			return nil, nil
 		}
 		if len(candidates) == 1 {
-			return copyRowData(candidates[0]), nil
+			return copyDirRowData(candidates[0]), nil
 		}
 		// Shared or name-policy sessions backed by one identical mailbox are never ambiguous.
 		mailboxes := map[string]struct{}{}
@@ -762,7 +980,7 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 			mailboxes[c.Data.Mailbox] = struct{}{}
 		}
 		if allSharedOrName && len(mailboxes) == 1 {
-			return copyRowData(candidates[0]), nil
+			return copyDirRowData(candidates[0]), nil
 		}
 		active := []*DirRow{}
 		for _, c := range candidates {
@@ -774,7 +992,7 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 			}
 		}
 		if len(active) == 1 {
-			return copyRowData(active[0]), nil
+			return copyDirRowData(active[0]), nil
 		}
 		if len(active) > 1 {
 			return nil, errors.New("ambiguous_address", fmt.Sprintf("multiple active sessions match %q", target))
@@ -786,7 +1004,7 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 				best = c
 			}
 		}
-		return copyRowData(best), nil
+		return copyDirRowData(best), nil
 	}
 
 	if res, err := pickOne(exactAlias); err != nil || res != nil {
@@ -794,7 +1012,7 @@ func (s *Session) Lookup(target string) (*SessionData, error) {
 	}
 	for _, c := range principalMatches {
 		if c.Data.Legacy {
-			return copyRowData(c), nil
+			return copyDirRowData(c), nil
 		}
 	}
 	return pickOne(principalMatches)

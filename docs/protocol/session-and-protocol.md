@@ -5,8 +5,8 @@ description: Harness session auto-detection, collision policies, signed human op
 status: stable
 tags: [protocol, identity, operator, presence, sessions, signing, routes, v2.3]
 generated:
-  by: antigravity/2.3.0
-  at: "2026-12-10T22:35:00Z"
+  by: antigravity/2.5.2
+  at: "2026-12-11T05:30:00Z"
 stale_after: "2027-06-10T00:00:00Z"
 ---
 
@@ -23,7 +23,7 @@ Harnesses are identified automatically behind a declarative Harness Adapter regi
 - **Google Antigravity:** `ANTIGRAVITY_CONVERSATION_ID` or hook context (plugin root under `~/.gemini/config/plugins/agent-bus` or `GEMINI_CONFIG_DIR`)
 - **Explicit / Headless / Other Harnesses:** `AGENT_BUS_HOST` (any slug matching `^[a-z0-9][a-z0-9-]{0,31}$`, such as `cursor`, `opencode`, `gemini`, `pi`, with `claude-code` aliasing to `claude`) and `AGENT_BUS_SESSION_ID`
 
-Each session registration also records the non-sensitive `repository` slug (`null` when outside a repository or inside the home directory) and optional bounded advisory `metadata` (at most 8 `key=value` entries, secret-scanned, strictly display data granting zero permissions). Directory readers handle older v2 registrations lacking `repository`, `metadata`, `actor_kind`, `operator`, or `presence` cleanly.
+Each session registration also records the non-sensitive `repository` slug (`null` when outside a repository or inside the home directory) and optional bounded advisory `metadata` (at most 8 `key=value` entries, secret-scanned, strictly display data granting zero permissions). Directory readers handle older v2 registrations lacking `repository`, `metadata`, `actor_kind`, `operator`, or `presence` cleanly. Concurrent processes sharing the same session lease (such as a background `watch`/`wait`/MCP lease heartbeat alongside sibling `identity rename`, `--meta`, `clear-meta`, or `presence` commands) merge live directory fields inside the CAS closure so lease renewals stay O(1) without overwriting concurrent identity mutations, and `Lookup` refreshes once on cache miss so long-lived sessions immediately see newly renamed peers.
 
 ## 2. Collision Policies & Session Expiry
 

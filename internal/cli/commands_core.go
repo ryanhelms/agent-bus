@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/ryanhelms/agent-bus/internal/bus"
@@ -33,7 +34,7 @@ Protocol, Enrollment & Backbone:
   protocol <show|reload|versions|export|init|status|compile|validate|publish|switch|rollback|resume>
   protocol switch [--wire protobuf-v2|json-v1]
   enroll <key|request|pending|approve|accept|revoke|auto-status|auto|auto-release|auto-rule-template|exec>
-  extension <list|status|health|install|installed|upgrade|uninstall|enable|disable|pause|resume|dlq|run>
+  extension <list|status|health|install|installed|upgrade|uninstall|enable|disable|config|supervisor|restart|unquarantine|logs|pause|resume|dlq|run>
   nats <serve|provision|provision-mailbox>
 
 Operations & Runtime:
@@ -264,9 +265,15 @@ func cmdConfig(rt *Runtime, rest []string, flags ParsedFlags) error {
 	}
 	res := map[string]any{
 		"profile":         cfg.Profile,
+		"root":            cfg.Root(),
+		"agent":           cfg.Agent(),
+		"routes":          cfg.Routes(),
+		"wire_codec":      cfg.WireCodec(),
+		"wire_versions":   slices.Clone(version.WireVersions),
 		"sources":         cfg.Sources,
 		"provenance":      cfg.Provenance,
 		"project_ignored": cfg.ProjectIgnored,
+		"backbone":        bus.BackboneSummary(cfg),
 		"effective":       cfg.Raw,
 	}
 	rt.print(flags, res, fmt.Sprintf("root=%s agent=%s routes=%v sources=%d", cfg.Root(), cfg.Agent(), cfg.Routes(), len(cfg.Sources)))
