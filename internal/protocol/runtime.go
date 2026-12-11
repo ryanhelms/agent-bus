@@ -45,8 +45,7 @@ func (rt *Runtime) Reload(ctx context.Context) (*ActivationRecord, error) {
 	rt.mu.Unlock()
 
 	if sf != "" {
-		_ = os.MkdirAll(filepath.Dir(sf), 0o700)
-		_ = os.WriteFile(sf, []byte(head.Revision), 0o600)
+		_ = writeFileAtomic(sf, []byte(head.Revision), 0o600)
 	}
 	if rt.registry.identity != nil && head.Sequence > 0 {
 		_, _ = rt.registry.Receipt(ctx, rt.registry.identity.Address(), rt.registry.identity.AgentName(), head.Revision, "loaded")
@@ -142,12 +141,24 @@ func (rt *Runtime) Prepare(ctx context.Context, env *envelope.Envelope) (*envelo
 
 // Admit validates an outbound/incoming message strictly against the current active head revision.
 func (rt *Runtime) Admit(ctx context.Context, env *envelope.Envelope) (*ActivationRecord, error) {
+	if env == nil {
+		return nil, errors.New("protocol_rule", "Missing envelope")
+	}
 	head, err := rt.registry.Current(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if env.Protocol == nil || env.Protocol.Revision != head.Revision {
-		return nil, errors.New("protocol_stale", "This message was prepared for a different active protocol.")
+	if env.Protocol == nil {
+		if head.Sequence > 0 {
+			return nil, errors.New("protocol_stale", "This message is missing the active protocol reference.")
+		}
+	} else {
+		if env.Protocol.Revision != head.Revision {
+			return nil, errors.New("protocol_stale", "This message was prepared for a different active protocol.")
+		}
+		if env.Protocol.ID != head.Bundle.ID || env.Protocol.Sequence != head.Sequence || env.Protocol.Digest != head.Digest {
+			return nil, errors.New("protocol_revision", "The message protocol metadata does not match its signed revision.")
+		}
 	}
 	if err := EnforceBundle(head.Bundle, env); err != nil {
 		return nil, err

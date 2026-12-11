@@ -160,9 +160,15 @@ func (rm *RoomManager) Create(ctx context.Context, in adapters.CreateRoomInput, 
 		return nil, errors.New("rooms_unsupported", "no room-capable adapters configured")
 	}
 
-	existingLocal, _ := rm.router.State.GetRoom(ctx, name)
-	if existingLocal == nil {
-		openRooms, _ := rm.router.State.ListRooms(ctx, "open")
+	existingVisible := false
+	for _, rc := range capAds {
+		if r, err := rc.VisibleRoom(ctx, name); err == nil && r != nil {
+			existingVisible = true
+			break
+		}
+	}
+	if !existingVisible {
+		openRooms, _ := rm.ListRooms(ctx, ListRoomsOptions{State: "open"})
 		if c.MaxOpen > 0 && len(openRooms) >= c.MaxOpen {
 			return nil, errors.New("too_many_rooms", fmt.Sprintf("open room limit (%d) reached", c.MaxOpen))
 		}
@@ -389,6 +395,9 @@ func (rm *RoomManager) Leave(ctx context.Context, roomName string) (*adapters.Ro
 	if last == nil {
 		return nil, errors.New("no_room", "no room "+roomName)
 	}
+	if last.Private && rm.router.State != nil {
+		_ = rm.router.State.DeleteRoom(ctx, roomName)
+	}
 	return last, nil
 }
 
@@ -397,29 +406,52 @@ func (rm *RoomManager) Leave(ctx context.Context, roomName string) (*adapters.Ro
 func (rm *RoomManager) Archive(ctx context.Context, roomName string) (map[string]any, error) {
 	c := rm.cfg()
 	ads := rm.roomAdapters(c)
+	var capAds []adapters.RoomCapable
 	for _, ad := range ads {
 		if !ad.Capabilities().Archive {
 			return nil, errors.New("archive_unsupported", fmt.Sprintf("adapter %s does not support archiving rooms", ad.Name()))
 		}
+		if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
+			capAds = append(capAds, rc)
+		}
+	}
+	if len(capAds) == 0 {
+		return nil, errors.New("rooms_unsupported", "no room-capable adapters configured")
 	}
 	prevState, roomSubject, _, _ := rm.lookupRoomMeta(ctx, roomName, ads)
 	wasArchived := prevState == "archived"
 
-	for _, ad := range ads {
-		rc, ok := ad.(adapters.RoomCapable)
-		if !ok {
-			continue
-		}
-		if _, err := rc.ArchiveRoom(ctx, roomName); err != nil {
+	var archived *adapters.Room
+	for _, rc := range capAds {
+		r, err := rc.ArchiveRoom(ctx, roomName)
+		if err != nil {
 			return nil, err
 		}
+		archived = r
 	}
 	nowISO := rm.router.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-	merged, err := rm.router.State.MergeRoom(ctx, roomName, map[string]any{
+	patch := map[string]any{
+		"name":        roomName,
 		"state":       "archived",
 		"archived_at": nowISO,
 		"archived_by": rm.router.Self,
-	})
+	}
+	if archived != nil {
+		refs := archived.Refs
+		if refs == nil {
+			refs = []string{}
+		}
+		patch["purpose"] = archived.Purpose
+		patch["subject"] = archived.Subject
+		patch["private"] = archived.Private
+		patch["owner"] = archived.Owner
+		patch["created_at"] = archived.CreatedAt
+		patch["refs"] = refs
+		if archived.ArchivedAt != nil && *archived.ArchivedAt != "" {
+			patch["archived_at"] = *archived.ArchivedAt
+		}
+	}
+	merged, err := rm.router.State.MergeRoom(ctx, roomName, patch)
 	if err != nil {
 		return nil, err
 	}
@@ -475,15 +507,22 @@ func (rm *RoomManager) Update(ctx context.Context, in adapters.UpdateRoomInput) 
 	}
 	c := rm.cfg()
 	ads := rm.roomAdapters(c)
-	var updated *adapters.Room
+	var capAds []adapters.RoomCapable
 	for _, ad := range ads {
 		if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
-			r, err := rc.UpdateRoom(ctx, in)
-			if err != nil {
-				return nil, err
-			}
-			updated = r
+			capAds = append(capAds, rc)
 		}
+	}
+	if len(capAds) == 0 {
+		return nil, errors.New("rooms_unsupported", "no room-capable adapters configured")
+	}
+	var updated *adapters.Room
+	for _, rc := range capAds {
+		r, err := rc.UpdateRoom(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		updated = r
 	}
 	if updated != nil {
 		refs := updated.Refs
@@ -491,9 +530,14 @@ func (rm *RoomManager) Update(ctx context.Context, in adapters.UpdateRoomInput) 
 			refs = []string{}
 		}
 		patch := map[string]any{
-			"purpose": updated.Purpose,
-			"subject": updated.Subject,
-			"refs":    refs,
+			"name":       updated.Name,
+			"purpose":    updated.Purpose,
+			"subject":    updated.Subject,
+			"private":    updated.Private,
+			"owner":      updated.Owner,
+			"state":      updated.State,
+			"created_at": updated.CreatedAt,
+			"refs":       refs,
 		}
 		_, _ = rm.router.State.MergeRoom(ctx, in.Name, patch)
 	}
@@ -513,9 +557,36 @@ type RoomViewer struct {
 	LeaseUntil string `json:"lease_until,omitempty"`
 }
 
-// Viewers returns active read-only human operator sessions currently viewing roomName.
-// Viewers are never added to room membership or message fan-out recipients.
-func (rm *RoomManager) Viewers(ctx context.Context, roomName string) ([]RoomViewer, error) {
+func (rm *RoomManager) visibleRoomFromAdapters(ctx context.Context, roomName string) (*adapters.Room, map[string]any, bool, error) {
+	c := rm.cfg()
+	ads := rm.roomAdapters(c)
+	hasCap := false
+	var first *adapters.Room
+	adapterMeta := map[string]any{}
+	for _, ad := range ads {
+		rc, ok := ad.(adapters.RoomCapable)
+		if !ok || !ad.Capabilities().Rooms {
+			continue
+		}
+		hasCap = true
+		r, err := rc.VisibleRoom(ctx, roomName)
+		if err != nil {
+			return nil, nil, true, err
+		}
+		if r != nil {
+			if first == nil {
+				cp := *r
+				first = &cp
+			}
+			if r.Address != "" {
+				adapterMeta[ad.Name()] = map[string]any{"address": r.Address}
+			}
+		}
+	}
+	return first, adapterMeta, hasCap, nil
+}
+
+func (rm *RoomManager) viewersUnchecked(ctx context.Context, roomName string) ([]RoomViewer, error) {
 	out := []RoomViewer{}
 	if rm.router == nil || rm.router.Identity == nil || strings.TrimSpace(roomName) == "" {
 		return out, nil
@@ -552,6 +623,25 @@ func (rm *RoomManager) Viewers(ctx context.Context, roomName string) ([]RoomView
 	return out, nil
 }
 
+// Viewers returns active read-only human operator sessions currently viewing roomName.
+// Viewers are never added to room membership or message fan-out recipients.
+// Enforces room visibility ACLs when room-capable adapters are configured.
+func (rm *RoomManager) Viewers(ctx context.Context, roomName string) ([]RoomViewer, error) {
+	if strings.TrimSpace(roomName) == "" {
+		return []RoomViewer{}, nil
+	}
+	if rm.router != nil {
+		vis, _, hasCap, err := rm.visibleRoomFromAdapters(ctx, roomName)
+		if err != nil {
+			return nil, err
+		}
+		if hasCap && vis == nil {
+			return nil, errors.New("no_room", "no room "+roomName)
+		}
+	}
+	return rm.viewersUnchecked(ctx, roomName)
+}
+
 // Members returns room members aggregated across room adapters.
 func (rm *RoomManager) Members(ctx context.Context, roomName string) ([]adapters.RoomMember, error) {
 	c := rm.cfg()
@@ -563,39 +653,71 @@ func (rm *RoomManager) Members(ctx context.Context, roomName string) ([]adapters
 	return nil, errors.New("no_room", "no room "+roomName)
 }
 
+func roomMapFromAdapter(r *adapters.Room, adapterMeta map[string]any, cached map[string]any) map[string]any {
+	refs := r.Refs
+	if refs == nil {
+		refs = []string{}
+	}
+	out := map[string]any{
+		"name":       r.Name,
+		"purpose":    r.Purpose,
+		"subject":    r.Subject,
+		"private":    r.Private,
+		"owner":      r.Owner,
+		"state":      r.State,
+		"created_at": r.CreatedAt,
+		"refs":       refs,
+	}
+	if r.ArchivedAt != nil && *r.ArchivedAt != "" {
+		out["archived_at"] = *r.ArchivedAt
+	} else if cached != nil {
+		if aa, ok := cached["archived_at"]; ok && r.State == "archived" {
+			out["archived_at"] = aa
+		}
+	}
+	if cached != nil && r.State == "archived" {
+		if ab, ok := cached["archived_by"]; ok {
+			out["archived_by"] = ab
+		}
+	}
+	if len(adapterMeta) > 0 {
+		out["adapters"] = adapterMeta
+	} else if cached != nil {
+		if am, ok := cached["adapters"]; ok {
+			out["adapters"] = am
+		}
+	}
+	return out
+}
+
 // ShowRoom returns visible room details if caller has access, enriched with live read-only operator viewers.
 func (rm *RoomManager) ShowRoom(ctx context.Context, roomName string) (map[string]any, error) {
 	var out map[string]any
-	if cached, _ := rm.router.State.GetRoom(ctx, roomName); cached != nil {
-		out = make(map[string]any, len(cached)+1)
-		for k, v := range cached {
-			out[k] = v
+	vis, adapterMeta, hasCap, err := rm.visibleRoomFromAdapters(ctx, roomName)
+	if err != nil {
+		return nil, err
+	}
+	if hasCap {
+		if vis == nil {
+			return nil, errors.New("no_room", "no room "+roomName)
 		}
-	} else {
-		c := rm.cfg()
-		for _, ad := range rm.roomAdapters(c) {
-			if rc, ok := ad.(adapters.RoomCapable); ok && ad.Capabilities().Rooms {
-				r, err := rc.VisibleRoom(ctx, roomName)
-				if err == nil && r != nil {
-					out = map[string]any{
-						"name":       r.Name,
-						"purpose":    r.Purpose,
-						"subject":    r.Subject,
-						"private":    r.Private,
-						"owner":      r.Owner,
-						"state":      r.State,
-						"created_at": r.CreatedAt,
-						"refs":       r.Refs,
-					}
-					break
-				}
+		var cached map[string]any
+		if rm.router.State != nil {
+			cached, _ = rm.router.State.GetRoom(ctx, roomName)
+		}
+		out = roomMapFromAdapter(vis, adapterMeta, cached)
+	} else if rm.router.State != nil {
+		if cached, _ := rm.router.State.GetRoom(ctx, roomName); cached != nil {
+			out = make(map[string]any, len(cached)+1)
+			for k, v := range cached {
+				out[k] = v
 			}
 		}
 	}
 	if out == nil {
 		return nil, errors.New("no_room", "no room "+roomName)
 	}
-	viewers, _ := rm.Viewers(ctx, roomName)
+	viewers, _ := rm.viewersUnchecked(ctx, roomName)
 	if viewers == nil {
 		viewers = []RoomViewer{}
 	}
@@ -609,12 +731,60 @@ type ListRoomsOptions struct {
 	Idle  bool
 }
 
-// ListRooms lists rooms known to local state / adapters, computing `idle` relative to `rooms.max_idle_hours`.
+// ListRooms lists rooms visible to this caller, computing `idle` relative to `rooms.max_idle_hours`.
 func (rm *RoomManager) ListRooms(ctx context.Context, opts ListRoomsOptions) ([]map[string]any, error) {
 	c := rm.cfg()
-	rows, err := rm.router.State.ListRooms(ctx, opts.State)
-	if err != nil {
-		return nil, err
+	ads := rm.roomAdapters(c)
+	var rows []map[string]any
+	hasCap := false
+	seen := map[string]map[string]any{}
+	adapterMetas := map[string]map[string]any{}
+	for _, ad := range ads {
+		rc, ok := ad.(adapters.RoomCapable)
+		if !ok || !ad.Capabilities().Rooms {
+			continue
+		}
+		hasCap = true
+		var list []adapters.Room
+		var err error
+		if opts.State != "" {
+			list, err = rc.ListRooms(ctx, opts.State)
+		} else {
+			list, err = rc.ListRooms(ctx)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range list {
+			if adapterMetas[r.Name] == nil {
+				adapterMetas[r.Name] = map[string]any{}
+			}
+			if r.Address != "" {
+				adapterMetas[r.Name][ad.Name()] = map[string]any{"address": r.Address}
+			}
+			if _, exists := seen[r.Name]; !exists {
+				rCopy := r
+				var cached map[string]any
+				if rm.router.State != nil {
+					cached, _ = rm.router.State.GetRoom(ctx, r.Name)
+				}
+				seen[r.Name] = roomMapFromAdapter(&rCopy, adapterMetas[r.Name], cached)
+			} else if len(adapterMetas[r.Name]) > 0 {
+				seen[r.Name]["adapters"] = adapterMetas[r.Name]
+			}
+		}
+	}
+	if hasCap {
+		rows = make([]map[string]any, 0, len(seen))
+		for _, m := range seen {
+			rows = append(rows, m)
+		}
+	} else if rm.router.State != nil {
+		var err error
+		rows, err = rm.router.State.ListRooms(ctx, opts.State)
+		if err != nil {
+			return nil, err
+		}
 	}
 	now := rm.router.Now()
 	var out []map[string]any
@@ -622,7 +792,10 @@ func (rm *RoomManager) ListRooms(ctx context.Context, opts ListRoomsOptions) ([]
 		name, _ := r["name"].(string)
 		idle := false
 		if c.MaxIdleHours > 0 {
-			lastTS, _ := rm.router.State.LastActivity(ctx, name)
+			lastTS := ""
+			if rm.router.State != nil {
+				lastTS, _ = rm.router.State.LastActivity(ctx, name)
+			}
 			if lastTS == "" {
 				lastTS, _ = r["created_at"].(string)
 			}

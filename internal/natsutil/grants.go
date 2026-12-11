@@ -365,7 +365,8 @@ type SupervisorGrantsOptions struct {
 
 // SupervisorGrants returns least-privilege read/write (supervisor worker) or read-only
 // (UI/operator observer) NATS subject allowlists covering all 6 `ABEXT_*` supervisor buckets,
-// the `ABUS_<ns>` backbone stream, and `<ns>.ext.ctrl.*.*` Control Bus RPCs.
+// the `ABUS_<ns>` backbone stream, and Control Bus RPCs (`<ns>.ext.ctrl.*.*` when write=true;
+// read-only `<ns>.ext.ctrl.*.health` and `<ns>.ext.ctrl.*.logs` when write=false).
 func SupervisorGrants(opts SupervisorGrantsOptions) PermissionSet {
 	nsList := resolveNSList(opts.Namespace, opts.Namespaces)
 	write := true
@@ -387,8 +388,15 @@ func SupervisorGrants(opts SupervisorGrantsOptions) PermissionSet {
 		pub = append(pub,
 			"$JS.API.STREAM.INFO.ABUS_"+ns,
 			"$JS.API.STREAM.MSG.GET.ABUS_"+ns,
-			ns+".ext.ctrl.*.*",
 		)
+		if write {
+			pub = append(pub, ns+".ext.ctrl.*.*")
+		} else {
+			pub = append(pub,
+				ns+".ext.ctrl.*.health",
+				ns+".ext.ctrl.*.logs",
+			)
+		}
 		sub = append(sub, ns+".events")
 
 		kvBuckets := []string{b.Registry, b.State, b.Leases, b.Checkpoint, b.DLQ}

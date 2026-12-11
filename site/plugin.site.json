@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.8.1",
+  "version": "2.8.2",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with baked-in ISO 24495-1:2023 Plain English formatting and enforcement, typed Protobuf v2 wire framing, live language-agnostic ExtensionSupervisor over NATS JetStream, polyglot OCI container (Go + Node 24 + Python 3), signed human operator attribution, rooms, Slack-style emoji reactions, protocol barriers, and 85 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.8.2",
+      "date": "2026-12-11",
+      "summary": "Comprehensive security, concurrency, and correctness hardening across CLI machine-line validation (envelope.MachineFields & --jira mapping), private-room ACLs (RoomManager Viewers/ShowRoom/ListRooms/Leave/Archive/Update and Local/Fake/Authority CreateRoom & Leave), ExtensionSupervisor/PackageStore (long-lived worker context, strict w.opMu->s.mu locking, rollback fidelity, path-traversal & KV CAS guards, recursive struct RedactDeep, read-only SupervisorGrants), and Protocol Registry/Authority (AbortStage attempt keys & promotion race guard, cross-session receipt binding, Authority Admit() & BeforeActivate ProtocolBarrier wiring, closed-vocab control/enroll exemption, atomic anti-rewind anchor & namespace isolation, monotonic FlushReceipts, and latest-sequence protocol_status)."
+    },
     {
       "version": "2.8.1",
       "date": "2026-12-11",

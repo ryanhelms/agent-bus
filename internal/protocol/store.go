@@ -495,6 +495,7 @@ func (f *FileProtocolStore) ReceiptKeys(ctx context.Context) ([]string, error) {
 func (f *FileProtocolStore) Subscribe(ctx context.Context, onChange func()) (func(), error) {
 	versionsDir := filepath.Join(f.dir, "versions")
 	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	var once sync.Once
 	lastCount := -1
 
@@ -514,6 +515,7 @@ func (f *FileProtocolStore) Subscribe(ctx context.Context, onChange func()) (fun
 	lastCount = countVersions()
 
 	go func() {
+		defer close(doneCh)
 		ticker := time.NewTicker(40 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -535,7 +537,10 @@ func (f *FileProtocolStore) Subscribe(ctx context.Context, onChange func()) (fun
 	}()
 
 	return func() {
-		once.Do(func() { close(stopCh) })
+		once.Do(func() {
+			close(stopCh)
+			<-doneCh
+		})
 	}, nil
 }
 

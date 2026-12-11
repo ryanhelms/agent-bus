@@ -9,6 +9,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -133,6 +134,8 @@ type managedWorker struct {
 	crashTimes          []time.Time
 	nextRetryAt         time.Time
 	lastError           string
+	upgradeFailed       bool
+	failedUpgradeDigest string
 	lastHealth          map[string]any
 	lastHealthAt        time.Time
 	lastStderr          []string
@@ -168,7 +171,8 @@ type ExtensionSupervisor struct {
 	workers      map[string]*managedWorker
 
 	running     bool
-	cancel      context.CancelFunc
+	runCtx      context.Context
+	runCancel   context.CancelFunc
 	doneCh      chan struct{}
 	reconcileCh chan struct{}
 	ctrlSub     *nats.Subscription
@@ -319,6 +323,19 @@ func (s *ExtensionSupervisor) Capabilities() []RuntimeCapability {
 	return slices.Clone(s.capabilities)
 }
 
+func (s *ExtensionSupervisor) lifeContext(fallback context.Context) context.Context {
+	s.mu.Lock()
+	ctx := s.runCtx
+	s.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	if fallback != nil {
+		return fallback
+	}
+	return context.Background()
+}
+
 // Start boots the KV Watch reconciler, Control Bus RPC listener, lease renewer,
 // and initial synchronous reconciliation pass.
 func (s *ExtensionSupervisor) Start(ctx context.Context) error {
@@ -328,47 +345,62 @@ func (s *ExtensionSupervisor) Start(ctx context.Context) error {
 		return nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	s.doneCh = make(chan struct{})
+	doneCh := make(chan struct{})
+	s.runCtx = runCtx
+	s.runCancel = cancel
+	s.doneCh = doneCh
 	s.running = true
 	s.mu.Unlock()
+
+	cleanupOnErr := func() {
+		cancel()
+		s.mu.Lock()
+		s.running = false
+		s.runCtx = nil
+		s.runCancel = nil
+		s.ctrlSub = nil
+		s.watcher = nil
+		s.doneCh = nil
+		s.mu.Unlock()
+		close(doneCh)
+	}
 
 	// Subscribe to Control Bus RPCs (`<ns>.ext.ctrl.*.*`).
 	ctrlSubj, err := natsutil.ExtensionControlWildcard(s.natsCfg.Namespace)
 	if err != nil {
-		cancel()
+		cleanupOnErr()
 		return err
 	}
 	sub, err := s.js.Conn.Subscribe(ctrlSubj, s.handleControlMessage)
 	if err != nil {
-		cancel()
+		cleanupOnErr()
 		return buserr.Wrap("network", "subscribe extension control bus", err)
 	}
 	_ = s.js.Conn.Flush()
 
-	// Open live JetStream KV Watcher on `ABEXT_REGISTRY_<ns>` for zero-restart hot reload.
+	// Open live JetStream KV Watcher on `ABEXT_REGISTRY_<ns>` (including deletes/purges for hot uninstall).
 	regKV, err := s.js.KV(s.buckets.Registry, true)
 	if err != nil {
 		_ = sub.Unsubscribe()
-		cancel()
+		cleanupOnErr()
 		return err
 	}
-	watcher, err := regKV.WatchAll(nats.IgnoreDeletes())
+	watcher, err := regKV.WatchAll()
 	if err != nil {
 		_ = sub.Unsubscribe()
-		cancel()
-		return buserr.Wrap("network", "watch extension registry KV", err)
-	}
-	// Replace with full watch including deletes/purges so uninstalls trigger immediate stop!
-	_ = watcher.Stop()
-	watcher, err = regKV.WatchAll()
-	if err != nil {
-		_ = sub.Unsubscribe()
-		cancel()
+		cleanupOnErr()
 		return buserr.Wrap("network", "watch extension registry KV", err)
 	}
 
 	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		_ = sub.Unsubscribe()
+		_ = watcher.Stop()
+		cancel()
+		close(doneCh)
+		return buserr.New("aborted", "extension supervisor closed during startup")
+	}
 	s.ctrlSub = sub
 	s.watcher = watcher
 	s.mu.Unlock()
@@ -378,7 +410,7 @@ func (s *ExtensionSupervisor) Start(ctx context.Context) error {
 	s.reconcileAll(runCtx)
 	s.publishNodeInfo(runCtx)
 
-	go s.runLoop(runCtx, watcher)
+	go s.runLoop(runCtx, watcher, doneCh)
 	return nil
 }
 
@@ -390,10 +422,13 @@ func (s *ExtensionSupervisor) Close(ctx context.Context) error {
 		return nil
 	}
 	s.running = false
-	cancel := s.cancel
+	cancel := s.runCancel
 	doneCh := s.doneCh
 	ctrlSub := s.ctrlSub
 	watcher := s.watcher
+	s.runCtx = nil
+	s.runCancel = nil
+	s.doneCh = nil
 	s.ctrlSub = nil
 	s.watcher = nil
 	s.mu.Unlock()
@@ -460,8 +495,8 @@ func (s *ExtensionSupervisor) triggerReconcile() {
 	}
 }
 
-func (s *ExtensionSupervisor) runLoop(ctx context.Context, watcher nats.KeyWatcher) {
-	defer close(s.doneCh)
+func (s *ExtensionSupervisor) runLoop(ctx context.Context, watcher nats.KeyWatcher, doneCh chan struct{}) {
+	defer close(doneCh)
 
 	leaseTick := time.NewTicker(s.leaseRenew)
 	reconcileTick := time.NewTicker(s.reconcileEvery)
@@ -564,7 +599,6 @@ func (s *ExtensionSupervisor) reconcileOne(ctx context.Context, rec *InstalledEx
 		return
 	}
 	name := rec.Name
-	digest := recordConfigDigest(rec)
 
 	s.mu.Lock()
 	w, exists := s.workers[name]
@@ -580,28 +614,47 @@ func (s *ExtensionSupervisor) reconcileOne(ctx context.Context, rec *InstalledEx
 
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
+	s.reconcileOneLocked(ctx, s.lifeContext(ctx), w, rec)
+}
+
+// reconcileOneLocked reconciles one worker while caller holds w.opMu.
+// Strict lock order: caller holds w.opMu BEFORE acquiring s.mu.
+func (s *ExtensionSupervisor) reconcileOneLocked(opCtx, lifeCtx context.Context, w *managedWorker, rec *InstalledExtensionRecord) {
+	if opCtx.Err() != nil || rec == nil || w == nil {
+		return
+	}
+	name := rec.Name
+	digest := recordConfigDigest(rec)
 
 	s.mu.Lock()
+	if s.workers[name] != w {
+		s.mu.Unlock()
+		return
+	}
 	curState := w.fsmState
 	curDigest := w.configDigest
 	nextRetry := w.nextRetryAt
 	hasHost := w.host != nil
 	leaseHeld := w.leaseHeld
+	upgradeFailed := w.upgradeFailed
+	failedUpgradeDigest := w.failedUpgradeDigest
 	s.mu.Unlock()
 
 	// Disabled in registry -> gracefully drain & stop, release lease.
 	if !rec.Enabled {
 		if hasHost || leaseHeld || curState != FSMStopped {
-			s.stopWorkerHost(ctx, w)
-			s.releaseLease(ctx, w)
+			s.stopWorkerHost(opCtx, w)
+			s.releaseLease(opCtx, w)
 			s.mu.Lock()
 			w.record = rec
 			w.configDigest = digest
 			w.fsmState = FSMStopped
 			w.lastError = ""
+			w.upgradeFailed = false
+			w.failedUpgradeDigest = ""
 			w.nextRetryAt = time.Time{}
 			s.mu.Unlock()
-			s.publishWorkerState(ctx, w, true)
+			s.publishWorkerState(opCtx, w, true)
 		}
 		return
 	}
@@ -610,11 +663,11 @@ func (s *ExtensionSupervisor) reconcileOne(ctx context.Context, rec *InstalledEx
 	// never block capable polyglot nodes from claiming the lease!
 	drv, err := ResolveRuntimeDriver(rec)
 	if err != nil {
-		s.markUnsupported(ctx, w, rec, digest, "unknown", err)
+		s.markUnsupported(opCtx, w, rec, digest, "unknown", err)
 		return
 	}
-	if err := drv.CanRun(ctx, rec, s.env); err != nil {
-		s.markUnsupported(ctx, w, rec, digest, drv.Kind(), err)
+	if err := drv.CanRun(opCtx, rec, s.env); err != nil {
+		s.markUnsupported(opCtx, w, rec, digest, drv.Kind(), err)
 		return
 	}
 
@@ -628,36 +681,53 @@ func (s *ExtensionSupervisor) reconcileOne(ctx context.Context, rec *InstalledEx
 		return
 	}
 
-	// Already running desired version/config and holding lease -> check pause state only.
+	// Already running desired version/config and holding lease -> check rollback heal & pause state only.
 	if hasHost && leaseHeld && curDigest == digest && (curState == FSMReady || curState == FSMPaused || curState == FSMDegraded) {
-		paused, _ := s.extStore.IsPaused(ctx, name)
-		wantState := curState
-		if paused && curState != FSMPaused {
-			wantState = FSMPaused
-		} else if !paused && curState == FSMPaused {
-			wantState = FSMReady
+		paused, _ := s.extStore.IsPaused(opCtx, name)
+		s.mu.Lock()
+		changed := false
+		if w.upgradeFailed {
+			// Desired registry spec matches live worker again — clear rollback degradation!
+			w.upgradeFailed = false
+			w.failedUpgradeDigest = ""
+			w.lastError = ""
+			if w.fsmState == FSMDegraded {
+				w.fsmState = FSMReady
+			}
+			changed = true
 		}
-		if wantState != curState {
-			s.mu.Lock()
-			w.fsmState = wantState
-			s.mu.Unlock()
-			s.publishWorkerState(ctx, w, true)
+		if paused && w.fsmState != FSMPaused {
+			w.fsmState = FSMPaused
+			changed = true
+		} else if !paused && w.fsmState == FSMPaused {
+			w.fsmState = FSMReady
+			changed = true
+		}
+		s.mu.Unlock()
+		if changed {
+			s.publishWorkerState(opCtx, w, true)
 		}
 		return
 	}
 
+	// Already retained healthy previous worker after a failed blue/green upgrade to this exact broken digest ->
+	// do not tight-loop retry until registry spec changes or operator invokes restart RPC.
+	if hasHost && leaseHeld && upgradeFailed && failedUpgradeDigest == digest && (curState == FSMDegraded || curState == FSMPaused) {
+		return
+	}
+
 	// Acquire or confirm distributed TTL lease in `ABEXT_LEASES_<ns>`.
-	if !s.ensureLease(ctx, w) {
+	if !s.ensureLease(opCtx, w) {
 		// Another active supervisor owns this extension; stay cleanly standby without overwriting its state.
 		if hasHost {
-			s.stopWorkerHost(ctx, w)
+			s.stopWorkerHost(opCtx, w)
 		}
 		return
 	}
 
 	// Blue/Green upgrade or initial boot!
 	isUpgrade := hasHost && curDigest != "" && curDigest != digest
-	s.startOrSwapWorker(ctx, w, drv, rec, digest, isUpgrade)
+	s.startOrSwapWorker(opCtx, lifeCtx, w, drv, rec, digest, isUpgrade)
 }
 
 func (s *ExtensionSupervisor) markUnsupported(ctx context.Context, w *managedWorker, rec *InstalledExtensionRecord, digest, driverKind string, err error) {
@@ -669,6 +739,8 @@ func (s *ExtensionSupervisor) markUnsupported(ctx context.Context, w *managedWor
 	w.driverKind = driverKind
 	w.fsmState = FSMUnsupported
 	w.lastError = msg
+	w.upgradeFailed = false
+	w.failedUpgradeDigest = ""
 	s.mu.Unlock()
 	if !wasUnsupported {
 		s.logf("WARNING: skipped extension %s: %s", rec.Name, msg)
@@ -679,25 +751,31 @@ func (s *ExtensionSupervisor) markUnsupported(ctx context.Context, w *managedWor
 	}
 }
 
-func (s *ExtensionSupervisor) startOrSwapWorker(ctx context.Context, w *managedWorker, drv RuntimeDriver, rec *InstalledExtensionRecord, digest string, isUpgrade bool) {
-	oldHost := w.host
-	oldExt := w.ext
-	oldStop := w.watchStop
+func (s *ExtensionSupervisor) stopWatchExit(w *managedWorker) {
+	s.mu.Lock()
+	stopCh := w.watchStop
+	w.watchStop = nil
+	s.mu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+}
 
-	s.setWorkerTransition(ctx, w, rec, drv.Kind(), FSMHydrating, "")
-	if _, _, err := HydratePackage(ctx, s.pkgStore, rec, s.stateDir); err != nil {
-		s.handleStartFailure(ctx, w, rec, digest, isUpgrade, oldHost != nil, err)
+func (s *ExtensionSupervisor) startOrSwapWorker(opCtx, lifeCtx context.Context, w *managedWorker, drv RuntimeDriver, rec *InstalledExtensionRecord, digest string, isUpgrade bool) {
+	s.setWorkerTransition(opCtx, w, rec, drv.Kind(), FSMHydrating, "", isUpgrade)
+	if _, _, err := HydratePackage(opCtx, s.pkgStore, rec, s.stateDir); err != nil {
+		s.handleStartFailure(opCtx, lifeCtx, w, rec, digest, isUpgrade, err)
 		return
 	}
 
-	s.setWorkerTransition(ctx, w, rec, drv.Kind(), FSMVerifying, "")
-	ext, err := drv.Build(ctx, s.pkgStore, rec, s.stateDir, s.env)
+	s.setWorkerTransition(opCtx, w, rec, drv.Kind(), FSMVerifying, "", isUpgrade)
+	ext, err := drv.Build(opCtx, s.pkgStore, rec, s.stateDir, s.env)
 	if err != nil {
-		s.handleStartFailure(ctx, w, rec, digest, isUpgrade, oldHost != nil, err)
+		s.handleStartFailure(opCtx, lifeCtx, w, rec, digest, isUpgrade, err)
 		return
 	}
 
-	s.setWorkerTransition(ctx, w, rec, drv.Kind(), FSMStarting, "")
+	s.setWorkerTransition(opCtx, w, rec, drv.Kind(), FSMStarting, "", isUpgrade)
 	src := NewNatsEventSource(NatsEventSourceOptions{
 		Name:     "nats",
 		Config:   s.natsCfg,
@@ -715,19 +793,20 @@ func (s *ExtensionSupervisor) startOrSwapWorker(ctx context.Context, w *managedW
 	})
 	if err := host.Register(ext); err != nil {
 		_ = host.Close(context.Background())
-		s.handleStartFailure(ctx, w, rec, digest, isUpgrade, oldHost != nil, err)
+		s.handleStartFailure(opCtx, lifeCtx, w, rec, digest, isUpgrade, err)
 		return
 	}
 
-	s.setWorkerTransition(ctx, w, rec, drv.Kind(), FSMHandshaking, "")
-	if err := host.Start(ctx); err != nil {
+	s.setWorkerTransition(opCtx, w, rec, drv.Kind(), FSMHandshaking, "", isUpgrade)
+	// Use long-lived lifeCtx (s.runCtx) for host.Start so background event polling survives ephemeral control RPCs!
+	if err := host.Start(lifeCtx); err != nil {
 		if sp, ok := ext.(*SubprocessExtension); ok {
 			s.mu.Lock()
 			w.lastStderr = sp.RecentStderr(200)
 			s.mu.Unlock()
 		}
 		_ = host.Close(context.Background())
-		s.handleStartFailure(ctx, w, rec, digest, isUpgrade, oldHost != nil, err)
+		s.handleStartFailure(opCtx, lifeCtx, w, rec, digest, isUpgrade, err)
 		return
 	}
 	startedNames, startFailed := host.StartSummary()
@@ -741,30 +820,54 @@ func (s *ExtensionSupervisor) startOrSwapWorker(ctx context.Context, w *managedW
 		if reason == "" {
 			reason = "extension failed initialize handshake"
 		}
-		s.handleStartFailure(ctx, w, rec, digest, isUpgrade, oldHost != nil, buserr.New("process_exited", reason))
+		s.handleStartFailure(opCtx, lifeCtx, w, rec, digest, isUpgrade, buserr.New("process_exited", reason))
 		return
 	}
 
-	// Blue/green handoff succeeded! Gracefully drain and stop previous worker if upgrading.
-	if oldStop != nil {
-		close(oldStop)
+	// Re-verify lease ownership and registration under s.mu (and confirm broker KV lease)
+	// before committing swap to prevent split-brain after lease loss!
+	s.mu.Lock()
+	stillOwned := w.leaseHeld && s.workers[w.name] == w
+	s.mu.Unlock()
+	if !stillOwned || lifeCtx.Err() != nil || !s.ensureLease(opCtx, w) {
+		_ = host.Close(context.Background())
+		return
 	}
+	s.mu.Lock()
+	oldHost := w.host
+	oldRec := w.record
+	s.mu.Unlock()
+
+	// Blue/green handoff succeeded! Gracefully drain and stop previous worker if upgrading.
+	s.stopWatchExit(w)
 	if oldHost != nil {
 		s.logf("supervisor blue/green swap %s -> v%s (draining previous instance)", rec.Name, rec.Version)
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = oldHost.Close(drainCtx)
 		drainCancel()
-		_ = oldExt
+		if oldRec != nil && oldRec.Name == rec.Name && oldRec.Version != "" && oldRec.TarballSHA256 != "" {
+			oldDir := PackageInstallDir(s.stateDir, oldRec.Name, oldRec.Version, oldRec.TarballSHA256)
+			newDir := PackageInstallDir(s.stateDir, rec.Name, rec.Version, rec.TarballSHA256)
+			packagesBase := filepath.Join(s.stateDir, "extensions", "packages")
+			if oldDir != newDir && ensurePathWithinDir(packagesBase, oldDir) == nil {
+				_ = os.RemoveAll(oldDir)
+			}
+		}
 	}
 
 	watchStop := make(chan struct{})
-	paused, _ := s.extStore.IsPaused(ctx, rec.Name)
+	paused, _ := s.extStore.IsPaused(opCtx, rec.Name)
 	nextState := FSMReady
 	if paused {
 		nextState = FSMPaused
 	}
 
 	s.mu.Lock()
+	if !w.leaseHeld || s.workers[w.name] != w || lifeCtx.Err() != nil {
+		s.mu.Unlock()
+		_ = host.Close(context.Background())
+		return
+	}
 	w.record = rec
 	w.configDigest = digest
 	w.driverKind = drv.Kind()
@@ -776,18 +879,20 @@ func (s *ExtensionSupervisor) startOrSwapWorker(ctx context.Context, w *managedW
 	w.consecutiveFailures = 0
 	w.nextRetryAt = time.Time{}
 	w.lastError = ""
+	w.upgradeFailed = false
+	w.failedUpgradeDigest = ""
 	w.lastStderr = nil
 	w.lastHealth = map[string]any{"ok": true}
 	w.lastHealthAt = time.Now()
 	s.mu.Unlock()
 
 	s.logf("supervisor extension %s@%s is %s (driver=%s)", rec.Name, rec.Version, nextState, drv.Kind())
-	s.publishWorkerState(ctx, w, true)
+	s.publishWorkerState(opCtx, w, true)
 
-	// Watch subprocess unexpected exit reactively with zero polling delay!
+	// Watch subprocess unexpected exit reactively on long-lived lifeCtx (s.runCtx)!
 	if sp, ok := ext.(*SubprocessExtension); ok {
 		if exitCh := sp.ExitCh(); exitCh != nil {
-			go s.watchWorkerExit(ctx, w, sp, exitCh, watchStop)
+			go s.watchWorkerExit(lifeCtx, w, sp, exitCh, watchStop)
 		}
 	}
 }
@@ -801,10 +906,13 @@ func (s *ExtensionSupervisor) watchWorkerExit(ctx context.Context, w *managedWor
 	case <-exitCh:
 	}
 
-	// Unexpected worker exit! Clean up host wrapper and advance FSM to backoff or quarantined.
+	// Unexpected worker exit! Acquire w.opMu BEFORE s.mu (strict lock ordering).
 	capturedStderr := sp.RecentStderr(200)
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
 	s.mu.Lock()
-	if w.ext != sp {
+	if w.ext != sp || s.workers[w.name] != w {
 		s.mu.Unlock()
 		return
 	}
@@ -812,6 +920,8 @@ func (s *ExtensionSupervisor) watchWorkerExit(ctx context.Context, w *managedWor
 	w.host = nil
 	w.ext = nil
 	w.watchStop = nil
+	w.upgradeFailed = false
+	w.failedUpgradeDigest = ""
 	if len(capturedStderr) > 0 {
 		w.lastStderr = capturedStderr
 	}
@@ -826,34 +936,57 @@ func (s *ExtensionSupervisor) watchWorkerExit(ctx context.Context, w *managedWor
 	if len(capturedStderr) > 0 {
 		detail += ": " + capturedStderr[len(capturedStderr)-1]
 	}
-	s.recordCrashAndSchedule(ctx, w, rec, detail)
+	s.recordCrashAndSchedule(s.lifeContext(ctx), w, rec, detail)
 }
 
-func (s *ExtensionSupervisor) handleStartFailure(ctx context.Context, w *managedWorker, rec *InstalledExtensionRecord, digest string, isUpgrade, hasHealthyOld bool, err error) {
+func (s *ExtensionSupervisor) handleStartFailure(opCtx, lifeCtx context.Context, w *managedWorker, rec *InstalledExtensionRecord, digest string, isUpgrade bool, err error) {
 	msg := secrets.ScrubText(err.Error())
-	// Blue/green rollback: if an upgrade failed handshake while the previous version is still healthy,
-	// keep the previous worker running and report the scrubbed upgrade error cleanly!
-	if isUpgrade && hasHealthyOld {
-		s.mu.Lock()
+	// Re-check live w.host under s.mu instead of trusting a stale pre-handshake boolean!
+	s.mu.Lock()
+	hasLiveOld := w.host != nil && w.ext != nil
+	if hasLiveOld {
+		if sp, ok := w.ext.(*SubprocessExtension); ok && sp.PID() == 0 {
+			hasLiveOld = false
+		}
+	}
+	// Blue/green rollback: if an upgrade failed while the previous version is still healthy,
+	// keep w.record & w.configDigest pointing at live v1 and mark upgradeFailed so probeHealth
+	// does NOT silently clear FSMDegraded or wipe w.lastError!
+	if isUpgrade && hasLiveOld {
 		w.fsmState = FSMDegraded
 		w.lastError = "upgrade rollback (" + rec.Version + " failed): " + msg
-		w.configDigest = digest // prevent tight-loop upgrade spam until record changes or restart RPC
+		w.upgradeFailed = true
+		w.failedUpgradeDigest = digest
 		s.mu.Unlock()
 		s.logf("WARNING: blue/green upgrade rollback for %s@%s (previous worker retained): %s", rec.Name, rec.Version, msg)
-		s.publishWorkerState(ctx, w, true)
+		s.publishWorkerState(opCtx, w, true)
 		return
 	}
-	s.mu.Lock()
+	staleHost := w.host
+	staleStop := w.watchStop
+	w.host = nil
+	w.ext = nil
+	w.watchStop = nil
 	w.record = rec
 	w.configDigest = digest
+	w.upgradeFailed = false
+	w.failedUpgradeDigest = ""
 	s.mu.Unlock()
-	s.recordCrashAndSchedule(ctx, w, rec, msg)
+
+	if staleStop != nil {
+		close(staleStop)
+	}
+	if staleHost != nil {
+		_ = staleHost.Close(context.Background())
+	}
+	s.recordCrashAndSchedule(lifeCtx, w, rec, msg)
 }
 
 func (s *ExtensionSupervisor) recordCrashAndSchedule(ctx context.Context, w *managedWorker, rec *InstalledExtensionRecord, detail string) {
 	sup := EffectiveSupervision(rec)
 	now := time.Now()
 	cutoff := now.Add(-1 * time.Minute)
+	timerCtx := s.lifeContext(ctx)
 
 	s.mu.Lock()
 	w.restartsTotal++
@@ -892,7 +1025,7 @@ func (s *ExtensionSupervisor) recordCrashAndSchedule(ctx context.Context, w *man
 			select {
 			case <-timer.C:
 				s.triggerReconcile()
-			case <-ctx.Done():
+			case <-timerCtx.Done():
 			}
 		}(delay)
 	}
@@ -900,10 +1033,14 @@ func (s *ExtensionSupervisor) recordCrashAndSchedule(ctx context.Context, w *man
 	s.publishWorkerState(ctx, w, true)
 }
 
-func (s *ExtensionSupervisor) setWorkerTransition(ctx context.Context, w *managedWorker, rec *InstalledExtensionRecord, driverKind string, st FSMState, errMsg string) {
+func (s *ExtensionSupervisor) setWorkerTransition(ctx context.Context, w *managedWorker, rec *InstalledExtensionRecord, driverKind string, st FSMState, errMsg string, isUpgrade bool) {
 	s.mu.Lock()
-	w.record = rec
-	w.driverKind = driverKind
+	// During a blue/green upgrade with a live v1 worker, keep w.record & w.driverKind pointing
+	// at the live v1 worker until v2 hydration + handshake + swap actually commit!
+	if !isUpgrade || w.host == nil {
+		w.record = rec
+		w.driverKind = driverKind
+	}
 	w.fsmState = st
 	if errMsg != "" {
 		w.lastError = secrets.ScrubText(errMsg)
@@ -1069,10 +1206,23 @@ func (s *ExtensionSupervisor) renewLeases(ctx context.Context) {
 	s.mu.Unlock()
 
 	for _, w := range heldWorkers {
+		// Strict lock order: acquire w.opMu BEFORE s.mu so drain/stop cannot race or have lease resurrected!
+		w.opMu.Lock()
+		s.mu.Lock()
+		stillHeld := w.leaseHeld && s.workers[w.name] == w
+		s.mu.Unlock()
+		if !stillHeld {
+			w.opMu.Unlock()
+			continue
+		}
 		if !s.ensureLease(ctx, w) {
 			s.logf("WARNING: lost distributed lease for extension %s; stopping local worker", w.name)
 			s.stopWorkerHost(ctx, w)
+			s.mu.Lock()
+			w.fsmState = FSMStopped
+			s.mu.Unlock()
 		}
+		w.opMu.Unlock()
 	}
 }
 
@@ -1105,6 +1255,10 @@ func (s *ExtensionSupervisor) probeHealth(ctx context.Context) {
 		cancel()
 
 		s.mu.Lock()
+		if w.ext != ext {
+			s.mu.Unlock()
+			continue
+		}
 		w.lastHealthAt = time.Now()
 		if err != nil || (rep != nil && rep["ok"] == false) {
 			if w.fsmState == FSMReady {
@@ -1116,7 +1270,7 @@ func (s *ExtensionSupervisor) probeHealth(ctx context.Context) {
 				w.lastError = secrets.ScrubText(d)
 			}
 		} else {
-			if w.fsmState == FSMDegraded {
+			if w.fsmState == FSMDegraded && !w.upgradeFailed {
 				w.fsmState = FSMReady
 				w.lastError = ""
 			}
@@ -1268,49 +1422,80 @@ func (s *ExtensionSupervisor) handleControlMessage(msg *nats.Msg) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	lifeCtx := s.lifeContext(context.Background())
+	rpcCtx, cancel := context.WithTimeout(lifeCtx, 15*time.Second)
 	defer cancel()
 
 	var resp map[string]any
 	switch op {
 	case "restart":
+		latest, lErr := s.pkgStore.GetRecord(rpcCtx, name)
+		if lErr != nil {
+			resp = map[string]any{"ok": false, "action": "restart", "error": secrets.ScrubText(lErr.Error())}
+			break
+		}
+		if latest == nil {
+			s.stopAndReleaseWorker(rpcCtx, name, true)
+			resp = map[string]any{"ok": false, "action": "restart", "code": "not_found", "error": "extension " + name + " is not installed"}
+			break
+		}
 		w.opMu.Lock()
-		s.stopWorkerHost(ctx, w)
+		s.mu.Lock()
+		if s.workers[name] != w {
+			s.mu.Unlock()
+			w.opMu.Unlock()
+			resp = map[string]any{"ok": false, "action": "restart", "code": "not_found", "error": "extension " + name + " is not installed"}
+			break
+		}
+		s.mu.Unlock()
+		s.stopWorkerHost(rpcCtx, w)
 		s.mu.Lock()
 		w.consecutiveFailures = 0
 		w.crashTimes = nil
 		w.nextRetryAt = time.Time{}
 		w.lastError = ""
 		w.configDigest = ""
+		w.upgradeFailed = false
+		w.failedUpgradeDigest = ""
 		w.fsmState = FSMDiscovered
 		s.mu.Unlock()
+		s.reconcileOneLocked(rpcCtx, lifeCtx, w, latest)
 		w.opMu.Unlock()
-		if latest, lErr := s.pkgStore.GetRecord(ctx, name); lErr == nil && latest != nil {
-			s.reconcileOne(ctx, latest)
-		} else if w.record != nil {
-			s.reconcileOne(ctx, w.record)
-		}
-		resp = map[string]any{"ok": true, "action": "restart", "state": s.buildWorkerState(ctx, w, true)}
+		resp = map[string]any{"ok": true, "action": "restart", "state": s.buildWorkerState(rpcCtx, w, true)}
 
 	case "unquarantine":
+		latest, lErr := s.pkgStore.GetRecord(rpcCtx, name)
+		if lErr != nil {
+			resp = map[string]any{"ok": false, "action": "unquarantine", "error": secrets.ScrubText(lErr.Error())}
+			break
+		}
+		if latest == nil {
+			s.stopAndReleaseWorker(rpcCtx, name, true)
+			resp = map[string]any{"ok": false, "action": "unquarantine", "code": "not_found", "error": "extension " + name + " is not installed"}
+			break
+		}
 		w.opMu.Lock()
 		s.mu.Lock()
+		if s.workers[name] != w {
+			s.mu.Unlock()
+			w.opMu.Unlock()
+			resp = map[string]any{"ok": false, "action": "unquarantine", "code": "not_found", "error": "extension " + name + " is not installed"}
+			break
+		}
 		w.consecutiveFailures = 0
 		w.crashTimes = nil
 		w.nextRetryAt = time.Time{}
 		w.lastError = ""
 		w.configDigest = ""
+		w.upgradeFailed = false
+		w.failedUpgradeDigest = ""
 		if w.fsmState == FSMQuarantined || w.fsmState == FSMBackoff {
 			w.fsmState = FSMDiscovered
 		}
 		s.mu.Unlock()
+		s.reconcileOneLocked(rpcCtx, lifeCtx, w, latest)
 		w.opMu.Unlock()
-		if latest, lErr := s.pkgStore.GetRecord(ctx, name); lErr == nil && latest != nil {
-			s.reconcileOne(ctx, latest)
-		} else if w.record != nil {
-			s.reconcileOne(ctx, w.record)
-		}
-		resp = map[string]any{"ok": true, "action": "unquarantine", "state": s.buildWorkerState(ctx, w, true)}
+		resp = map[string]any{"ok": true, "action": "unquarantine", "state": s.buildWorkerState(rpcCtx, w, true)}
 
 	case "logs":
 		limit := 100
@@ -1344,11 +1529,13 @@ func (s *ExtensionSupervisor) handleControlMessage(msg *nats.Msg) {
 	case "health":
 		s.mu.Lock()
 		ext := w.ext
+		fsm := w.fsmState
+		lastErr := w.lastError
 		s.mu.Unlock()
 		if ext == nil {
-			resp = map[string]any{"ok": false, "name": name, "fsm_state": w.fsmState, "detail": w.lastError}
+			resp = map[string]any{"ok": false, "name": name, "fsm_state": fsm, "detail": lastErr}
 		} else {
-			h, err := ext.Health(ctx)
+			h, err := ext.Health(rpcCtx)
 			if err != nil {
 				resp = map[string]any{"ok": false, "name": name, "error": secrets.ScrubText(err.Error())}
 			} else {
@@ -1356,20 +1543,30 @@ func (s *ExtensionSupervisor) handleControlMessage(msg *nats.Msg) {
 				w.lastHealth = h
 				w.lastHealthAt = time.Now()
 				s.mu.Unlock()
-				s.publishWorkerState(ctx, w, true)
-				resp = map[string]any{"ok": h["ok"] != false, "name": name, "health": h, "state": s.buildWorkerState(ctx, w, true)}
+				s.publishWorkerState(rpcCtx, w, true)
+				resp = map[string]any{"ok": h["ok"] != false, "name": name, "health": h, "state": s.buildWorkerState(rpcCtx, w, true)}
 			}
 		}
 
 	case "drain":
 		w.opMu.Lock()
-		s.stopWorkerHost(ctx, w)
-		s.releaseLease(ctx, w)
+		s.mu.Lock()
+		if s.workers[name] != w {
+			s.mu.Unlock()
+			w.opMu.Unlock()
+			resp = map[string]any{"ok": false, "action": "restart", "code": "not_found", "error": "extension " + name + " is not installed"}
+			break
+		}
+		s.mu.Unlock()
+		s.stopWorkerHost(rpcCtx, w)
+		s.releaseLease(rpcCtx, w)
 		s.mu.Lock()
 		w.fsmState = FSMStopped
+		w.upgradeFailed = false
+		w.failedUpgradeDigest = ""
 		s.mu.Unlock()
 		w.opMu.Unlock()
-		s.publishWorkerState(ctx, w, true)
+		s.publishWorkerState(rpcCtx, w, true)
 		resp = map[string]any{"ok": true, "action": "drain", "name": name, "fsm_state": FSMStopped}
 
 	case "dlq_replay":
@@ -1384,22 +1581,22 @@ func (s *ExtensionSupervisor) handleControlMessage(msg *nats.Msg) {
 			if v, ok := params["limit"].(float64); ok && int(v) > 0 {
 				lim = int(v)
 			}
-			r, err := host.ReplayDeadLetters(ctx, name, idFilter, lim)
+			r, err := host.ReplayDeadLetters(rpcCtx, name, idFilter, lim)
 			if err != nil {
 				resp = map[string]any{"ok": false, "error": secrets.ScrubText(err.Error())}
 			} else {
-				s.publishWorkerState(ctx, w, true)
+				s.publishWorkerState(rpcCtx, w, true)
 				resp = map[string]any{"ok": true, "action": "dlq_replay", "result": r}
 			}
 		}
 
 	case "dlq_purge":
-		n, err := s.extStore.ClearDeadLetters(ctx, name)
+		n, err := s.extStore.ClearDeadLetters(rpcCtx, name)
 		if err != nil {
 			resp = map[string]any{"ok": false, "error": secrets.ScrubText(err.Error())}
 		} else {
 			if exists {
-				s.publishWorkerState(ctx, w, true)
+				s.publishWorkerState(rpcCtx, w, true)
 			}
 			resp = map[string]any{"ok": true, "action": "dlq_purge", "name": name, "purged": n}
 		}

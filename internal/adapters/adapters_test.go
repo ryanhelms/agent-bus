@@ -57,14 +57,19 @@ func runAdapterRoomContract(t *testing.T, label string, makePair func() (Adapter
 		t.Fatalf("%s expected RoomCapable", label)
 	}
 
-	// Concurrent createRoom race -> exactly 1 creator
+	// Concurrent private createRoom race -> exactly 1 creator wins; loser receives room_conflict (no private metadata leak)
 	var wg sync.WaitGroup
 	createdFlags := make([]bool, 2)
+	conflictFlags := make([]bool, 2)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		r, err := ra.CreateRoom(ctx, CreateRoomInput{Name: "work-room", Private: true, Refs: []string{"https://example.test/1"}})
 		if err != nil {
+			if buserr.HasCode(err, "room_conflict") {
+				conflictFlags[0] = true
+				return
+			}
 			t.Errorf("%s create A: %v", label, err)
 			return
 		}
@@ -74,14 +79,18 @@ func runAdapterRoomContract(t *testing.T, label string, makePair func() (Adapter
 		defer wg.Done()
 		r, err := rb.CreateRoom(ctx, CreateRoomInput{Name: "work-room", Private: true, Refs: []string{"https://example.test/1"}})
 		if err != nil {
+			if buserr.HasCode(err, "room_conflict") {
+				conflictFlags[1] = true
+				return
+			}
 			t.Errorf("%s create B: %v", label, err)
 			return
 		}
 		createdFlags[1] = r.Created
 	}()
 	wg.Wait()
-	if createdFlags[0] == createdFlags[1] {
-		t.Fatalf("%s expected exactly 1 created=true in race, got %v", label, createdFlags)
+	if createdFlags[0] == createdFlags[1] || conflictFlags[0] == conflictFlags[1] || createdFlags[0] == conflictFlags[0] {
+		t.Fatalf("%s expected 1 created=true and 1 room_conflict in private race, got created=%v conflict=%v", label, createdFlags, conflictFlags)
 	}
 
 	// Non-member C cannot join or inspect private room membership directly

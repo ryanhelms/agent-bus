@@ -1149,6 +1149,43 @@ func (a *Authority) execProtocolBarrier(ctx context.Context) (string, int, strin
 	a.mu.RLock()
 	prev := a.lastProtoID
 	a.mu.RUnlock()
+
+	if reg := a.protoRT.Registry(); reg != nil {
+		staged, sErr := reg.Staged(ctx)
+		if sErr != nil {
+			return "", 0, "", sErr
+		}
+		if staged != nil && staged.Bundle != nil {
+			wc := strings.ToLower(strings.TrimSpace(staged.Bundle.WireCodec))
+			if wc != "" && wc != wire.CodecAuto && wc != wire.CodecJSONV1 && wc != wire.CodecProtobufV2 {
+				return "", 0, "", errors.New("protocol_unsupported", fmt.Sprintf("authority does not support staged wire_codec %q", staged.Bundle.WireCodec))
+			}
+			targetCodec := a.activePublishCodec(ctx).Name()
+			if wc == wire.CodecJSONV1 || wc == wire.CodecProtobufV2 {
+				targetCodec = wc
+			}
+			if staged.Sequence > 0 && prev != staged.Revision {
+				_, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
+					Body: &agentbusv2.BackboneEvent_ProtocolBarrier{
+						ProtocolBarrier: &agentbusv2.ProtocolBarrierEvent{
+							Previous: prev,
+							Ref: &agentbusv2.ProtocolRef{
+								Id:       staged.Bundle.ID,
+								Sequence: uint64(staged.Sequence),
+								Revision: staged.Revision,
+								Digest:   staged.Digest,
+							},
+						},
+					},
+				})
+				if err != nil {
+					return "", 0, "", err
+				}
+			}
+			return staged.Revision, staged.Sequence, targetCodec, nil
+		}
+	}
+
 	if head.Sequence > 0 && prev != head.Revision {
 		_, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
 			Body: &agentbusv2.BackboneEvent_ProtocolBarrier{
@@ -1297,7 +1334,7 @@ func (a *Authority) execSend(ctx context.Context, actor string, env envelope.Env
 		}
 	}
 	if a.protoRT != nil {
-		if _, err := a.protoRT.Accept(ctx, &env); err != nil {
+		if _, err := a.protoRT.Admit(ctx, &env); err != nil {
 			return adapters.SendReceipt{}, 0, "", err
 		}
 	}
@@ -1426,9 +1463,20 @@ func (a *Authority) execCreateRoom(ctx context.Context, actor, name, purpose str
 
 	a.mu.RLock()
 	ex := a.rooms[name]
+	var exRoom adapters.Room
+	var exPrivDeny bool
+	if ex != nil {
+		exRoom = ex.room
+		if ex.room.Private && ex.members[actor].Status != "member" && !a.isAdmin(actor) {
+			exPrivDeny = true
+		}
+	}
 	a.mu.RUnlock()
 	if ex != nil {
-		return adapters.CreateRoomResult{Room: ex.room, Created: false}, nil
+		if exPrivDeny {
+			return adapters.CreateRoomResult{}, errors.New("room_conflict", fmt.Sprintf("room %s already exists", name))
+		}
+		return adapters.CreateRoomResult{Room: exRoom, Created: false}, nil
 	}
 
 	var subPtr *string
@@ -1679,6 +1727,9 @@ func (a *Authority) execLeave(ctx context.Context, actor, name string) (adapters
 	rm := ent.room
 	a.mu.RUnlock()
 
+	if rm.Private && st != "member" {
+		return adapters.Room{}, errors.New("no_room", "no room "+name)
+	}
 	if st == "member" {
 		if _, err := a.publishTypedEvent(ctx, &agentbusv2.BackboneEvent{
 			Body: &agentbusv2.BackboneEvent_Members{

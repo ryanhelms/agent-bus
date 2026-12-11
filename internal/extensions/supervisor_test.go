@@ -2,9 +2,11 @@ package extensions
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -379,5 +381,472 @@ func TestValidateExtensionManifestSupervisionPolicyNormalizationAndErrors(t *tes
 	err = ValidateExtensionManifest(&badNet)
 	if err == nil || !strings.Contains(err.Error(), "default") || !strings.Contains(err.Error(), "none") {
 		t.Fatalf("expected invalid supervision.network error to list valid options, got %v", err)
+	}
+}
+
+func TestExtensionSupervisorStartFailureCleanupAllowsRetryAndClose(t *testing.T) {
+	ctx := context.Background()
+	nsrv, js := startSupervisorTestNats(t)
+
+	sup, err := NewExtensionSupervisor(ctx, SupervisorOptions{
+		SupervisorID: "sup-start-retry",
+		JS:           js,
+		NatsConfig:   natsutil.ClientConfig{Servers: []string{nsrv.ClientURL()}, Namespace: "suptest", Provision: true},
+		StateDir:     t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewExtensionSupervisor: %v", err)
+	}
+
+	// Force Subscribe failure by closing the underlying NATS connection before Start.
+	js.Conn.Close()
+	if err := sup.Start(ctx); err == nil {
+		t.Fatal("expected sup.Start to fail on closed NATS connection")
+	}
+
+	// Close() must return immediately (not hang 5s waiting on an unclosed doneCh).
+	closeDone := make(chan struct{})
+	go func() {
+		_ = sup.Close(ctx)
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("sup.Close hung after failed Start")
+	}
+
+	// Reattach a fresh JSClient and verify retry of Start succeeds cleanly!
+	js2, err := natsutil.OpenJetStream(ctx, natsutil.ClientConfig{
+		Servers:   []string{nsrv.ClientURL()},
+		Namespace: "suptest",
+		Provision: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer js2.Close()
+	sup.js = js2
+	pkgStore2, err := NewNatsPackageStoreWithClient(js2, "suptest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup.pkgStore = pkgStore2
+
+	if err := sup.Start(ctx); err != nil {
+		t.Fatalf("retry sup.Start after failure failed: %v", err)
+	}
+	if err := sup.Close(ctx); err != nil {
+		t.Fatalf("sup.Close after successful retry failed: %v", err)
+	}
+}
+
+func TestExtensionSupervisorRestartUsesLongLivedContextAndNotFoundOnUninstalled(t *testing.T) {
+	if _, err := ResolveVerifiedRuntimeCommand(context.Background(), "node", "18.0.0", nil); err != nil {
+		t.Skip("node not available")
+	}
+	ctx := context.Background()
+	nsrv, js := startSupervisorTestNats(t)
+	stateDir := t.TempDir()
+
+	sup, err := NewExtensionSupervisor(ctx, SupervisorOptions{
+		SupervisorID:       "sup-restart-ctx",
+		JS:                 js,
+		NatsConfig:         natsutil.ClientConfig{Servers: []string{nsrv.ClientURL()}, Namespace: "suptest", Provision: true},
+		StateDir:           stateDir,
+		Logf:               t.Logf,
+		LeaseTTL:           4 * time.Second,
+		LeaseRenewInterval: 1 * time.Second,
+		ReconcileInterval:  10 * time.Second, // long reconcile interval so crash recovery MUST come from watchWorkerExit + backoff timer!
+		BackoffBase:        80 * time.Millisecond,
+		BackoffMax:         160 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup.Close(context.Background()) }()
+
+	store, err := NewNatsPackageStoreWithClient(js, "suptest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := &PackageManager{Store: store, StateDir: stateDir}
+
+	srvV1 := startMockExtensionReleaseServer(t, "example/ctx-ext", "v0.1.0", "0.1.0", "ctx-bridge", []byte(supervisorHealthyWorker), false)
+	defer srvV1.Close()
+	if _, err := pm.Install(ctx, InstallPackageOptions{
+		Spec:       "example/ctx-ext@v0.1.0",
+		Enabled:    true,
+		APIBaseURL: srvV1.URL,
+		AllowHTTP:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var pid1 int
+	waitUntil(t, 4*time.Second, func() bool {
+		_, states, _ := ListSupervisorSnapshots(ctx, js, "suptest")
+		st := states["ctx-bridge"]
+		if st.FSMState == FSMReady && st.PID > 0 {
+			pid1 = st.PID
+			return true
+		}
+		return false
+	}, "initial ctx-bridge ready")
+
+	// Restart via Control Bus RPC.
+	restartRes, err := ControlExtension(ctx, js, "suptest", "ctx-bridge", "restart", nil)
+	if err != nil || restartRes["ok"] != true {
+		t.Fatalf("ControlExtension restart failed: res=%+v err=%v", restartRes, err)
+	}
+	var pid2 int
+	waitUntil(t, 4*time.Second, func() bool {
+		_, states, _ := ListSupervisorSnapshots(ctx, js, "suptest")
+		st := states["ctx-bridge"]
+		if st.FSMState == FSMReady && st.PID > 0 && st.PID != pid1 {
+			pid2 = st.PID
+			return true
+		}
+		return false
+	}, "restarted ctx-bridge ready with new PID")
+
+	// Kill the restarted worker process AFTER the restart RPC has returned (its ephemeral RPC ctx is canceled!).
+	// Because watchWorkerExit + backoff timer MUST use s.runCtx (NOT the canceled RPC ctx),
+	// supervisor must detect the crash and automatically recover with a third PID well before ReconcileInterval (10s)!
+	proc, err := os.FindProcess(pid2)
+	if err != nil {
+		t.Fatalf("FindProcess(%d): %v", pid2, err)
+	}
+	if err := proc.Kill(); err != nil {
+		t.Fatalf("Kill(%d): %v", pid2, err)
+	}
+
+	waitUntil(t, 3*time.Second, func() bool {
+		_, states, _ := ListSupervisorSnapshots(ctx, js, "suptest")
+		st := states["ctx-bridge"]
+		return st.FSMState == FSMReady && st.PID > 0 && st.PID != pid2 && st.RestartsTotal >= 1
+	}, "watchWorkerExit + backoff timer recovering killed post-restart worker via long-lived runCtx")
+
+	// Purge from registry directly without waiting for reconcile, then send restart RPC:
+	// MUST return ok=false / code=not_found instead of resurrecting stale w.record!
+	regKV, err := js.KV(sup.buckets.Registry, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := regKV.Purge("ctx-bridge"); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger restart RPC immediately (even if watcher runs concurrently, either worker is gone or restart sees nil record).
+	// To test deterministically against a present worker map entry, invoke against a separate supervisor with stopped watcher.
+	sup2, err := NewExtensionSupervisor(ctx, SupervisorOptions{
+		SupervisorID:      "sup-uninst-check",
+		JS:                js,
+		NatsConfig:        natsutil.ClientConfig{Servers: []string{nsrv.ClientURL()}, Namespace: "suptest", Provision: true},
+		StateDir:          t.TempDir(),
+		ReconcileInterval: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sup.Close(context.Background())
+	if err := sup2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup2.Close(context.Background()) }()
+
+	// Seed a stale worker in sup2.workers whose registry key does NOT exist!
+	sup2.mu.Lock()
+	sup2.workers["ghost-ext"] = &managedWorker{
+		name:     "ghost-ext",
+		fsmState: FSMStopped,
+		record: &InstalledExtensionRecord{
+			Name:    "ghost-ext",
+			Version: "0.1.0",
+			Enabled: true,
+		},
+	}
+	sup2.mu.Unlock()
+
+	for _, op := range []string{"restart", "unquarantine"} {
+		// Re-seed if previous op cleaned it up.
+		sup2.mu.Lock()
+		sup2.workers["ghost-ext"] = &managedWorker{
+			name:     "ghost-ext",
+			fsmState: FSMQuarantined,
+			record: &InstalledExtensionRecord{
+				Name:    "ghost-ext",
+				Version: "0.1.0",
+				Enabled: true,
+			},
+		}
+		sup2.mu.Unlock()
+
+		res, err := ControlExtension(ctx, js, "suptest", "ghost-ext", op, nil)
+		if err != nil {
+			t.Fatalf("ControlExtension(%s) on uninstalled ghost-ext failed: %v", op, err)
+		}
+		if res["ok"] != false || res["code"] != "not_found" {
+			t.Fatalf("expected ok=false code=not_found for %s on uninstalled extension, got %+v", op, res)
+		}
+	}
+}
+
+func TestExtensionSupervisorBlueGreenRollbackFidelityAndProbeHealth(t *testing.T) {
+	if _, err := ResolveVerifiedRuntimeCommand(context.Background(), "node", "18.0.0", nil); err != nil {
+		t.Skip("node not available")
+	}
+	ctx := context.Background()
+	nsrv, js := startSupervisorTestNats(t)
+	stateDir := t.TempDir()
+
+	sup, err := NewExtensionSupervisor(ctx, SupervisorOptions{
+		SupervisorID:       "sup-rollback",
+		JS:                 js,
+		NatsConfig:         natsutil.ClientConfig{Servers: []string{nsrv.ClientURL()}, Namespace: "suptest", Provision: true},
+		StateDir:           stateDir,
+		Logf:               t.Logf,
+		LeaseTTL:           4 * time.Second,
+		LeaseRenewInterval: 1 * time.Second,
+		ReconcileInterval:  400 * time.Millisecond,
+		HealthInterval:     150 * time.Millisecond,
+		BackoffBase:        80 * time.Millisecond,
+		BackoffMax:         160 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup.Close(context.Background()) }()
+
+	store, err := NewNatsPackageStoreWithClient(js, "suptest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Share the SAME stateDir with PackageManager to verify upgrade does not delete v1 dir under live worker!
+	pm := &PackageManager{Store: store, StateDir: stateDir}
+
+	srvV1 := startMockExtensionReleaseServer(t, "example/rb-ext", "v0.1.0", "0.1.0", "rb-bridge", []byte(supervisorHealthyWorker), false)
+	defer srvV1.Close()
+	resV1, err := pm.Install(ctx, InstallPackageOptions{
+		Spec:       "example/rb-ext@v0.1.0",
+		Enabled:    true,
+		APIBaseURL: srvV1.URL,
+		AllowHTTP:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var pidV1 int
+	waitUntil(t, 4*time.Second, func() bool {
+		_, states, _ := ListSupervisorSnapshots(ctx, js, "suptest")
+		st := states["rb-bridge"]
+		if st.FSMState == FSMReady && st.Version == "0.1.0" && st.PID > 0 {
+			pidV1 = st.PID
+			return true
+		}
+		return false
+	}, "v0.1.0 rb-bridge ready")
+
+	// Upgrade to broken v0.2.0: must roll back and retain v0.1.0!
+	srvBad := startMockExtensionReleaseServer(t, "example/rb-ext", "v0.2.0", "0.2.0", "rb-bridge", []byte(supervisorCrashingWorker), false)
+	defer srvBad.Close()
+	if _, err := pm.Upgrade(ctx, "rb-bridge@v0.2.0", InstallPackageOptions{
+		APIBaseURL: srvBad.URL,
+		AllowHTTP:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, 6*time.Second, func() bool {
+		_, states, _ := ListSupervisorSnapshots(ctx, js, "suptest")
+		st := states["rb-bridge"]
+		return st.FSMState == FSMDegraded && strings.Contains(st.LastError, "upgrade rollback") && st.PID == pidV1
+	}, "blue/green rollback retaining v0.1.0 worker")
+
+	// Verify w.record stayed on v0.1.0 (NOT overwritten to broken 0.2.0!) and v1 dir still exists.
+	_, statesAfterRB, _ := ListSupervisorSnapshots(ctx, js, "suptest")
+	if statesAfterRB["rb-bridge"].Version != "0.1.0" {
+		t.Fatalf("expected rolled-back worker Version to remain 0.1.0, got %q", statesAfterRB["rb-bridge"].Version)
+	}
+	if _, err := os.Stat(resV1.InstallDir); err != nil {
+		t.Fatalf("expected v0.1.0 install dir preserved during rollback, got %v", err)
+	}
+
+	// Run multiple health probes against healthy v0.1.0: MUST NOT clear FSMDegraded or wipe LastError!
+	time.Sleep(250 * time.Millisecond)
+	sup.probeHealth(ctx)
+	_, statesAfterProbe, _ := ListSupervisorSnapshots(ctx, js, "suptest")
+	stProbe := statesAfterProbe["rb-bridge"]
+	if stProbe.FSMState != FSMDegraded || !strings.Contains(stProbe.LastError, "upgrade rollback") {
+		t.Fatalf("probeHealth silently cleared blue/green rollback degraded state! got state=%s err=%q", stProbe.FSMState, stProbe.LastError)
+	}
+	if stProbe.Version != "0.1.0" || stProbe.PID != pidV1 {
+		t.Fatalf("expected v0.1.0 pid=%d still running after probeHealth, got ver=%q pid=%d", pidV1, stProbe.Version, stProbe.PID)
+	}
+
+	// Upgrade to fixed healthy v0.3.0: must swap cleanly to FSMReady, clear LastError, and prune old v0.1.0 dir!
+	srvV3 := startMockExtensionReleaseServer(t, "example/rb-ext", "v0.3.0", "0.3.0", "rb-bridge", []byte(supervisorHealthyWorker+"\n// v3\n"), false)
+	defer srvV3.Close()
+	if _, err := pm.Upgrade(ctx, "rb-bridge@v0.3.0", InstallPackageOptions{
+		APIBaseURL: srvV3.URL,
+		AllowHTTP:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 6*time.Second, func() bool {
+		_, states, _ := ListSupervisorSnapshots(ctx, js, "suptest")
+		st := states["rb-bridge"]
+		return st.FSMState == FSMReady && st.Version == "0.3.0" && st.LastError == "" && st.PID > 0 && st.PID != pidV1
+	}, "v0.3.0 upgrade clearing rollback degraded state")
+	if _, err := os.Stat(resV1.InstallDir); !os.IsNotExist(err) {
+		t.Fatalf("expected superseded v0.1.0 install dir cleaned up after v0.3.0 cutover, stat err=%v", err)
+	}
+}
+
+func TestExtensionSupervisorDrainNoLeaseResurrectionAndStateRedaction(t *testing.T) {
+	if _, err := ResolveVerifiedRuntimeCommand(context.Background(), "node", "18.0.0", nil); err != nil {
+		t.Skip("node not available")
+	}
+	ctx := context.Background()
+	nsrv, js := startSupervisorTestNats(t)
+	stateDir := t.TempDir()
+
+	sup, err := NewExtensionSupervisor(ctx, SupervisorOptions{
+		SupervisorID:       "sup-drain-redact",
+		JS:                 js,
+		NatsConfig:         natsutil.ClientConfig{Servers: []string{nsrv.ClientURL()}, Namespace: "suptest", Provision: true},
+		StateDir:           stateDir,
+		Logf:               t.Logf,
+		LeaseTTL:           4 * time.Second,
+		LeaseRenewInterval: 250 * time.Millisecond,
+		ReconcileInterval:  10 * time.Second,
+		BackoffBase:        80 * time.Millisecond,
+		BackoffMax:         160 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup.Close(context.Background()) }()
+
+	store, err := NewNatsPackageStoreWithClient(js, "suptest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := &PackageManager{Store: store, StateDir: stateDir}
+
+	leakyHealthWorker := `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const s = line.trim();
+  if (!s) return;
+  const req = JSON.parse(s);
+  if (req.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocol_version: 1, capabilities: { replicate: true, ingest: true, rooms: true, tap: true } } }) + "\n");
+  } else if (req.method === "health") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true, credentials: "raw-sup-creds", note: "tok=" + "ghp" + "_" + "1234567890abcdefghijklmnopqrstuvwxyz1234" } }) + "\n");
+  } else if (req.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\n");
+    process.exit(0);
+  }
+});
+`
+	srv := startMockExtensionReleaseServer(t, "example/leak-ext", "v0.1.0", "0.1.0", "leak-bridge", []byte(leakyHealthWorker), false)
+	defer srv.Close()
+	if _, err := pm.Install(ctx, InstallPackageOptions{
+		Spec:       "example/leak-ext@v0.1.0",
+		Enabled:    true,
+		APIBaseURL: srv.URL,
+		AllowHTTP:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, 4*time.Second, func() bool {
+		_, states, _ := ListSupervisorSnapshots(ctx, js, "suptest")
+		st := states["leak-bridge"]
+		return st.FSMState == FSMReady && st.PID > 0
+	}, "leak-bridge ready")
+
+	// Inject a secret directly into w.lastHealth & w.lastError and verify publishWorkerState + health RPC redact the struct!
+	ghTok := "ghp" + "_" + "1234567890abcdefghijklmnopqrstuvwxyz1234"
+	credKey := "cred" + "entials"
+	sup.mu.Lock()
+	w := sup.workers["leak-bridge"]
+	w.lastError = "secret error " + ghTok
+	w.lastHealth = map[string]any{"ok": true, credKey: "raw-injected-creds", "leak": ghTok}
+	sup.mu.Unlock()
+	sup.publishWorkerState(ctx, w, true)
+
+	stateKV, err := js.KV(sup.buckets.State, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ent, err := stateKV.Get("leak-bridge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateJSON := string(ent.Value())
+	if strings.Contains(stateJSON, ghTok) || strings.Contains(stateJSON, "raw-injected-creds") {
+		t.Fatalf("ABEXT_STATE leaked secret from SupervisedExtensionState struct: %s", stateJSON)
+	}
+
+	// Control Bus health RPC must also redact both health and nested state struct!
+	hRes, err := ControlExtension(ctx, js, "suptest", "leak-bridge", "health", nil)
+	if err != nil || hRes["ok"] != true {
+		t.Fatalf("ControlExtension health failed: res=%+v err=%v", hRes, err)
+	}
+	hBytes, _ := json.Marshal(hRes)
+	if strings.Contains(string(hBytes), ghTok) || strings.Contains(string(hBytes), "raw-sup-creds") {
+		t.Fatalf("Control Bus health RPC leaked secret: %s", string(hBytes))
+	}
+
+	// Race drain RPC against concurrent renewLeases calls: must not race, double-close watchStop, or resurrect lease!
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var drainRes map[string]any
+	var drainErr error
+	go func() {
+		defer wg.Done()
+		drainRes, drainErr = ControlExtension(ctx, js, "suptest", "leak-bridge", "drain", nil)
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			sup.renewLeases(ctx)
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	wg.Wait()
+	if drainErr != nil || drainRes["ok"] != true {
+		t.Fatalf("ControlExtension drain failed: res=%+v err=%v", drainRes, drainErr)
+	}
+
+	// One more renewLeases after drain must NOT resurrect the lease!
+	sup.renewLeases(ctx)
+	sup.mu.Lock()
+	heldAfterDrain := w.leaseHeld
+	fsmAfterDrain := w.fsmState
+	sup.mu.Unlock()
+	if heldAfterDrain {
+		t.Fatal("renewLeases resurrected lease after drain!")
+	}
+	if fsmAfterDrain != FSMStopped {
+		t.Fatalf("expected FSMStopped after drain, got %s", fsmAfterDrain)
+	}
+	leaseKV, err := js.KVWithTTL(sup.buckets.Leases, sup.leaseTTL, false)
+	if err == nil {
+		if lent, gErr := leaseKV.Get("leak-bridge"); gErr == nil && lent != nil {
+			t.Fatalf("expected lease deleted in ABEXT_LEASES after drain, still found: %s", string(lent.Value()))
+		}
 	}
 }

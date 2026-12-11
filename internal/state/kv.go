@@ -614,6 +614,13 @@ func (k *KVState) MergeRoom(ctx context.Context, name string, patch map[string]a
 	return m, nil
 }
 
+func (k *KVState) DeleteRoom(ctx context.Context, name string) error {
+	if err := validateSafeSegment("room name", name, RoomKeyRe); err != nil {
+		return err
+	}
+	return k.rows.Delete(ctx, "rooms."+name)
+}
+
 func (k *KVState) ListRooms(ctx context.Context, stateFilter ...string) ([]map[string]any, error) {
 	keys, err := k.rows.List(ctx, "rooms.")
 	if err != nil {

@@ -11,12 +11,17 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
-	minSecretLen = 8
-	maxKnown     = 2048
+	minSecretLen     = 8
+	maxKnown         = 2048
+	maxRedactDepth   = 64
+	redactedSentinel = "[redacted]"
 )
+
+var timeType = reflect.TypeOf(time.Time{})
 
 // Rule defines one named secret detection pattern.
 type Rule struct {
@@ -73,6 +78,45 @@ var SecretFields = func() map[string]bool {
 	}
 	return m
 }()
+
+var secretFieldsLower = func() map[string]bool {
+	m := make(map[string]bool, len(SecretFields))
+	for k := range SecretFields {
+		m[strings.ToLower(k)] = true
+	}
+	return m
+}()
+
+func isStructOrPtrToStruct(t reflect.Type) bool {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t != nil && t.Kind() == reflect.Struct
+}
+
+func isSecretStructField(sf reflect.StructField) bool {
+	matched := ""
+	if tag := sf.Tag.Get("json"); tag != "" {
+		tagName := strings.Split(tag, ",")[0]
+		if tagName != "" && tagName != "-" {
+			if SecretFields[tagName] || secretFieldsLower[strings.ToLower(tagName)] {
+				matched = strings.ToLower(tagName)
+			}
+		}
+	}
+	if matched == "" && (SecretFields[sf.Name] || secretFieldsLower[strings.ToLower(sf.Name)]) {
+		matched = strings.ToLower(sf.Name)
+	}
+	if matched == "" {
+		return false
+	}
+	// Structured protocol bundle fields (e.g. *protocol.Bundle) carry public governance rules
+	// rather than opaque enrollment secret blobs — traverse and scrub them recursively instead of zeroing.
+	if matched == "bundle" && isStructOrPtrToStruct(sf.Type) {
+		return false
+	}
+	return true
+}
 
 // FieldHit records a field name and matching rule.
 type FieldHit struct {
@@ -291,12 +335,15 @@ func (r *Registry) ScrubText(text string, extra ...string) string {
 // RedactDeep returns a deep copy of value with SecretFields blanked and all strings scrubbed.
 func (r *Registry) RedactDeep(value any) any {
 	seen := make(map[uintptr]bool)
-	return r.redactValue(value, seen)
+	return r.redactValue(value, seen, 0)
 }
 
-func (r *Registry) redactValue(value any, seen map[uintptr]bool) any {
+func (r *Registry) redactValue(value any, seen map[uintptr]bool, depth int) any {
 	if value == nil {
 		return nil
+	}
+	if depth > maxRedactDepth {
+		return redactedSentinel
 	}
 	switch x := value.(type) {
 	case string:
@@ -319,7 +366,7 @@ func (r *Registry) redactValue(value any, seen map[uintptr]bool) any {
 		}
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = r.redactValue(item, seen)
+			out[i] = r.redactValue(item, seen, depth+1)
 		}
 		return out
 	case map[string]any:
@@ -335,9 +382,9 @@ func (r *Registry) redactValue(value any, seen map[uintptr]bool) any {
 		out := make(map[string]any, len(x))
 		for k, v := range x {
 			if SecretFields[k] {
-				out[k] = "[redacted]"
+				out[k] = redactedSentinel
 			} else {
-				out[k] = r.redactValue(v, seen)
+				out[k] = r.redactValue(v, seen, depth+1)
 			}
 		}
 		return out
@@ -345,7 +392,7 @@ func (r *Registry) redactValue(value any, seen map[uintptr]bool) any {
 		out := make(map[string]any, len(x))
 		for k, v := range x {
 			if SecretFields[k] {
-				out[k] = "[redacted]"
+				out[k] = redactedSentinel
 			} else {
 				out[k] = r.ScrubText(v)
 			}
@@ -353,6 +400,25 @@ func (r *Registry) redactValue(value any, seen map[uintptr]bool) any {
 		return out
 	default:
 		rv := reflect.ValueOf(value)
+		if rv.Kind() == reflect.Struct {
+			return r.redactTypedValue(rv, seen, depth).Interface()
+		}
+		if rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				return nil
+			}
+			t := rv.Type()
+			for t.Kind() == reflect.Pointer {
+				t = t.Elem()
+			}
+			if t.Kind() == reflect.Struct {
+				ptr := rv.Pointer()
+				if ptr != 0 && seen[ptr] {
+					return "[circular]"
+				}
+				return r.redactTypedValue(rv, seen, depth).Interface()
+			}
+		}
 		for rv.Kind() == reflect.Pointer {
 			if rv.IsNil() {
 				return nil
@@ -365,27 +431,200 @@ func (r *Registry) redactValue(value any, seen map[uintptr]bool) any {
 			defer delete(seen, ptr)
 			rv = rv.Elem()
 		}
+		if rv.Kind() == reflect.String {
+			return reflect.ValueOf(r.ScrubText(rv.String())).Convert(rv.Type()).Interface()
+		}
+		if rv.Kind() == reflect.Struct {
+			return r.redactTypedValue(rv, seen, depth).Interface()
+		}
 		if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+			ptr := rv.Pointer()
+			if ptr != 0 {
+				if seen[ptr] {
+					return "[circular]"
+				}
+				seen[ptr] = true
+				defer delete(seen, ptr)
+			}
 			out := make(map[string]any, rv.Len())
 			iter := rv.MapRange()
 			for iter.Next() {
 				k := iter.Key().String()
 				if SecretFields[k] {
-					out[k] = "[redacted]"
+					out[k] = redactedSentinel
 				} else {
-					out[k] = r.redactValue(iter.Value().Interface(), seen)
+					out[k] = r.redactValue(iter.Value().Interface(), seen, depth+1)
 				}
 			}
 			return out
 		}
 		if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+			if rv.Kind() == reflect.Slice {
+				ptr := rv.Pointer()
+				if ptr != 0 && rv.Len() > 0 {
+					if seen[ptr] {
+						return "[circular]"
+					}
+					seen[ptr] = true
+					defer delete(seen, ptr)
+				}
+			}
 			out := make([]any, rv.Len())
 			for i := 0; i < rv.Len(); i++ {
-				out[i] = r.redactValue(rv.Index(i).Interface(), seen)
+				out[i] = r.redactValue(rv.Index(i).Interface(), seen, depth+1)
 			}
 			return out
 		}
 		return value
+	}
+}
+
+func redactSecretTypedField(fv reflect.Value, forceString bool) reflect.Value {
+	ft := fv.Type()
+	switch ft.Kind() {
+	case reflect.String:
+		if forceString || fv.Len() > 0 {
+			return reflect.ValueOf(redactedSentinel).Convert(ft)
+		}
+		return fv
+	case reflect.Interface:
+		if ft.NumMethod() == 0 && (forceString || !fv.IsNil()) {
+			return reflect.ValueOf(redactedSentinel)
+		}
+		return reflect.Zero(ft)
+	case reflect.Pointer:
+		if !fv.IsNil() && ft.Elem().Kind() == reflect.String && (forceString || fv.Elem().Len() > 0) {
+			p := reflect.New(ft.Elem())
+			p.Elem().Set(reflect.ValueOf(redactedSentinel).Convert(ft.Elem()))
+			return p
+		}
+		return reflect.Zero(ft)
+	default:
+		return reflect.Zero(ft)
+	}
+}
+
+func (r *Registry) redactTypedValue(rv reflect.Value, seen map[uintptr]bool, depth int) reflect.Value {
+	if !rv.IsValid() {
+		return rv
+	}
+	if depth > maxRedactDepth {
+		return reflect.Zero(rv.Type())
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		return reflect.ValueOf(r.ScrubText(rv.String())).Convert(rv.Type())
+	case reflect.Interface:
+		if rv.IsNil() {
+			return rv
+		}
+		if rv.Type().NumMethod() == 0 {
+			redacted := r.redactValue(rv.Elem().Interface(), seen, depth+1)
+			if redacted == nil {
+				return reflect.Zero(rv.Type())
+			}
+			return reflect.ValueOf(redacted)
+		}
+		elem := r.redactTypedValue(rv.Elem(), seen, depth+1)
+		if elem.IsValid() && elem.Type().AssignableTo(rv.Type()) {
+			return elem
+		}
+		return rv
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return rv
+		}
+		ptr := rv.Pointer()
+		if ptr != 0 {
+			if seen[ptr] {
+				return reflect.Zero(rv.Type())
+			}
+			seen[ptr] = true
+			defer delete(seen, ptr)
+		}
+		elem := r.redactTypedValue(rv.Elem(), seen, depth+1)
+		out := reflect.New(rv.Type().Elem())
+		out.Elem().Set(elem)
+		return out
+	case reflect.Struct:
+		if rv.Type() == timeType {
+			return rv
+		}
+		out := reflect.New(rv.Type()).Elem()
+		out.Set(rv)
+		t := rv.Type()
+		for i := 0; i < rv.NumField(); i++ {
+			sf := t.Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			dst := out.Field(i)
+			if !dst.CanSet() {
+				continue
+			}
+			fv := rv.Field(i)
+			if isSecretStructField(sf) {
+				dst.Set(redactSecretTypedField(fv, false))
+			} else {
+				dst.Set(r.redactTypedValue(fv, seen, depth+1))
+			}
+		}
+		return out
+	case reflect.Slice:
+		if rv.IsNil() {
+			return rv
+		}
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			reflect.Copy(out, rv)
+			return out
+		}
+		ptr := rv.Pointer()
+		if ptr != 0 && rv.Len() > 0 {
+			if seen[ptr] {
+				return reflect.Zero(rv.Type())
+			}
+			seen[ptr] = true
+			defer delete(seen, ptr)
+		}
+		out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out.Index(i).Set(r.redactTypedValue(rv.Index(i), seen, depth+1))
+		}
+		return out
+	case reflect.Array:
+		out := reflect.New(rv.Type()).Elem()
+		for i := 0; i < rv.Len(); i++ {
+			out.Index(i).Set(r.redactTypedValue(rv.Index(i), seen, depth+1))
+		}
+		return out
+	case reflect.Map:
+		if rv.IsNil() {
+			return rv
+		}
+		ptr := rv.Pointer()
+		if ptr != 0 {
+			if seen[ptr] {
+				return reflect.Zero(rv.Type())
+			}
+			seen[ptr] = true
+			defer delete(seen, ptr)
+		}
+		out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		keyIsString := rv.Type().Key().Kind() == reflect.String
+		iter := rv.MapRange()
+		for iter.Next() {
+			k := iter.Key()
+			v := iter.Value()
+			if keyIsString && SecretFields[k.String()] {
+				out.SetMapIndex(k, redactSecretTypedField(v, true))
+			} else {
+				out.SetMapIndex(k, r.redactTypedValue(v, seen, depth+1))
+			}
+		}
+		return out
+	default:
+		return rv
 	}
 }
 

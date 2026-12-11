@@ -1811,11 +1811,14 @@ func (c *Context) ArchiveSubject(ctx context.Context, subject string) ([]map[str
 func (c *Context) SyncRooms(ctx context.Context, singleRoom string) (map[string]any, error) {
 	var merged []string
 	var errs []map[string]any
+	seenVisible := map[string]bool{}
+	anyCapable := false
 	for _, ad := range c.Adapters {
 		rc, ok := ad.(adapters.RoomCapable)
 		if !ok {
 			continue
 		}
+		anyCapable = true
 		var list []adapters.Room
 		if singleRoom != "" {
 			r, err := rc.VisibleRoom(ctx, singleRoom)
@@ -1835,6 +1838,7 @@ func (c *Context) SyncRooms(ctx context.Context, singleRoom string) (map[string]
 			list = l
 		}
 		for _, r := range list {
+			seenVisible[r.Name] = true
 			raw := map[string]any{
 				"name":       r.Name,
 				"purpose":    r.Purpose,
@@ -1847,6 +1851,19 @@ func (c *Context) SyncRooms(ctx context.Context, singleRoom string) (map[string]
 			}
 			if err := c.State.PutRoom(ctx, raw); err == nil && !slices.Contains(merged, r.Name) {
 				merged = append(merged, r.Name)
+			}
+		}
+	}
+	if anyCapable && len(errs) == 0 && c.State != nil {
+		if singleRoom != "" {
+			if !seenVisible[singleRoom] {
+				_ = c.State.DeleteRoom(ctx, singleRoom)
+			}
+		} else if cached, err := c.State.ListRooms(ctx); err == nil {
+			for _, cr := range cached {
+				if name, _ := cr["name"].(string); name != "" && !seenVisible[name] {
+					_ = c.State.DeleteRoom(ctx, name)
+				}
 			}
 		}
 	}

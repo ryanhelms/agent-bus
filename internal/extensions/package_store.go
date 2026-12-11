@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -36,13 +37,22 @@ type PackageStore interface {
 	Close() error
 }
 
+// casRecordStore is optionally implemented by PackageStore backends supporting
+// compare-and-swap / serialized atomic read-modify-write mutations.
+type casRecordStore interface {
+	MutateRecord(ctx context.Context, name string, mutate func(*InstalledExtensionRecord) error) (*InstalledExtensionRecord, error)
+}
+
+const maxRecordCASAttempts = 8
+
 // NatsPackageStore stores installed extension manifests in JetStream KV (`ABEXT_REGISTRY_<ns>`)
 // and verified release tarballs in JetStream Object Store (`ABEXT_BLOBS_<ns>`).
 type NatsPackageStore struct {
-	js             *natsutil.JSClient
-	ownsClient     bool
-	registryBucket string
-	blobsBucket    string
+	js                  *natsutil.JSClient
+	ownsClient          bool
+	registryBucket      string
+	blobsBucket         string
+	testBeforeCASUpdate func()
 }
 
 // NewNatsPackageStore connects to NATS JetStream and configures the extension package buckets.
@@ -97,11 +107,19 @@ func isNatsBucketNotFound(err error) bool {
 		strings.Contains(strings.ToLower(err.Error()), "stream not found")
 }
 
-func (s *NatsPackageStore) PutPackage(_ context.Context, rec *InstalledExtensionRecord, tarGz []byte) error {
-	if rec == nil {
-		return buserr.New("bad_package", "record is nil")
+func isNatsCASConflict(err error) bool {
+	if err == nil {
+		return false
 	}
-	if err := ValidateExtensionManifest(&rec.Manifest); err != nil {
+	msg := strings.ToLower(err.Error())
+	return stderrors.Is(err, nats.ErrKeyExists) ||
+		strings.Contains(msg, "wrong last sequence") ||
+		strings.Contains(msg, "key exists") ||
+		strings.Contains(msg, "10071")
+}
+
+func (s *NatsPackageStore) PutPackage(_ context.Context, rec *InstalledExtensionRecord, tarGz []byte) error {
+	if err := validateInstalledRecord(rec); err != nil {
 		return err
 	}
 	if err := verifyBytesSHA256(tarGz, rec.TarballSHA256, rec.BlobKey); err != nil {
@@ -151,6 +169,12 @@ func (s *NatsPackageStore) GetRecord(_ context.Context, name string) (*Installed
 	if err := json.Unmarshal(ent.Value(), &rec); err != nil {
 		return nil, buserr.Wrap("bad_package", "decode extension record", err)
 	}
+	if err := validateInstalledRecord(&rec); err != nil {
+		return nil, err
+	}
+	if rec.Name != name {
+		return nil, buserr.New("bad_package", fmt.Sprintf("extension record name %q does not match registry key %q", rec.Name, name))
+	}
 	return &rec, nil
 }
 
@@ -172,6 +196,9 @@ func (s *NatsPackageStore) ListRecords(ctx context.Context) ([]*InstalledExtensi
 	sort.Strings(keys)
 	out := make([]*InstalledExtensionRecord, 0, len(keys))
 	for _, k := range keys {
+		if !extPackageNameRe.MatchString(k) {
+			continue
+		}
 		ent, gErr := kv.Get(k)
 		if gErr != nil {
 			if stderrors.Is(gErr, nats.ErrKeyNotFound) {
@@ -180,7 +207,7 @@ func (s *NatsPackageStore) ListRecords(ctx context.Context) ([]*InstalledExtensi
 			return nil, buserr.Wrap("network", "read extension record "+k, gErr)
 		}
 		var rec InstalledExtensionRecord
-		if uErr := json.Unmarshal(ent.Value(), &rec); uErr == nil && rec.Name != "" {
+		if uErr := json.Unmarshal(ent.Value(), &rec); uErr == nil && rec.Name == k && validateInstalledRecord(&rec) == nil {
 			out = append(out, &rec)
 		}
 	}
@@ -188,6 +215,9 @@ func (s *NatsPackageStore) ListRecords(ctx context.Context) ([]*InstalledExtensi
 }
 
 func (s *NatsPackageStore) GetBlob(_ context.Context, blobKey string) ([]byte, error) {
+	if err := validateBlobKey(blobKey); err != nil {
+		return nil, err
+	}
 	obj, err := s.js.ObjectStore(s.blobsBucket, false)
 	if err != nil {
 		return nil, err
@@ -205,6 +235,9 @@ func (s *NatsPackageStore) GetBlob(_ context.Context, blobKey string) ([]byte, e
 func (s *NatsPackageStore) DeleteBlob(_ context.Context, blobKey string) error {
 	if strings.TrimSpace(blobKey) == "" {
 		return nil
+	}
+	if err := validateBlobKey(blobKey); err != nil {
+		return err
 	}
 	obj, err := s.js.ObjectStore(s.blobsBucket, false)
 	if err != nil {
@@ -234,31 +267,90 @@ func (s *NatsPackageStore) DeletePackage(ctx context.Context, name string) error
 	if err := kv.Purge(name); err != nil && !stderrors.Is(err, nats.ErrKeyNotFound) {
 		return buserr.Wrap("network", "delete extension record", err)
 	}
-	if rec.BlobKey != "" {
-		if obj, oErr := s.js.ObjectStore(s.blobsBucket, false); oErr == nil {
+	if obj, oErr := s.js.ObjectStore(s.blobsBucket, false); oErr == nil {
+		if rec.BlobKey != "" {
 			_ = obj.Delete(rec.BlobKey)
+		}
+		if rec.PreviousBlobKey != "" && rec.PreviousBlobKey != rec.BlobKey {
+			_ = obj.Delete(rec.PreviousBlobKey)
 		}
 	}
 	return nil
 }
 
-func (s *NatsPackageStore) SetEnabled(ctx context.Context, name string, enabled bool) (*InstalledExtensionRecord, error) {
-	rec, err := s.GetRecord(ctx, name)
+// MutateRecord atomically modifies an installed extension record using JetStream KV CAS
+// (`kv.Update` with the observed entry revision) and bounded conflict retries.
+func (s *NatsPackageStore) MutateRecord(ctx context.Context, name string, mutate func(*InstalledExtensionRecord) error) (*InstalledExtensionRecord, error) {
+	if !extPackageNameRe.MatchString(name) {
+		return nil, buserr.New("not_found", "unknown installed extension "+name)
+	}
+	kv, err := s.js.KV(s.registryBucket, false)
 	if err != nil {
+		if isNatsBucketNotFound(err) {
+			return nil, buserr.New("not_found", "extension "+name+" is not installed")
+		}
 		return nil, err
 	}
-	if rec == nil {
-		return nil, buserr.New("not_found", "extension "+name+" is not installed")
+	var lastConflict error
+	for attempt := 0; attempt < maxRecordCASAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, buserr.Wrap("aborted", "mutate extension record canceled", err)
+		}
+		ent, err := kv.Get(name)
+		if err != nil {
+			if stderrors.Is(err, nats.ErrKeyNotFound) {
+				return nil, buserr.New("not_found", "extension "+name+" is not installed")
+			}
+			return nil, buserr.Wrap("network", "read extension record", err)
+		}
+		var rec InstalledExtensionRecord
+		if err := json.Unmarshal(ent.Value(), &rec); err != nil {
+			return nil, buserr.Wrap("bad_package", "decode extension record", err)
+		}
+		if err := validateInstalledRecord(&rec); err != nil {
+			return nil, err
+		}
+		if rec.Name != name {
+			return nil, buserr.New("bad_package", fmt.Sprintf("extension record name %q does not match registry key %q", rec.Name, name))
+		}
+		if err := mutate(&rec); err != nil {
+			return nil, err
+		}
+		if err := validateInstalledRecord(&rec); err != nil {
+			return nil, err
+		}
+		if rec.Name != name {
+			return nil, buserr.New("bad_package", fmt.Sprintf("extension record name %q cannot be renamed from %q", rec.Name, name))
+		}
+		rec.UpdatedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+		raw, err := json.Marshal(&rec)
+		if err != nil {
+			return nil, err
+		}
+		if hook := s.testBeforeCASUpdate; hook != nil {
+			hook()
+		}
+		if _, err := kv.Update(name, raw, ent.Revision()); err != nil {
+			if isNatsCASConflict(err) {
+				lastConflict = err
+				continue
+			}
+			return nil, buserr.Wrap("network", "update extension record", err)
+		}
+		return &rec, nil
 	}
-	rec.Enabled = enabled
-	return s.UpdateRecord(ctx, rec)
+	return nil, buserr.Wrap("conflict", "concurrent modification updating extension record "+name, lastConflict)
+}
+
+func (s *NatsPackageStore) SetEnabled(ctx context.Context, name string, enabled bool) (*InstalledExtensionRecord, error) {
+	return s.MutateRecord(ctx, name, func(rec *InstalledExtensionRecord) error {
+		rec.Enabled = enabled
+		return nil
+	})
 }
 
 func (s *NatsPackageStore) UpdateRecord(_ context.Context, rec *InstalledExtensionRecord) (*InstalledExtensionRecord, error) {
-	if rec == nil {
-		return nil, buserr.New("bad_package", "extension record is nil")
-	}
-	if err := ValidateExtensionManifest(&rec.Manifest); err != nil {
+	if err := validateInstalledRecord(rec); err != nil {
 		return nil, err
 	}
 	rec.UpdatedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
@@ -278,6 +370,7 @@ func (s *NatsPackageStore) UpdateRecord(_ context.Context, rec *InstalledExtensi
 
 // FilePackageStore provides a zero-daemon local filesystem PackageStore for `routes: ["local"]`.
 type FilePackageStore struct {
+	mu       sync.Mutex
 	stateDir string
 }
 
@@ -292,31 +385,59 @@ func (f *FilePackageStore) Buckets() (string, string) {
 }
 func (f *FilePackageStore) Close() error { return nil }
 
-func (f *FilePackageStore) regPath(name string) string {
-	return filepath.Join(f.stateDir, "extensions", "registry", name+".json")
+func (f *FilePackageStore) regDir() string {
+	return filepath.Join(f.stateDir, "extensions", "registry")
 }
-func (f *FilePackageStore) blobPath(blobKey string) string {
-	return filepath.Join(f.stateDir, "extensions", "blobs", filepath.Base(blobKey))
+
+func (f *FilePackageStore) blobsDir() string {
+	return filepath.Join(f.stateDir, "extensions", "blobs")
+}
+
+func (f *FilePackageStore) safeRegPath(name string) (string, error) {
+	if !extPackageNameRe.MatchString(name) {
+		return "", buserr.New("bad_package", fmt.Sprintf("invalid extension name %q", name))
+	}
+	p := filepath.Join(f.regDir(), name+".json")
+	if err := ensurePathWithinDir(f.regDir(), p); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func (f *FilePackageStore) safeBlobPath(blobKey string) (string, error) {
+	if err := validateBlobKey(blobKey); err != nil {
+		return "", err
+	}
+	p := filepath.Join(f.blobsDir(), blobKey)
+	if err := ensurePathWithinDir(f.blobsDir(), p); err != nil {
+		return "", err
+	}
+	return p, nil
 }
 
 func (f *FilePackageStore) PutPackage(_ context.Context, rec *InstalledExtensionRecord, tarGz []byte) error {
-	if rec == nil {
-		return buserr.New("bad_package", "record is nil")
-	}
-	if err := ValidateExtensionManifest(&rec.Manifest); err != nil {
+	if err := validateInstalledRecord(rec); err != nil {
 		return err
 	}
 	if err := verifyBytesSHA256(tarGz, rec.TarballSHA256, rec.BlobKey); err != nil {
 		return err
 	}
-	bp := f.blobPath(rec.BlobKey)
+	bp, err := f.safeBlobPath(rec.BlobKey)
+	if err != nil {
+		return err
+	}
+	rp, err := f.safeRegPath(rec.Name)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(bp), 0o700); err != nil {
 		return buserr.Wrap("io", "create extension blob dir", err)
 	}
 	if err := writeFileAtomicPrivate(bp, tarGz); err != nil {
 		return buserr.Wrap("io", "write extension blob", err)
 	}
-	rp := f.regPath(rec.Name)
 	if err := os.MkdirAll(filepath.Dir(rp), 0o700); err != nil {
 		return buserr.Wrap("io", "create extension registry dir", err)
 	}
@@ -330,11 +451,15 @@ func (f *FilePackageStore) PutPackage(_ context.Context, rec *InstalledExtension
 	return nil
 }
 
-func (f *FilePackageStore) GetRecord(_ context.Context, name string) (*InstalledExtensionRecord, error) {
+func (f *FilePackageStore) getRecordUnlocked(name string) (*InstalledExtensionRecord, error) {
 	if !extPackageNameRe.MatchString(name) {
 		return nil, nil
 	}
-	raw, err := os.ReadFile(f.regPath(name))
+	rp, err := f.safeRegPath(name)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(rp)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -345,11 +470,25 @@ func (f *FilePackageStore) GetRecord(_ context.Context, name string) (*Installed
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, buserr.Wrap("bad_package", "decode extension record", err)
 	}
+	if err := validateInstalledRecord(&rec); err != nil {
+		return nil, err
+	}
+	if rec.Name != name {
+		return nil, buserr.New("bad_package", fmt.Sprintf("extension record name %q does not match file name %q", rec.Name, name))
+	}
 	return &rec, nil
 }
 
+func (f *FilePackageStore) GetRecord(_ context.Context, name string) (*InstalledExtensionRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getRecordUnlocked(name)
+}
+
 func (f *FilePackageStore) ListRecords(_ context.Context) ([]*InstalledExtensionRecord, error) {
-	dir := filepath.Join(f.stateDir, "extensions", "registry")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir := f.regDir()
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -362,12 +501,16 @@ func (f *FilePackageStore) ListRecords(_ context.Context) ([]*InstalledExtension
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
+		expectedName := strings.TrimSuffix(e.Name(), ".json")
+		if !extPackageNameRe.MatchString(expectedName) {
+			continue
+		}
 		raw, rErr := os.ReadFile(filepath.Join(dir, e.Name()))
 		if rErr != nil {
 			continue
 		}
 		var rec InstalledExtensionRecord
-		if json.Unmarshal(raw, &rec) == nil && rec.Name != "" {
+		if json.Unmarshal(raw, &rec) == nil && rec.Name == expectedName && validateInstalledRecord(&rec) == nil {
 			out = append(out, &rec)
 		}
 	}
@@ -376,7 +519,11 @@ func (f *FilePackageStore) ListRecords(_ context.Context) ([]*InstalledExtension
 }
 
 func (f *FilePackageStore) GetBlob(_ context.Context, blobKey string) ([]byte, error) {
-	data, err := os.ReadFile(f.blobPath(blobKey))
+	bp, err := f.safeBlobPath(blobKey)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(bp)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, buserr.New("not_found", fmt.Sprintf("extension archive blob %q not found", blobKey))
@@ -390,52 +537,102 @@ func (f *FilePackageStore) DeleteBlob(_ context.Context, blobKey string) error {
 	if strings.TrimSpace(blobKey) == "" {
 		return nil
 	}
-	if err := os.Remove(f.blobPath(blobKey)); err != nil && !os.IsNotExist(err) {
+	bp, err := f.safeBlobPath(blobKey)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(bp); err != nil && !os.IsNotExist(err) {
 		return buserr.Wrap("io", "delete extension blob", err)
 	}
 	return nil
 }
 
-func (f *FilePackageStore) DeletePackage(ctx context.Context, name string) error {
-	rec, err := f.GetRecord(ctx, name)
+func (f *FilePackageStore) DeletePackage(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, err := f.getRecordUnlocked(name)
 	if err != nil {
 		return err
 	}
 	if rec == nil {
 		return buserr.New("not_found", "extension "+name+" is not installed")
 	}
-	_ = os.Remove(f.regPath(name))
+	if rp, rErr := f.safeRegPath(name); rErr == nil {
+		_ = os.Remove(rp)
+	}
 	if rec.BlobKey != "" {
-		_ = os.Remove(f.blobPath(rec.BlobKey))
+		if bp, bErr := f.safeBlobPath(rec.BlobKey); bErr == nil {
+			_ = os.Remove(bp)
+		}
+	}
+	if rec.PreviousBlobKey != "" && rec.PreviousBlobKey != rec.BlobKey {
+		if bp, bErr := f.safeBlobPath(rec.PreviousBlobKey); bErr == nil {
+			_ = os.Remove(bp)
+		}
 	}
 	return nil
 }
 
-func (f *FilePackageStore) SetEnabled(ctx context.Context, name string, enabled bool) (*InstalledExtensionRecord, error) {
-	rec, err := f.GetRecord(ctx, name)
+func (f *FilePackageStore) MutateRecord(_ context.Context, name string, mutate func(*InstalledExtensionRecord) error) (*InstalledExtensionRecord, error) {
+	rp, err := f.safeRegPath(name)
+	if err != nil {
+		return nil, buserr.New("not_found", "extension "+name+" is not installed")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, err := f.getRecordUnlocked(name)
 	if err != nil {
 		return nil, err
 	}
 	if rec == nil {
 		return nil, buserr.New("not_found", "extension "+name+" is not installed")
 	}
-	rec.Enabled = enabled
-	return f.UpdateRecord(ctx, rec)
-}
-
-func (f *FilePackageStore) UpdateRecord(_ context.Context, rec *InstalledExtensionRecord) (*InstalledExtensionRecord, error) {
-	if rec == nil {
-		return nil, buserr.New("bad_package", "extension record is nil")
-	}
-	if err := ValidateExtensionManifest(&rec.Manifest); err != nil {
+	if err := mutate(rec); err != nil {
 		return nil, err
+	}
+	if err := validateInstalledRecord(rec); err != nil {
+		return nil, err
+	}
+	if rec.Name != name {
+		return nil, buserr.New("bad_package", fmt.Sprintf("extension record name %q cannot be renamed from %q", rec.Name, name))
 	}
 	rec.UpdatedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	raw, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return nil, err
 	}
-	if err := writeFileAtomicPrivate(f.regPath(rec.Name), append(raw, '\n')); err != nil {
+	if err := writeFileAtomicPrivate(rp, append(raw, '\n')); err != nil {
+		return nil, buserr.Wrap("io", "update extension record", err)
+	}
+	return rec, nil
+}
+
+func (f *FilePackageStore) SetEnabled(ctx context.Context, name string, enabled bool) (*InstalledExtensionRecord, error) {
+	return f.MutateRecord(ctx, name, func(rec *InstalledExtensionRecord) error {
+		rec.Enabled = enabled
+		return nil
+	})
+}
+
+func (f *FilePackageStore) UpdateRecord(_ context.Context, rec *InstalledExtensionRecord) (*InstalledExtensionRecord, error) {
+	if err := validateInstalledRecord(rec); err != nil {
+		return nil, err
+	}
+	rp, err := f.safeRegPath(rec.Name)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(rp), 0o700); err != nil {
+		return nil, buserr.Wrap("io", "create extension registry dir", err)
+	}
+	rec.UpdatedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	raw, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomicPrivate(rp, append(raw, '\n')); err != nil {
 		return nil, buserr.Wrap("io", "update extension record", err)
 	}
 	return rec, nil
@@ -453,22 +650,34 @@ func writeFileAtomicPrivate(path string, data []byte) error {
 	return nil
 }
 
+var hydrateDirLocks sync.Map // map[string]*sync.Mutex keyed by cleaned target package dir
+
+func lockHydrateDir(extDir string) func() {
+	key := filepath.Clean(extDir)
+	v, _ := hydrateDirLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // HydratePackage ensures an installed extension record is unpacked and cryptographically verified
 // under `<stateDir>/extensions/packages/<name>/<version>-<sha256[:12]>`, pulling exclusively from
 // the configured PackageStore (JetStream Object Store or local blob store) with zero GitHub network calls.
 func HydratePackage(ctx context.Context, store PackageStore, rec *InstalledExtensionRecord, stateDir string) (extDir string, hydratedNow bool, err error) {
-	if rec == nil {
-		return "", false, buserr.New("bad_package", "extension record is nil")
-	}
-	if err := ValidateExtensionManifest(&rec.Manifest); err != nil {
+	if err := validateInstalledRecord(rec); err != nil {
 		return "", false, err
 	}
+	packagesBase := filepath.Join(stateDir, "extensions", "packages")
 	extDir = PackageInstallDir(stateDir, rec.Name, rec.Version, rec.TarballSHA256)
+	if err := ensurePathWithinDir(packagesBase, extDir); err != nil {
+		return "", false, err
+	}
+	unlock := lockHydrateDir(extDir)
+	defer unlock()
+
 	if VerifyUnpackedPackage(extDir, &rec.Manifest) == nil {
 		return extDir, false, nil
 	}
-	// Cache missing or tampered — remove stale dir and hydrate cleanly from JetStream / blob store!
-	_ = os.RemoveAll(extDir)
 	tarGz, err := store.GetBlob(ctx, rec.BlobKey)
 	if err != nil {
 		return "", false, err
@@ -520,9 +729,18 @@ type PackageManager struct {
 
 // Install downloads, verifies, persists to JetStream/filesystem PackageStore, and hydrates an extension package.
 func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOptions) (*InstallPackageResult, error) {
+	return pm.install(ctx, opts, "")
+}
+
+func (pm *PackageManager) install(ctx context.Context, opts InstallPackageOptions, expectedName string) (*InstallPackageResult, error) {
 	repo, tag, err := ParsePackageSpec(opts.Spec)
 	if err != nil {
 		return nil, err
+	}
+	for _, k := range opts.EnvVars {
+		if !envVarNameRe.MatchString(k) {
+			return nil, buserr.New("bad_config", fmt.Sprintf("invalid env_vars entry %q", k))
+		}
 	}
 	fetched, err := FetchGitHubReleasePackage(ctx, FetchPackageOptions{
 		Repository: repo,
@@ -535,11 +753,17 @@ func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOption
 	if err != nil {
 		return nil, err
 	}
+	if expectedName != "" && fetched.Manifest.Name != expectedName {
+		return nil, buserr.New("bad_package", fmt.Sprintf("upgrade package manifest name %q does not match installed extension %q", fetched.Manifest.Name, expectedName))
+	}
 	if err := VerifyRuntimeMinVersion(ctx, fetched.Manifest.Runtime.Command, fetched.Manifest.Runtime.MinVersion, opts.Env); err != nil {
 		return nil, err
 	}
 
-	prev, _ := pm.Store.GetRecord(ctx, fetched.Manifest.Name)
+	prev, err := pm.Store.GetRecord(ctx, fetched.Manifest.Name)
+	if err != nil {
+		return nil, err
+	}
 	nowStr := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	installedAt := nowStr
 	prevVer := ""
@@ -594,8 +818,21 @@ func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOption
 	if envVars == nil {
 		envVars = slices.Clone(fetched.Manifest.EnvVars)
 	}
+	for _, k := range envVars {
+		if !envVarNameRe.MatchString(k) {
+			return nil, buserr.New("bad_config", fmt.Sprintf("invalid env_vars entry %q", k))
+		}
+	}
 
 	blobKey := PackageBlobKey(fetched.Manifest.Name, fetched.Manifest.Version, fetched.Manifest.Artifact.SHA256)
+	previousBlobKey := ""
+	if prev != nil {
+		if prev.BlobKey != "" && prev.BlobKey != blobKey {
+			previousBlobKey = prev.BlobKey
+		} else if prev.PreviousBlobKey != "" && prev.PreviousBlobKey != blobKey {
+			previousBlobKey = prev.PreviousBlobKey
+		}
+	}
 	rec := &InstalledExtensionRecord{
 		SchemaVersion:    ExtensionManifestSchemaVersion,
 		Name:             fetched.Manifest.Name,
@@ -603,6 +840,7 @@ func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOption
 		Repository:       fetched.Manifest.Repository,
 		ReleaseTag:       fetched.ReleaseTag,
 		BlobKey:          blobKey,
+		PreviousBlobKey:  previousBlobKey,
 		TarballSHA256:    fetched.Manifest.Artifact.SHA256,
 		EntrypointSHA256: fetched.Manifest.Artifact.EntrypointSHA256,
 		Enabled:          enabled,
@@ -616,24 +854,32 @@ func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOption
 	}
 
 	// Extract & verify tarball BEFORE committing to JetStream so a malformed archive is never persisted!
+	packagesBase := filepath.Join(pm.StateDir, "extensions", "packages")
 	extDir := PackageInstallDir(pm.StateDir, rec.Name, rec.Version, rec.TarballSHA256)
-	if err := ExtractAndVerifyPackage(fetched.Tarball, &rec.Manifest, extDir); err != nil {
+	if err := ensurePathWithinDir(packagesBase, extDir); err != nil {
 		return nil, err
+	}
+	unlock := lockHydrateDir(extDir)
+	extractErr := ExtractAndVerifyPackage(fetched.Tarball, &rec.Manifest, extDir)
+	unlock()
+	if extractErr != nil {
+		return nil, extractErr
 	}
 	if err := pm.Store.PutPackage(ctx, rec, fetched.Tarball); err != nil {
 		return nil, err
 	}
-	// Clean up superseded blob & unpacked version directory after the new KV pointer commits.
+	// Retain immediate previous version (prev.BlobKey & oldDir) so a live supervised worker
+	// can complete blue/green rollback safely; prune older superseded generations (N-2+).
 	if prev != nil {
-		if prev.BlobKey != "" && prev.BlobKey != rec.BlobKey {
-			_ = pm.Store.DeleteBlob(ctx, prev.BlobKey)
+		if prev.PreviousBlobKey != "" && prev.PreviousBlobKey != rec.BlobKey && prev.PreviousBlobKey != prev.BlobKey {
+			_ = pm.Store.DeleteBlob(ctx, prev.PreviousBlobKey)
 		}
+		keepDirs := map[string]struct{}{filepath.Base(extDir): {}}
 		if prev.Version != "" && prev.TarballSHA256 != "" {
-			oldDir := PackageInstallDir(pm.StateDir, prev.Name, prev.Version, prev.TarballSHA256)
-			if oldDir != extDir {
-				_ = os.RemoveAll(oldDir)
-			}
+			prevDir := PackageInstallDir(pm.StateDir, prev.Name, prev.Version, prev.TarballSHA256)
+			keepDirs[filepath.Base(prevDir)] = struct{}{}
 		}
+		pruneSupersededPackageDirs(pm.StateDir, rec.Name, keepDirs)
 	}
 	dataDir := PackageDataDir(pm.StateDir, rec.Name)
 	_ = os.MkdirAll(dataDir, 0o700)
@@ -652,6 +898,33 @@ func (pm *PackageManager) Install(ctx context.Context, opts InstallPackageOption
 	}, nil
 }
 
+func pruneSupersededPackageDirs(stateDir, extName string, keepBaseNames map[string]struct{}) {
+	if !extPackageNameRe.MatchString(extName) {
+		return
+	}
+	pkgNameDir := filepath.Join(stateDir, "extensions", "packages", extName)
+	if ensurePathWithinDir(filepath.Join(stateDir, "extensions", "packages"), pkgNameDir) != nil {
+		return
+	}
+	ents, err := os.ReadDir(pkgNameDir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		name := e.Name()
+		if _, keep := keepBaseNames[name]; keep {
+			continue
+		}
+		if strings.HasPrefix(name, ".tmp-") || strings.HasPrefix(name, ".stale-") {
+			continue
+		}
+		target := filepath.Join(pkgNameDir, name)
+		if ensurePathWithinDir(pkgNameDir, target) == nil {
+			_ = os.RemoveAll(target)
+		}
+	}
+}
+
 // Upgrade resolves either an installed extension name (reusing its repository + overrides)
 // or a `<owner>/<repo>[@tag]` spec and installs the target release cleanly.
 func (pm *PackageManager) Upgrade(ctx context.Context, nameOrSpec string, opts InstallPackageOptions) (*InstallPackageResult, error) {
@@ -659,7 +932,7 @@ func (pm *PackageManager) Upgrade(ctx context.Context, nameOrSpec string, opts I
 	if s == "" {
 		return nil, buserr.New("usage", "upgrade requires an installed extension name or <owner>/<repo>[@<tag>]")
 	}
-	var prev *InstalledExtensionRecord
+	expectedName := ""
 	spec := s
 	if !strings.Contains(s, "/") {
 		// `<name>` or `<name>@<tag>`
@@ -669,14 +942,14 @@ func (pm *PackageManager) Upgrade(ctx context.Context, nameOrSpec string, opts I
 			namePart = s[:idx]
 			tagPart = s[idx+1:]
 		}
-		var err error
-		prev, err = pm.Store.GetRecord(ctx, namePart)
+		prev, err := pm.Store.GetRecord(ctx, namePart)
 		if err != nil {
 			return nil, err
 		}
 		if prev == nil {
 			return nil, buserr.New("not_found", "extension "+namePart+" is not installed")
 		}
+		expectedName = prev.Name
 		spec = prev.Repository
 		if tagPart != "" {
 			spec += "@" + tagPart
@@ -684,25 +957,7 @@ func (pm *PackageManager) Upgrade(ctx context.Context, nameOrSpec string, opts I
 	}
 	opts.Spec = spec
 	opts.PreserveExisting = true
-	if prev != nil {
-		if opts.Mode == "" {
-			opts.Mode = prev.Mode
-		}
-		if opts.Rooms == nil {
-			opts.Rooms = slices.Clone(prev.Rooms)
-		}
-		if opts.Markers == nil {
-			opts.Markers = slices.Clone(prev.Markers)
-		}
-		if opts.EnvVars == nil {
-			opts.EnvVars = slices.Clone(prev.EnvVars)
-		}
-		if !opts.EnabledSet {
-			opts.Enabled = prev.Enabled
-			opts.EnabledSet = true
-		}
-	}
-	res, err := pm.Install(ctx, opts)
+	res, err := pm.install(ctx, opts, expectedName)
 	if err != nil {
 		return nil, err
 	}
@@ -727,30 +982,8 @@ func (pm *PackageManager) UpdateConfig(ctx context.Context, name string, opts Up
 	if !extPackageNameRe.MatchString(name) {
 		return nil, buserr.New("usage", fmt.Sprintf("invalid extension name %q", name))
 	}
-	rec, err := pm.Store.GetRecord(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if rec == nil {
-		return nil, buserr.New("not_found", "extension "+name+" is not installed")
-	}
-	if opts.Mode != "" {
-		if !slices.Contains(ValidModes, opts.Mode) {
-			return nil, buserr.New("bad_config", fmt.Sprintf("invalid extension mode %q", opts.Mode))
-		}
-		rec.Mode = opts.Mode
-	}
-	if opts.SetRooms {
-		rec.Rooms = slices.Clone(opts.Rooms)
-	}
-	if opts.SetMarkers {
-		upper := make([]string, 0, len(opts.Markers))
-		for _, m := range opts.Markers {
-			if s := strings.ToUpper(strings.TrimSpace(m)); s != "" {
-				upper = append(upper, s)
-			}
-		}
-		rec.Markers = upper
+	if opts.Mode != "" && !slices.Contains(ValidModes, opts.Mode) {
+		return nil, buserr.New("bad_config", fmt.Sprintf("invalid extension mode %q", opts.Mode))
 	}
 	if opts.SetEnvVars {
 		for _, k := range opts.EnvVars {
@@ -758,7 +991,40 @@ func (pm *PackageManager) UpdateConfig(ctx context.Context, name string, opts Up
 				return nil, buserr.New("bad_config", fmt.Sprintf("invalid env_vars entry %q", k))
 			}
 		}
-		rec.EnvVars = slices.Clone(opts.EnvVars)
+	}
+	apply := func(rec *InstalledExtensionRecord) error {
+		if opts.Mode != "" {
+			rec.Mode = opts.Mode
+		}
+		if opts.SetRooms {
+			rec.Rooms = slices.Clone(opts.Rooms)
+		}
+		if opts.SetMarkers {
+			upper := make([]string, 0, len(opts.Markers))
+			for _, m := range opts.Markers {
+				if s := strings.ToUpper(strings.TrimSpace(m)); s != "" {
+					upper = append(upper, s)
+				}
+			}
+			rec.Markers = upper
+		}
+		if opts.SetEnvVars {
+			rec.EnvVars = slices.Clone(opts.EnvVars)
+		}
+		return nil
+	}
+	if cs, ok := pm.Store.(casRecordStore); ok {
+		return cs.MutateRecord(ctx, name, apply)
+	}
+	rec, err := pm.Store.GetRecord(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, buserr.New("not_found", "extension "+name+" is not installed")
+	}
+	if err := apply(rec); err != nil {
+		return nil, err
 	}
 	return pm.Store.UpdateRecord(ctx, rec)
 }
