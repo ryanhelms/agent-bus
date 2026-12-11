@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.3.4",
+  "version": "2.3.5",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, signed human operator attribution, rooms, protocol barriers, and 71 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.3.5",
+      "date": "2026-12-11",
+      "summary": "Scope NATS protocol anti-rewind anchors per canonical broker endpoint + bucket so switching from local embedded NATS (with published protocol revisions) to an external team broker never falsely fails with protocol sequence regression while keeping full same-broker anti-rewind protection."
+    },
     {
       "version": "2.3.4",
       "date": "2026-12-10",
