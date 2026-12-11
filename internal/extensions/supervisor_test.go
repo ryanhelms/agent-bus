@@ -329,3 +329,55 @@ func TestExtensionSupervisorQuarantineAndDistributedLeaseFailover(t *testing.T) 
 
 	_ = os.DevNull
 }
+
+func TestValidateExtensionManifestSupervisionPolicyNormalizationAndErrors(t *testing.T) {
+	base := func(rp, netMode string) ExtensionManifest {
+		return ExtensionManifest{
+			SchemaVersion:   2,
+			Name:            "norm-ext",
+			Version:         "0.1.0",
+			ProtocolVersion: SubprocessProtocolVersion,
+			Repository:      "example/norm-ext",
+			ReleaseTag:      "v0.1.0",
+			Type:            "subprocess",
+			DefaultMode:     ModeTap,
+			Runtime: ExtensionRuntimeSpec{
+				Kind:       "subprocess",
+				Command:    "node",
+				Entrypoint: "scripts/worker.mjs",
+			},
+			Supervision: &ExtensionSupervisionSpec{
+				RestartPolicy: rp,
+				Network:       netMode,
+			},
+			Artifact: ExtensionArtifactSpec{
+				Filename:         "norm-ext-v0.1.0.tar.gz",
+				SHA256:           strings.Repeat("a", 64),
+				EntrypointSHA256: strings.Repeat("b", 64),
+			},
+		}
+	}
+
+	// "on-failure" normalizes cleanly to "transient".
+	m := base("on-failure", "default")
+	if err := ValidateExtensionManifest(&m); err != nil {
+		t.Fatalf("expected restart_policy=on-failure to normalize cleanly, got %v", err)
+	}
+	if m.Supervision.RestartPolicy != "transient" {
+		t.Fatalf("expected normalized restart_policy=transient, got %q", m.Supervision.RestartPolicy)
+	}
+
+	// Invalid restart_policy error must clearly list expected values.
+	badRP := base("bogus", "default")
+	err := ValidateExtensionManifest(&badRP)
+	if err == nil || !strings.Contains(err.Error(), "permanent") || !strings.Contains(err.Error(), "transient") || !strings.Contains(err.Error(), "never") {
+		t.Fatalf("expected invalid restart_policy error to list valid options, got %v", err)
+	}
+
+	// Invalid network error must clearly list expected values.
+	badNet := base("permanent", "bridge-all")
+	err = ValidateExtensionManifest(&badNet)
+	if err == nil || !strings.Contains(err.Error(), "default") || !strings.Contains(err.Error(), "none") {
+		t.Fatalf("expected invalid supervision.network error to list valid options, got %v", err)
+	}
+}

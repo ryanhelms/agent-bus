@@ -760,12 +760,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				return nil, false, err
 			}
 			defer func() { _ = bc.Close() }()
-			host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, strVal(args["name"]))
-			if err != nil {
-				return nil, false, err
-			}
-			defer func() { _ = host.Close(ctx) }()
-			rep, err := host.Health(ctx)
+			rep, err := bus.CheckExtensionHealth(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, strVal(args["name"]))
 			if err != nil {
 				return nil, false, err
 			}
@@ -833,27 +828,9 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				if err != nil {
 					return nil, false, err
 				}
-				store := extensions.NewFileExtensionStore(filepath.Join(cfg.Root(), "state"), true)
-				defer func() { _ = store.Close() }()
-				var names []string
-				if nameArg != "" {
-					names = []string{nameArg}
-				} else if extCfg, _ := cfg.Raw["extensions"].(map[string]any); extCfg != nil {
-					for n := range extCfg {
-						names = append(names, n)
-					}
-					sort.Strings(names)
-				}
-				items := []extensions.DeadLetterRecord{}
-				for _, n := range names {
-					list, lErr := store.ListDeadLetters(ctx, n, 0)
-					if lErr != nil && nameArg != "" {
-						return nil, false, lErr
-					}
-					items = append(items, list...)
-				}
-				if limit > 0 && len(items) > limit {
-					items = items[:limit]
+				items, err := bus.ListExtensionDeadLetters(ctx, cfg, env, nil, nameArg, limit)
+				if err != nil {
+					return nil, false, err
 				}
 				return items, false, nil
 
@@ -865,9 +842,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				if err != nil {
 					return nil, false, err
 				}
-				store := extensions.NewFileExtensionStore(filepath.Join(cfg.Root(), "state"), false)
-				defer func() { _ = store.Close() }()
-				nPurged, err := store.ClearDeadLetters(ctx, nameArg)
+				nPurged, err := bus.PurgeExtensionDeadLetters(ctx, cfg, env, nil, nameArg)
 				if err != nil {
 					return nil, false, err
 				}
@@ -880,25 +855,19 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 				bc, err := openBus(ctx, env, func(o *bus.OpenOptions) {
 					o.ReadOnly = false
 					o.NeedProtocol = true
+					o.SkipIdentity = true
 				})
 				if err != nil {
 					return nil, false, err
 				}
 				defer func() { _ = bc.Close() }()
-				host, err := bus.CreateExtensionHostWithPool(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, nameArg)
+				res, err := bus.ReplayExtensionDeadLetters(ctx, bc.Config, bc.Env, bc.Identity, bc.Protocol, bc.Events, bc.Pool, nameArg, idArg, limit)
 				if err != nil {
 					return nil, false, err
 				}
-				defer func() { _ = host.Close(ctx) }()
-				if err := host.Start(ctx); err != nil {
-					return nil, false, err
-				}
-				res, err := host.ReplayDeadLetters(ctx, nameArg, idArg, limit)
-				if err != nil {
-					return nil, false, err
-				}
-				failed, _ := res["failed"].(int)
-				return res, failed > 0, nil
+				failedInt, _ := res["failed"].(int)
+				failedFloat, _ := res["failed"].(float64)
+				return res, failedInt > 0 || failedFloat > 0, nil
 
 			default:
 				return nil, false, buserr.New("usage", "unknown extension_dlq action: "+action)
