@@ -2,7 +2,7 @@
 name: agent-bus
 description: Send and receive messages between agents across Claude Code, Codex, Antigravity, Cursor, OpenCode, scripts, and humans using the single-binary Go agent-bus runtime and NATS JetStream, manage rooms, protocol barriers, records, extensions, and service lifecycle. Strictly transport-only; never for talking directly to the user or managing tickets.
 ---
-# Agent Bus v2.3 Transport Plugin
+# Agent Bus v2.4 Transport Plugin
 
 Use `agent-bus` as the inter-agent communication transport via its **in-process MCP stdio server** (`agent-bus mcp`) or the installed **`agent-bus` CLI**. This thin plugin ships zero compiled binaries: on first run, it detects missing components, downloads and verifies the signed Go `agent-bus` binary (Ed25519 `checksums.txt.sig` + SHA-256 fail-closed) into a trusted user directory (`~/.local/bin`, `%LOCALAPPDATA%\agent-bus\bin`), runs `agent-bus setup --mode auto` (embedded NATS JetStream + pure-Go TLS + OS service with automatic `local` fallback), verifies connectivity, and hands off seamlessly to live MCP tools.
 
@@ -62,13 +62,21 @@ agent-bus setup --mode external \
 # Bootstrap MCP: setup_install { mode: "external", external_nats: "tls://<broker-host>:4222", token_env: "AGENT_BUS_NATS_TOKEN", ca_file: "..." }
 ```
 
-### 4. Multi-Machine NATS + Backbone Extensions & DLQ Recovery
-Attach `ExtensionHost` pipelines (`wiretap`, `slack`, `webhook`, `subprocess`) to the canonical NATS backbone (`ABUS_<ns>`) with durable per-extension sequence checkpoints, pause kill switches, secret scrubbing, and dead-letter queues. `WiretapExtension` supports dual JSON (NDJSON) and Protobuf v2 binary sink formats so audit/UI consumers can ingest either representation without mutating backbone state.
+### 4. Multi-Machine NATS + Deployable Extension Packages & DLQ Recovery
+Attach `ExtensionHost` pipelines (`wiretap`, `slack`, `webhook`, `subprocess`) and **deployable GitHub Release extension packages** (`extension.json` v1 + `checksums.txt` fail-closed SHA-256 verification) to the canonical NATS backbone (`ABUS_<ns>`) with durable JetStream KV (`ABEXT_REGISTRY_<ns>`) + Object Store (`ABEXT_BLOBS_<ns>`) persistence, offline hydration & fault-isolated startup auto-load in `agent-bus service` and `agent-bus nats serve`, durable per-extension sequence checkpoints, pause kill switches, secret scrubbing, and dead-letter queues. `WiretapExtension` supports dual JSON (NDJSON) and Protobuf v2 binary sink formats so audit/UI consumers can ingest either representation without mutating backbone state.
 
 ```sh
-# Provision streams/KV buckets & inspect least-privilege subject grants
+# Provision streams, identity/protocol KV buckets, and extension package buckets
 agent-bus nats provision --json
 # Live MCP: nats_provision, nats_provision_mailbox, nats_grants
+
+# Install, list, upgrade, toggle, or uninstall deployable GitHub Release extension packages
+agent-bus extension install <owner/repo>[@vX.Y.Z] --enable
+agent-bus extension installed --json
+agent-bus extension upgrade <name|owner/repo>[@vX.Y.Z]
+agent-bus extension disable <name>
+agent-bus extension enable <name>
+agent-bus extension uninstall <name> [--purge-data]
 
 # Inspect, health-check, run, pause/resume, and recover DLQ items
 agent-bus extension list --json
@@ -77,7 +85,9 @@ agent-bus extension pause slack-bridge
 agent-bus extension dlq list slack-bridge --json
 agent-bus extension dlq replay slack-bridge
 agent-bus extension resume slack-bridge
-# Live MCP: extension_list, extension_status, extension_health, extension_run, extension_pause, extension_resume, extension_dlq
+# Live MCP: extension_list, extension_status, extension_health, extension_run, extension_pause,
+#           extension_resume, extension_dlq, extension_install, extension_installed,
+#           extension_upgrade, extension_uninstall, extension_enable, extension_disable
 ```
 
 ### 5. Closed Enrolled Mode + Signed Protocol Governance
@@ -150,7 +160,7 @@ agent-bus protocol switch --wire protobuf-v2
 - **Records (Claim Check):** `records` (`action`: `list`, `claim`, `next`, `done`, `fail`, `skip`, `get` with lease tokens)
 - **Protocol Governance:** `protocol_show`, `protocol_reload`, `protocol_versions`, `protocol_export`, `protocol_init`, `protocol_status`, `protocol_compile`, `protocol_validate`, `protocol_publish`, `protocol_switch` (`routes`/`clear`, `wire_codec`/`clear_wire`), `protocol_rollback`, `protocol_resume`
 - **Setup, Service, Config & Updates:** `status`, `doctor`, `config_explain` (reports `wire_codec` & `wire_versions`), `setup_status` (reports `wire_codec` & `wire_versions`), `setup_configure` (accepts optional `wire_codec`; Bootstrap Mode: `setup_install`), `service_status`, `service_control`, `service_logs`, `update_status`, `update_check`, `update_apply`
-- **Backbone Extensions:** `extension_list`, `extension_status`, `extension_health`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq` (`list`, `replay`, `purge`)
+- **Backbone Extensions & Deployable Packages:** `extension_list`, `extension_status`, `extension_health`, `extension_run`, `extension_pause`, `extension_resume`, `extension_dlq` (`list`, `replay`, `purge`), `extension_install`, `extension_installed`, `extension_upgrade`, `extension_uninstall`, `extension_enable`, `extension_disable`
 - **Safe Enrollment:** `enroll_key`, `enroll_request`, `enroll_pending`, `enroll_accept`, `enroll_auto_status`
 - **NATS Provisioning:** `nats_provision`, `nats_provision_mailbox`, `nats_grants`
 

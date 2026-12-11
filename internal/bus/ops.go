@@ -23,6 +23,7 @@ import (
 	"github.com/ryanhelms/agent-bus/internal/natsutil"
 	"github.com/ryanhelms/agent-bus/internal/protocol"
 	"github.com/ryanhelms/agent-bus/internal/router"
+	"github.com/ryanhelms/agent-bus/internal/secrets"
 )
 
 // SendOptions parameterizes Send.
@@ -630,6 +631,19 @@ func CreateExtensionHost(ctx context.Context, cfg *config.Config, env map[string
 
 // CreateExtensionHostWithPool builds ExtensionHost reusing an optional pooled NATS connection.
 func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool, nameFilter string) (*extensions.ExtensionHost, error) {
+	host, _, err := buildExtensionHost(ctx, cfg, env, sess, proto, evBus, pool, nameFilter, false)
+	return host, err
+}
+
+// CreateExtensionHostFaultIsolated builds an ExtensionHost for long-running server daemons
+// (`service`, `nats serve`), isolating per-extension build/hydration/runtime failures into the
+// returned failed map so one broken or runtime-incompatible extension never prevents healthy
+// extensions or the Messaging Authority from starting.
+func CreateExtensionHostFaultIsolated(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool) (*extensions.ExtensionHost, map[string]string, error) {
+	return buildExtensionHost(ctx, cfg, env, sess, proto, evBus, pool, "", true)
+}
+
+func buildExtensionHost(ctx context.Context, cfg *config.Config, env map[string]string, sess *identity.Session, proto *protocol.Runtime, evBus *events.BusEventBus, pool *natsutil.ConnectionPool, nameFilter string, faultIsolate bool) (*extensions.ExtensionHost, map[string]string, error) {
 	extCfg, _ := cfg.Raw["extensions"].(map[string]any)
 	var src extensions.EventSource
 	if natsName, cc, ok := FindNatsAdapterConfig(cfg); ok {
@@ -645,6 +659,8 @@ func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env ma
 		src = extensions.NewMemoryEventSource("local")
 	}
 
+	failed := map[string]string{}
+
 	// Reconcile persisted installed extension packages (JetStream KV + Object Store or local fallback).
 	var installed []*extensions.InstalledExtensionRecord
 	pm, pmClose, pmErr := OpenPackageManager(ctx, cfg, env, pool)
@@ -653,11 +669,17 @@ func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env ma
 		recs, lErr := pm.Store.ListRecords(ctx)
 		if lErr == nil {
 			installed = recs
-		} else if nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
-			return nil, lErr
+		} else if !faultIsolate && nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
+			return nil, nil, lErr
+		} else if faultIsolate {
+			failed["_packages"] = secrets.ScrubText(lErr.Error())
 		}
-	} else if pmErr != nil && nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
-		return nil, pmErr
+	} else if pmErr != nil {
+		if !faultIsolate && nameFilter != "" && (extCfg == nil || extCfg[nameFilter] == nil) {
+			return nil, nil, pmErr
+		} else if faultIsolate {
+			failed["_packages"] = secrets.ScrubText(pmErr.Error())
+		}
 	}
 
 	if nameFilter != "" {
@@ -670,7 +692,7 @@ func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env ma
 			}
 		}
 		if !foundStatic && !foundInstalled {
-			return nil, buserr.New("not_found", "unknown extension "+nameFilter)
+			return nil, nil, buserr.New("not_found", "unknown extension "+nameFilter)
 		}
 	}
 
@@ -701,25 +723,42 @@ func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env ma
 			Env:    env,
 		})
 		if err != nil {
+			if faultIsolate {
+				failed[n] = secrets.ScrubText(err.Error())
+				continue
+			}
 			_ = host.Close(ctx)
-			return nil, err
+			return nil, nil, err
 		}
 		if wt, ok := ext.(*extensions.WiretapExtension); ok && rawCfg != nil {
 			if rawFmt, hasFmt := rawCfg["format"]; hasFmt && rawFmt != nil {
 				fmtStr, isStr := rawFmt.(string)
 				if !isStr {
+					err := buserr.New("bad_config", fmt.Sprintf("wiretap extension %q format must be a string", n))
+					if faultIsolate {
+						failed[n] = secrets.ScrubText(err.Error())
+						continue
+					}
 					_ = host.Close(ctx)
-					return nil, buserr.New("bad_config", fmt.Sprintf("wiretap extension %q format must be a string", n))
+					return nil, nil, err
 				}
 				if fErr := wt.SetFormat(fmtStr); fErr != nil {
+					if faultIsolate {
+						failed[n] = secrets.ScrubText(fErr.Error())
+						continue
+					}
 					_ = host.Close(ctx)
-					return nil, fErr
+					return nil, nil, fErr
 				}
 			}
 		}
 		if err := host.Register(ext); err != nil {
+			if faultIsolate {
+				failed[n] = secrets.ScrubText(err.Error())
+				continue
+			}
 			_ = host.Close(ctx)
-			return nil, err
+			return nil, nil, err
 		}
 		registered[n] = struct{}{}
 	}
@@ -738,17 +777,28 @@ func CreateExtensionHostWithPool(ctx context.Context, cfg *config.Config, env ma
 			}
 			ext, err := pm.BuildExtension(ctx, rec, env)
 			if err != nil {
+				if faultIsolate {
+					failed[rec.Name] = secrets.ScrubText(err.Error())
+					continue
+				}
 				_ = host.Close(ctx)
-				return nil, err
+				return nil, nil, err
 			}
 			if err := host.Register(ext); err != nil {
+				if faultIsolate {
+					failed[rec.Name] = secrets.ScrubText(err.Error())
+					continue
+				}
 				_ = host.Close(ctx)
-				return nil, err
+				return nil, nil, err
 			}
 			registered[rec.Name] = struct{}{}
 		}
 	}
-	return host, nil
+	if len(failed) == 0 {
+		failed = nil
+	}
+	return host, failed, nil
 }
 
 // ParseTTLDuration parses seconds or `<n>[smhd]` durations cleanly.

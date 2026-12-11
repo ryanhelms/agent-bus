@@ -1358,7 +1358,7 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 	// ---- Shared NATS Broker Provisioning & Grants ----
 	reg.Register(ToolDef{
 		Name:        "nats_provision",
-		Description: "Idempotently provision namespace JetStream streams (ABUS_<ns>, ABNONCE_<ns>) and identity/protocol KV buckets on the configured NATS broker.",
+		Description: "Idempotently provision namespace JetStream streams (ABUS_<ns>, ABNONCE_<ns>), identity/protocol KV buckets, and extension package buckets (ABEXT_REGISTRY_<ns>, ABEXT_BLOBS_<ns>) on the configured NATS broker.",
 		InputSchema: objSchema(map[string]any{
 			"namespace":       strProp("Optional JetStream namespace override (defaults to configured NATS adapter namespace or bus).", nsPat),
 			"identity_bucket": strProp("Optional identity directory KV bucket override (default AGENT_BUS_IDENTITIES).", bucketPat),
@@ -1403,12 +1403,24 @@ func registerOperationalTools(reg *ToolRegistry, opts ServerOptions, openBus ope
 			if _, err := js.KV(protoBucket, true); err != nil {
 				return nil, false, err
 			}
+			extBuckets, err := natsutil.ExtensionPackageBuckets(ns)
+			if err != nil {
+				return nil, false, err
+			}
+			if _, err := js.KV(extBuckets.Registry, true); err != nil {
+				return nil, false, err
+			}
+			if _, err := js.ObjectStore(extBuckets.Blobs, true); err != nil {
+				return nil, false, err
+			}
 			return map[string]any{
-				"namespace":       ns,
-				"event_stream":    evStream,
-				"nonce_stream":    nonceStream,
-				"identity_bucket": idBucket,
-				"protocol_bucket": protoBucket,
+				"namespace":                 ns,
+				"event_stream":              evStream,
+				"nonce_stream":              nonceStream,
+				"identity_bucket":           idBucket,
+				"protocol_bucket":           protoBucket,
+				"extension_registry_bucket": extBuckets.Registry,
+				"extension_blobs_bucket":    extBuckets.Blobs,
 			}, false, nil
 		},
 	})

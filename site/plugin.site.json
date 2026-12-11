@@ -1,7 +1,7 @@
 {
   "name": "agent-bus",
   "displayName": "Agent Bus",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "headline": "Transport-only agent messaging on NATS JetStream",
   "summary": "Single-binary Go runtime with typed Protobuf v2 wire framing, deployable JetStream-persisted extension packages, signed human operator attribution, rooms, protocol barriers, and 77 in-process MCP tools across agent harnesses.",
   "marketplace": "ryanhelms/marketplace",
@@ -101,6 +101,11 @@
     }
   ],
   "releases": [
+    {
+      "version": "2.4.1",
+      "date": "2026-12-11",
+      "summary": "Add fault-isolated extension auto-load in agent-bus service and nats serve (failed_extensions isolation so missing runtimes or crashing extensions never bring down the Messaging Authority or healthy peers), preserve enabled/mode/filter overrides and garbage-collect old JetStream blobs & cache dirs during repo-spec extension upgrades, fix SubprocessExtension stdout/stderr pipe drain race and stderr surfacing on fast exit, skip broken version-manager shims (mise/asdf) under isolated HOME or minimal launchd PATH, provision ABEXT_REGISTRY_<ns> and ABEXT_BLOBS_<ns> in nats provision / nats_provision, and sync SKILL.md to v2.4."
+    },
     {
       "version": "2.4.0",
       "date": "2026-12-11",

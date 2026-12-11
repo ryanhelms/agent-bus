@@ -1958,6 +1958,37 @@ func (h *ExtensionHost) Names() []string {
 	return slices.Clone(h.entryOrder)
 }
 
+// StartSummary returns the names of extensions that actually started cleanly alongside
+// any extensions that failed during Start (secret-scrubbed error messages).
+func (h *ExtensionHost) StartSummary() (started []string, failed map[string]string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, name := range h.entryOrder {
+		entry := h.entries[name]
+		if entry == nil || !entry.Extension.Enabled() {
+			continue
+		}
+		if entry.Started {
+			started = append(started, name)
+			continue
+		}
+		if entry.LastError != nil {
+			if failed == nil {
+				failed = map[string]string{}
+			}
+			msg := strings.TrimSpace(strVal(entry.LastError["message"]))
+			if msg == "" {
+				msg = strings.TrimSpace(strVal(entry.LastError["code"]))
+			}
+			if msg == "" {
+				msg = "failed to start"
+			}
+			failed[name] = secrets.ScrubText(msg)
+		}
+	}
+	return started, failed
+}
+
 func (h *ExtensionHost) contextFor(entry *hostEntry) ExtensionContext {
 	bb := ""
 	if h.eventSource != nil {
