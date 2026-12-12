@@ -20,11 +20,11 @@
   },
   "dependencies": {
     "@preact/signals": "^2.0.1",
+    "@ryanhelms/tokens": "^0.15.0",
+    "@ryanhelms/ui": "^0.19.0",
     "preact": "^10.26.4"
   },
   "devDependencies": {
-    "@fontsource/barlow": "^5.2.5",
-    "@fontsource/martian-mono": "^5.2.6",
     "@preact/preset-vite": "^2.10.2",
     "@testing-library/preact": "^3.2.4",
     "@types/node": "^22.15.0",

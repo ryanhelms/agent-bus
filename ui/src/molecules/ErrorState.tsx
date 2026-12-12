@@ -8,12 +8,12 @@ export interface ErrorStateProps {
 
 export function ErrorState({ title = 'Unable to read from bus', message, onRetry }: ErrorStateProps) {
   return (
-    <div className="error-state" role="alert">
-      <p className="error-state__title">{title}</p>
-      <p className="error-state__body">{message}</p>
+    <div className="ck-empty" data-tone="err" role="alert">
+      <h2>{title}</h2>
+      {message.trim() ? <p>{message}</p> : null}
       {onRetry ? (
         <Button size="sm" onClick={onRetry}>
-          Retry
+          Try again
         </Button>
       ) : null}
     </div>

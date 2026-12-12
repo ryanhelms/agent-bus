@@ -1,0 +1,73 @@
+/* console.css: the few parts of the Agent Bus console that are its own (prefix ab-).
+   Everything else comes from @ryanhelms/ui (the console kit, ck-) and @ryanhelms/tokens.
+   Rules kept from the shared Helms console rulebook:
+     - colours, fonts, sizes and timings come from tokens only;
+     - focus shows at once with var(--focus-ring); nothing animates width, height, top or left;
+     - no "transition: all"; everything stops under prefers-reduced-motion;
+     - a light never carries meaning alone: a word sits beside every light. */
+
+/* ---------- base: the console fills the window, so the page never scrolls sideways ---------- */
+html, body { overflow-x:clip; }
+body { padding-bottom:0; }
+:focus-visible { outline:var(--focus-width) solid var(--focus-ring); outline-offset:var(--focus-offset); }
+.ck-feed:focus-visible, .ck-main:focus-visible { outline-offset:calc(-1 * var(--focus-width)); }
+
+/* ---------- atoms ---------- */
+.tag.ab-tag-fail { background:var(--rose-soft); color:var(--rose); border-color:transparent; }
+.ab-meta-fail { color:var(--rose); }
+.ck-icon-btn svg { pointer-events:none; }
+
+/* ---------- molecules ---------- */
+/* a value with its Copy button */
+.ab-copy { display:inline-flex; align-items:center; gap:var(--space-2); min-width:0; max-width:100%; }
+.ab-copy-v { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.install.ab-copy--block { display:flex; margin-bottom:0; width:100%; }
+.install.ab-copy--block .ab-copy-v { white-space:normal; overflow-wrap:anywhere; }
+.install.ab-copy--block .ck-mini { align-self:stretch; height:auto; border-width:0 0 0 var(--line-width); }
+.ab-stack-v { display:grid; gap:var(--space-1); min-width:0; }
+.ab-inline-v { display:inline-flex; align-items:center; flex-wrap:wrap; gap:var(--space-2); }
+.ab-plain-l { list-style:none; margin:0; padding:0; display:grid; gap:var(--space-1); }
+.ab-disc-b { display:grid; gap:var(--space-3); padding-top:var(--space-2); min-width:0; }
+.ab-empty-act { margin-top:var(--space-2); }
+.ab-empty-act .help { margin:0; }
+.ab-attn-none { margin:0; color:var(--text-200); font-size:var(--font-size-small); line-height:var(--leading-small); }
+.ab-json { margin:0; max-height:24rem; overflow:auto; padding:var(--space-3); background:var(--bg-100); border:var(--line-width) solid var(--line-200); color:var(--text-200);
+  font:var(--weight-regular) var(--font-size-caption)/var(--leading-ui) var(--font-mono); white-space:pre-wrap; overflow-wrap:anywhere; }
+.ab-link { padding:0; border:0; background:none; cursor:pointer; text-align:left; }
+.ab-link:hover { color:var(--text-100); text-decoration:underline; }
+.ab-people-meta { margin-left:auto; }
+.ab-head-thread { margin:0; display:flex; align-items:center; flex-wrap:wrap; gap:var(--space-2); color:var(--text-200); font-size:var(--font-size-small); }
+
+/* ---------- organisms ---------- */
+/* the rail: a long text stays short until asked, and a jumped-to envelope flashes once */
+.ck-text.is-clamped { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:4; line-clamp:4; overflow:hidden; }
+.ck-row.is-flash { animation:flash var(--dur-pulse) var(--ease-out); }
+.ab-feed-wrap { position:relative; flex:1; min-height:0; display:flex; flex-direction:column; }
+.ab-latest { position:absolute; left:50%; bottom:var(--space-3); translate:-50% 0; z-index:var(--z-tip); animation:drop var(--dur-base) var(--ease-out); }
+.ab-latest .btn { box-shadow:var(--shadow-pop); }
+/* the composer: a failed send says why, and the bus's notices show under it */
+.ab-send-err { margin:0; }
+.ab-notice { display:grid; gap:var(--space-1); padding:var(--space-2) var(--space-3); background:var(--accent-soft); box-shadow:inset var(--accent-bar) 0 0 var(--accent); color:var(--text-100); font-size:var(--font-size-small); line-height:var(--leading-small); }
+.ab-notice p { margin:0; }
+.ck-box textarea:disabled, .ck-opts .input:disabled { cursor:not-allowed; }
+/* the sidebar says so when a list is empty */
+.ab-nav-none { margin:0; padding:var(--space-1) var(--space-3) var(--space-1) var(--space-4); color:var(--text-300); font-size:var(--font-size-small); line-height:var(--leading-small); }
+/* the status bar names a paused bus in rose, like a lost connection */
+.ck-status .run[data-state="paused"] b { color:var(--rose); }
+.ck-status .run[data-state="paused"] b::before { background:var(--rose); animation:none; }
+.ck-status .run[data-state="connecting"] b { color:var(--accent-text); }
+/* toasts: a word and a close button; an error keeps a rose bar */
+.ck-toast { display:flex; align-items:flex-start; gap:var(--space-3); }
+.ck-toast > p { flex:1; margin:0; padding-top:var(--space-1); }
+.ck-toast[data-tone="error"] { box-shadow:var(--shadow-pop), inset var(--accent-bar) 0 0 var(--rose); }
+.ck-dock { flex-direction:column-reverse; }
+
+/* the details panel lists its sections */
+.ab-sec-group { display:contents; }
+
+@media (prefers-reduced-motion:reduce) {
+  .ck-row.is-flash { box-shadow:inset var(--accent-bar) 0 0 var(--signal); }
+}
+@media (forced-colors:active) {
+  .ck-row.is-flash { outline:var(--line-width) solid Highlight; }
+}

@@ -5,8 +5,11 @@ FROM ${AGENT_BUS_IMAGE} AS bus
 
 FROM node:22-alpine AS builder
 WORKDIR /build
-COPY package.json package-lock.json ./
-RUN npm ci
+COPY package.json package-lock.json .npmrc ./
+# @ryanhelms/tokens and @ryanhelms/ui come from GitHub Packages. The token is a
+# build secret, so it never lands in an image layer.
+RUN --mount=type=secret,id=npm_token \
+    NODE_AUTH_TOKEN="$(cat /run/secrets/npm_token 2>/dev/null || true)" npm ci
 COPY tsconfig.json tsconfig.server.json vite.config.ts index.html ./
 COPY public ./public
 COPY src ./src

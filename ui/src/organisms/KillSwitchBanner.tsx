@@ -1,7 +1,8 @@
 import { Button } from '../atoms/Button';
+import { StatusLight } from '../atoms/StatusLight';
 import { formatAbsoluteTime } from '../domain/selectors';
 import type { AdapterState, UiMode } from '../domain/types';
-import { ConfirmButton } from '../molecules/ConfirmButton';
+import { InlineConfirm } from '../molecules/InlineConfirm';
 
 export interface KillSwitchBannerProps {
   readonly pausedAdapters: readonly AdapterState[];
@@ -10,32 +11,34 @@ export interface KillSwitchBannerProps {
   readonly onResume: (adapter: string) => void;
 }
 
+/** When the bus is paused, say so in words at the top of every view, with the way to resume it. */
 export function KillSwitchBanner({ pausedAdapters, mode, busy, onResume }: KillSwitchBannerProps) {
   if (pausedAdapters.length === 0) return null;
 
   const allEntry = pausedAdapters.find((a) => a.adapter === 'ALL');
   const primary = allEntry ?? pausedAdapters[0]!;
-  const targetLabel = primary.adapter === 'ALL' ? 'all adapters' : primary.adapter;
+  const what = primary.adapter === 'ALL' ? 'every adapter' : `the ${primary.adapter} adapter`;
   const since = primary.pausedSince ? ` since ${formatAbsoluteTime(primary.pausedSince)}` : '';
-  const extraCount = !allEntry && pausedAdapters.length > 1 ? ` (+${pausedAdapters.length - 1} more)` : '';
-  const reasonSuffix = primary.reason ? `: ${primary.reason}` : '';
+  const by = primary.pausedBy ? ` by ${primary.pausedBy}` : '';
+  const extra = !allEntry && pausedAdapters.length > 1 ? ` ${pausedAdapters.length - 1} more paused.` : '';
+  const reason = primary.reason ? ` Reason: ${primary.reason}.` : '';
 
   return (
-    <div className="kill-banner" role="alert">
+    <div className="ck-banner" role="alert">
+      <StatusLight state="fail" />
       <span>
-        Outbound paused on {targetLabel}
+        <b>Outbound is paused.</b> Nothing leaves through {what}
         {since}
-        {extraCount}
-        {reasonSuffix}
+        {by}. Envelopes wait until it resumes.{reason}
+        {extra}
       </span>
       {mode === 'operator' ? (
         primary.adapter === 'ALL' ? (
-          <ConfirmButton
+          <InlineConfirm
             label="Resume"
-            confirmPrompt="Resume all paused adapters?"
+            prompt="Resume every adapter?"
             confirmLabel="Resume all"
             variant="primary"
-            size="sm"
             loading={busy}
             onConfirm={() => onResume('ALL')}
           />
@@ -44,7 +47,9 @@ export function KillSwitchBanner({ pausedAdapters, mode, busy, onResume }: KillS
             Resume
           </Button>
         )
-      ) : null}
+      ) : (
+        <span className="ck-meta">An operator can resume it on Health.</span>
+      )}
     </div>
   );
 }

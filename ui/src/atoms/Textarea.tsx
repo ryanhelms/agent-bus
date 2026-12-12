@@ -25,7 +25,7 @@ export function Textarea({
       value={value}
       disabled={disabled}
       aria-invalid={invalid ? 'true' : undefined}
-      className={className ? `textarea ${className}` : 'textarea'}
+      className={className ? `input sm ${className}` : 'input sm'}
       onInput={(e) => onValueChange(e.currentTarget.value)}
     />
   );

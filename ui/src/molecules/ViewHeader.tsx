@@ -3,52 +3,34 @@ import { Button } from '../atoms/Button';
 import { Mono } from '../atoms/Mono';
 
 export interface ViewHeaderProps {
-  readonly title: string;
-  readonly subtitle?: string | null;
-  readonly presenceLine?: string | null;
-  readonly onPresenceClick?: () => void;
+  readonly title: ComponentChildren;
+  readonly subtitle?: ComponentChildren;
   readonly threadFilter?: string | null;
   readonly onClearThread?: () => void;
   readonly actions?: ComponentChildren;
 }
 
-export function ViewHeader({
-  title,
-  subtitle,
-  presenceLine,
-  onPresenceClick,
-  threadFilter,
-  onClearThread,
-  actions,
-}: ViewHeaderProps) {
+/** The head of a view: its name, one line about it, and its controls. */
+export function ViewHeader({ title, subtitle, threadFilter, onClearThread, actions }: ViewHeaderProps) {
   return (
-    <header className="view-header">
-      <div className="view-header__text">
+    <header className="ck-head grid-bg">
+      <div className="ck-head-t">
         <h1>{title}</h1>
-        {subtitle ? <p className="view-header__sub">{subtitle}</p> : null}
-        {presenceLine ? (
-          onPresenceClick ? (
-            <button type="button" className="view-header__presence" onClick={onPresenceClick}>
-              {presenceLine}
-            </button>
-          ) : (
-            <span className="view-header__sub">{presenceLine}</span>
-          )
-        ) : null}
+        {subtitle ? <p>{subtitle}</p> : null}
         {threadFilter ? (
-          <div className="view-header__thread">
+          <p className="ab-head-thread">
             <span>
               Thread <Mono value={threadFilter} />
             </span>
             {onClearThread ? (
-              <Button variant="quiet" size="sm" onClick={onClearThread}>
-                Clear
+              <Button size="sm" onClick={onClearThread}>
+                Show the whole conversation
               </Button>
             ) : null}
-          </div>
+          </p>
         ) : null}
       </div>
-      {actions ? <div className="view-header__actions">{actions}</div> : null}
+      {actions ? <div className="ck-head-e">{actions}</div> : null}
     </header>
   );
 }

@@ -1,14 +1,19 @@
+import { VisuallyHidden } from './Primitives';
+
 export interface CountProps {
   readonly value: number;
-  readonly label: string;
-  readonly tone?: 'neutral' | 'warn' | 'bad';
+  /** The unit, read by screen readers after the number: "unread", "need attention". */
+  readonly unit: string;
+  readonly tone?: 'neutral' | 'warn' | 'fail';
 }
 
-export function Count({ value, label, tone = 'neutral' }: CountProps) {
-  const cls = tone === 'neutral' ? 'count' : `count count--${tone}`;
+/** A number in the sidebar. Plain is an unread count; red means failed; yellow means waiting. */
+export function Count({ value, unit, tone = 'neutral' }: CountProps) {
   return (
-    <span className={cls} aria-label={label}>
+    <span className="ck-count" data-tone={tone === 'neutral' ? undefined : tone}>
+      <VisuallyHidden>, </VisuallyHidden>
       {value}
+      <VisuallyHidden> {unit}</VisuallyHidden>
     </span>
   );
 }

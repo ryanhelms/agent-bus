@@ -9,6 +9,9 @@ export interface TableColumn<TRow> {
   readonly render: (row: TRow) => ComponentChildren;
   /** Optional predicate; when provided, DataTable hides the column if every row returns false. */
   readonly hasValue?: (row: TRow) => boolean;
+  readonly numeric?: boolean;
+  /** Hides the header text visually (for an actions column) while keeping it for screen readers. */
+  readonly srHeader?: boolean;
 }
 
 export interface DataTableProps<TRow> {
@@ -20,11 +23,17 @@ export interface DataTableProps<TRow> {
   readonly error?: string | null;
   readonly empty: EmptyStateProps;
   readonly selectedKey?: string | null;
-  readonly fit?: boolean;
   readonly onSelect?: (row: TRow) => void;
   readonly onRetry?: () => void;
 }
 
+const INTERACTIVE = 'button, a, input, select, textarea, summary';
+
+/**
+ * A plain table. A selectable row gets a real button in its first cell with
+ * aria-pressed, so keyboard and screen reader users can select it; the row
+ * itself is not a fake control.
+ */
 export function DataTable<TRow>({
   caption,
   columns,
@@ -34,7 +43,6 @@ export function DataTable<TRow>({
   error = null,
   empty,
   selectedKey = null,
-  fit,
   onSelect,
   onRetry,
 }: DataTableProps<TRow>) {
@@ -43,7 +51,7 @@ export function DataTable<TRow>({
       status={status}
       data={rows}
       isEmpty={(list) => list.length === 0}
-      empty={empty}
+      empty={{ level: 3, ...empty }}
       error={error}
       {...(onRetry ? { onRetry } : {})}
     >
@@ -51,51 +59,52 @@ export function DataTable<TRow>({
         const visibleColumns = columns.filter(
           (col) => !col.hasValue || items.some((row) => col.hasValue!(row)),
         );
-        const fitNarrow = fit ?? visibleColumns.length <= 3;
         return (
-          <div className="data-table-wrap">
-            <table className={fitNarrow ? 'data-table data-table--fit' : 'data-table'}>
-              {caption ? <caption>{caption}</caption> : null}
+          <div className="tbl ck-tbl">
+            <table>
+              {caption ? <caption className="sr-only">{caption}</caption> : null}
               <thead>
                 <tr>
                   {visibleColumns.map((col) => (
-                    <th key={col.key} scope="col">
-                      {col.header}
+                    <th key={col.key} scope="col" className={col.numeric ? 'num' : undefined}>
+                      {col.srHeader ? <span className="sr-only">{col.header}</span> : col.header}
                     </th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {items.map((row) => {
+                {items.map((row, rowIdx) => {
                   const key = getKey(row);
                   const selected = selectedKey !== null && key === selectedKey;
-                  const rowCls = [
-                    onSelect ? 'data-table__row--interactive' : '',
-                    selected ? 'data-table__row--selected' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ');
                   return (
                     <tr
                       key={key}
-                      className={rowCls || undefined}
-                      tabIndex={onSelect ? 0 : undefined}
-                      aria-selected={onSelect ? (selected ? 'true' : 'false') : undefined}
-                      onClick={onSelect ? () => onSelect(row) : undefined}
-                      onKeyDown={
+                      className={selected ? 'is-sel' : undefined}
+                      style={{ '--i': String(Math.min(rowIdx, 12)) }}
+                      onClick={
                         onSelect
                           ? (e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                onSelect(row);
-                              }
+                              const target = e.target as HTMLElement | null;
+                              if (target?.closest(INTERACTIVE)) return;
+                              onSelect(row);
                             }
                           : undefined
                       }
                     >
-                      {visibleColumns.map((col) => (
-                        <td key={col.key} data-label={col.header}>
-                          {col.render(row)}
+                      {visibleColumns.map((col, colIdx) => (
+                        <td key={col.key} className={col.numeric ? 'num' : undefined}>
+                          {colIdx === 0 && onSelect ? (
+                            <button
+                              type="button"
+                              className="ck-id"
+                              aria-pressed={selected ? 'true' : 'false'}
+                              onClick={() => onSelect(row)}
+                            >
+                              {col.render(row)}
+                            </button>
+                          ) : (
+                            col.render(row)
+                          )}
                         </td>
                       ))}
                     </tr>

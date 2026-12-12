@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Input } from '../atoms/Input';
 
 export interface PaletteItem {
   readonly id: string;
@@ -15,30 +14,28 @@ export interface CommandPaletteProps {
   readonly onClose: () => void;
 }
 
+const MAX_SHOWN = 24;
+
+/** Find a room, an agent, an envelope or a command, and go there. */
 export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
-  const selectedRef = useRef(false);
+  const chosenRef = useRef(false);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
 
   useEffect(() => {
-    const el = dialogRef.current;
-    if (!el) return;
-    if (open && !el.open) {
+    if (open) {
       openerRef.current =
-        typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
-      selectedRef.current = false;
+        typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      chosenRef.current = false;
       setQuery('');
       setActiveIdx(0);
-      el.showModal();
-    } else if (!open && el.open) {
-      el.close();
-      if (!selectedRef.current && openerRef.current && openerRef.current.isConnected) {
-        openerRef.current.focus();
-      }
+      inputRef.current?.focus();
+    } else if (!chosenRef.current && openerRef.current?.isConnected) {
+      openerRef.current.focus();
+      openerRef.current = null;
     }
   }, [open]);
 
@@ -51,69 +48,113 @@ export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
           (item.keywords?.toLowerCase().includes(q) ?? false),
       )
     : items;
+  const shown = filtered.slice(0, MAX_SHOWN);
+
+  useEffect(() => {
+    listRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeIdx, q]);
+
+  if (!open) return null;
 
   const choose = (item: PaletteItem): void => {
-    selectedRef.current = true;
+    chosenRef.current = true;
     onClose();
     item.onSelect();
   };
 
   return (
-    <dialog
-      ref={dialogRef}
-      className="cmd-dialog"
-      aria-label="Command palette"
-      onCancel={(e) => {
-        e.preventDefault();
-        onClose();
-      }}
+    <div
+      className="pal-back"
       onClick={(e) => {
-        if (e.target === dialogRef.current) onClose();
+        if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="cmd-dialog__head">
-        <Input
-          id="cmd-palette-input"
-          aria-label="Jump to view, room, or envelope id"
-          value={query}
-          placeholder="Jump to view, room, or envelope id"
-          onValueChange={(next) => {
-            setQuery(next);
-            setActiveIdx(0);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'ArrowDown') {
-              e.preventDefault();
-              setActiveIdx((i) => Math.min(filtered.length - 1, i + 1));
-            } else if (e.key === 'ArrowUp') {
-              e.preventDefault();
-              setActiveIdx((i) => Math.max(0, i - 1));
-            } else if (e.key === 'Enter' && filtered[activeIdx]) {
-              e.preventDefault();
-              choose(filtered[activeIdx]!);
-            }
-          }}
-        />
-      </div>
-      <ul className="cmd-dialog__list" role="listbox">
-        {filtered.slice(0, 24).map((item, idx) => (
-          <li key={item.id}>
-            <button
-              type="button"
+      <div
+        className="pal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Find a room, an agent or a command"
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+          } else if (e.key === 'Tab') {
+            // The dialog holds focus: its only stops are the search and the close button.
+            const stops = [inputRef.current, e.currentTarget.querySelector<HTMLElement>('.pal-in button')].filter(
+              Boolean,
+            ) as HTMLElement[];
+            const idx = stops.indexOf(document.activeElement as HTMLElement);
+            e.preventDefault();
+            stops[(idx + (e.shiftKey ? stops.length - 1 : 1)) % stops.length]?.focus();
+          }
+        }}
+      >
+        <div className="pal-in">
+          <span aria-hidden="true">&gt;</span>
+          <input
+            ref={inputRef}
+            id="pal-q"
+            type="text"
+            autoComplete="off"
+            spellcheck={false}
+            placeholder="Type a room, an agent or a command"
+            aria-label="Search"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="pal-list"
+            aria-autocomplete="list"
+            aria-activedescendant={shown[activeIdx] ? `pal-o-${activeIdx}` : undefined}
+            value={query}
+            onInput={(e) => {
+              setQuery((e.currentTarget as HTMLInputElement).value);
+              setActiveIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                const len = shown.length;
+                if (len) setActiveIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : len - 1)) % len);
+              } else if (e.key === 'Enter' && shown[activeIdx]) {
+                e.preventDefault();
+                choose(shown[activeIdx]!);
+              }
+            }}
+          />
+          <button type="button" onClick={onClose}>
+            Esc
+          </button>
+        </div>
+        <ul id="pal-list" role="listbox" aria-label="Results" ref={listRef}>
+          {shown.map((item, idx) => (
+            <li
+              key={item.id}
+              id={`pal-o-${idx}`}
               role="option"
-              className="cmd-dialog__item"
               aria-selected={idx === activeIdx ? 'true' : 'false'}
               onClick={() => choose(item)}
+              onMouseMove={() => {
+                if (idx !== activeIdx) setActiveIdx(idx);
+              }}
             >
-              <span>{item.label}</span>
-              <span className="cmd-dialog__group">{item.group}</span>
-            </button>
-          </li>
-        ))}
-        {filtered.length === 0 ? (
-          <li className="page-note">No matching views, rooms, or envelopes.</li>
-        ) : null}
-      </ul>
-    </dialog>
+              <span className="pl">{item.label}</span>
+              <span className="pk">{item.group}</span>
+            </li>
+          ))}
+          {shown.length === 0 ? (
+            <li className="none" role="presentation">
+              Nothing matches. Try a room name, an agent or a view.
+            </li>
+          ) : null}
+        </ul>
+        <div className="pal-f">
+          <span className="label">↑ ↓ move</span>
+          <span className="label">Enter open</span>
+          <span className="label pal-n" aria-live="polite">
+            {filtered.length === 1 ? '1 result' : `${filtered.length} results`}
+          </span>
+        </div>
+      </div>
+    </div>
   );
 }

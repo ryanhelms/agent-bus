@@ -25,10 +25,16 @@ export type EnrollAutoState = 'off' | 'env_off' | 'paused' | 'on';
 export type DoctorLevel = 'ok' | 'warn' | 'fail';
 export type AsyncStatus = 'loading' | 'ready' | 'error';
 export type ThemePreference = 'system' | 'dark' | 'light';
+/** A status light state. Every light is shown with a word beside it. */
+export type LightState = 'idle' | 'ok' | 'warn' | 'fail' | 'busy' | 'live';
+/** The tile family an actor is drawn with (the console kit's data-host values). Agent colours identify; they never mean a state. */
+export type AvatarHost = 'claude' | 'codex' | 'antigravity' | 'operator' | 'tool';
+export type ToastTone = 'info' | 'error';
 
+/** Top-level places. `rooms` is the conversation (mailbox, rooms, direct); the rest are bus views. */
 export type NavTab =
-  | 'trace'
-  | 'peers'
+  | 'rooms'
+  | 'agents'
   | 'records'
   | 'protocol'
   | 'extensions'

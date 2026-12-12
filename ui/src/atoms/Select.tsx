@@ -29,7 +29,7 @@ export function Select<TValue extends string = string>({
       value={value}
       disabled={disabled}
       aria-invalid={invalid ? 'true' : undefined}
-      className={className ? `select ${className}` : 'select'}
+      className={className ? `input sm ${className}` : 'input sm'}
       onChange={(e) => onValueChange(e.currentTarget.value as TValue)}
     >
       {options.map((opt) => (

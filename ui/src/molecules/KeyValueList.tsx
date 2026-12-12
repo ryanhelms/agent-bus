@@ -5,10 +5,13 @@ export interface KeyValueItem {
   readonly term: string;
   readonly value: ComponentChildren;
   readonly mono?: boolean;
+  readonly tone?: 'fail';
 }
 
 export interface KeyValueListProps {
   readonly items: readonly KeyValueItem[];
+  /** Lays the facts out in one wrapping row (cards) instead of a column. */
+  readonly inline?: boolean;
 }
 
 function isAbsentValue(value: ComponentChildren): boolean {
@@ -20,15 +23,16 @@ function isAbsentValue(value: ComponentChildren): boolean {
   return false;
 }
 
-export function KeyValueList({ items }: KeyValueListProps) {
+/** Facts. A fact with no value is left out, so the list never shows an empty row. */
+export function KeyValueList({ items, inline = false }: KeyValueListProps) {
   const present = items.filter((item) => !isAbsentValue(item.value));
   if (present.length === 0) return null;
   return (
-    <dl className="kv-list">
+    <dl className={inline ? 'ck-kv ck-kv-row' : 'ck-kv'}>
       {present.map((item) => (
-        <div key={item.term} style={{ display: 'contents' }}>
-          <dt className="kv-list__term">{item.term}</dt>
-          <dd className="kv-list__value">
+        <div key={item.term}>
+          <dt>{item.term}</dt>
+          <dd className={item.tone === 'fail' ? 'is-fail' : undefined}>
             {item.mono && typeof item.value === 'string' ? <Mono value={item.value} /> : item.value}
           </dd>
         </div>
