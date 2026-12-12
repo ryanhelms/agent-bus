@@ -185,7 +185,107 @@ func TestAgentMessagingProvider110Operations(t *testing.T) {
 	if !denyResp.OK || denyVerdict.Decision != spi.PolicyDeny {
 		t.Fatalf("expected deny for command containing secret, got %+v %+v", denyResp, denyVerdict)
 	}
+
+	// policy-guard@1 evaluate-network & evaluate-file-write
+	netAllowParams, _ := json.Marshal(spi.PolicyEvaluateNetworkParams{URL: "https://example.com", Method: "GET"})
+	netAllowResp := h.HandleEnvelope(ctx, spi.WireRequestEnvelope{
+		SPI: spi.SPIVersion, ID: "14", Contract: spi.ContractPolicyGuard, Op: "evaluate-network", Params: netAllowParams,
+	})
+	var netAllowVerdict spi.PolicyVerdict
+	_ = json.Unmarshal(netAllowResp.Result, &netAllowVerdict)
+	if !netAllowResp.OK || netAllowVerdict.Decision != spi.PolicyAllow {
+		t.Fatalf("expected allow for https://example.com, got %+v %+v", netAllowResp, netAllowVerdict)
+	}
+
+	netMetaParams, _ := json.Marshal(spi.PolicyEvaluateNetworkParams{URL: "http://169.254.169.254/latest/meta-data/", Method: "GET"})
+	netMetaResp := h.HandleEnvelope(ctx, spi.WireRequestEnvelope{
+		SPI: spi.SPIVersion, ID: "15", Contract: spi.ContractPolicyGuard, Op: "evaluate-network", Params: netMetaParams,
+	})
+	var netMetaVerdict spi.PolicyVerdict
+	_ = json.Unmarshal(netMetaResp.Result, &netMetaVerdict)
+	if !netMetaResp.OK || netMetaVerdict.Decision != spi.PolicyDeny {
+		t.Fatalf("expected deny for SSRF metadata endpoint, got %+v %+v", netMetaResp, netMetaVerdict)
+	}
+
+	fwAllowParams, _ := json.Marshal(spi.PolicyEvaluateFileWriteParams{Path: "docs/README.md"})
+	fwAllowResp := h.HandleEnvelope(ctx, spi.WireRequestEnvelope{
+		SPI: spi.SPIVersion, ID: "16", Contract: spi.ContractPolicyGuard, Op: "evaluate-file-write", Params: fwAllowParams,
+	})
+	var fwAllowVerdict spi.PolicyVerdict
+	_ = json.Unmarshal(fwAllowResp.Result, &fwAllowVerdict)
+	if !fwAllowResp.OK || fwAllowVerdict.Decision != spi.PolicyAllow {
+		t.Fatalf("expected allow for docs/README.md, got %+v %+v", fwAllowResp, fwAllowVerdict)
+	}
+
+	fwDenyParams, _ := json.Marshal(spi.PolicyEvaluateFileWriteParams{Path: "dev/.ssh/id_ed25519"})
+	fwDenyResp := h.HandleEnvelope(ctx, spi.WireRequestEnvelope{
+		SPI: spi.SPIVersion, ID: "17", Contract: spi.ContractPolicyGuard, Op: "evaluate-file-write", Params: fwDenyParams,
+	})
+	var fwDenyVerdict spi.PolicyVerdict
+	_ = json.Unmarshal(fwDenyResp.Result, &fwDenyVerdict)
+	if !fwDenyResp.OK || fwDenyVerdict.Decision != spi.PolicyDeny {
+		t.Fatalf("expected deny for ssh key write, got %+v %+v", fwDenyResp, fwDenyVerdict)
+	}
+
+	// 7. dlp-sanitizer@0.1 scan-payload & redact-payload
+	dlpMissing := h.HandleEnvelope(ctx, spi.WireRequestEnvelope{
+		SPI: spi.SPIVersion, ID: "18", Contract: spi.ContractDLPSanitizer, Op: "scan-payload", Params: json.RawMessage(`{}`),
+	})
+	if dlpMissing.OK || dlpMissing.Error == nil || dlpMissing.Error.Code != spi.ErrInvalidParams {
+		t.Fatalf("expected INVALID_PARAMS on empty scan-payload, got %+v", dlpMissing)
+	}
+
+	tok := strings.Join([]string{"gh", "p_", strings.Repeat("Z", 32)}, "")
+	cleanScanParams, _ := json.Marshal(spi.DLPScanPayloadParams{
+		Text: strPtr("git status --short"),
+	})
+	cleanScanResp := h.HandleEnvelope(ctx, spi.WireRequestEnvelope{
+		SPI: spi.SPIVersion, ID: "19", Contract: spi.ContractDLPSanitizer, Op: "scan-payload", Params: cleanScanParams,
+	})
+	var cleanScan spi.DLPScanResult
+	_ = json.Unmarshal(cleanScanResp.Result, &cleanScan)
+	if !cleanScanResp.OK || !cleanScan.Clean || cleanScan.Decision != spi.PolicyAllow || cleanScan.FindingCount != 0 {
+		t.Fatalf("expected clean scan result, got %+v %+v", cleanScanResp, cleanScan)
+	}
+
+	secretText := "token=" + tok
+	dirtyScanParams, _ := json.Marshal(spi.DLPScanPayloadParams{
+		Text:    &secretText,
+		Payload: json.RawMessage(`{"nested":{"privateKey":"raw-material"}}`),
+	})
+	dirtyScanResp := h.HandleEnvelope(ctx, spi.WireRequestEnvelope{
+		SPI: spi.SPIVersion, ID: "20", Contract: spi.ContractDLPSanitizer, Op: "scan-payload", Params: dirtyScanParams,
+	})
+	var dirtyScan spi.DLPScanResult
+	_ = json.Unmarshal(dirtyScanResp.Result, &dirtyScan)
+	if !dirtyScanResp.OK || dirtyScan.Clean || dirtyScan.Decision != spi.PolicyDeny || dirtyScan.FindingCount < 2 {
+		t.Fatalf("expected deny with >=2 findings, got %+v %+v", dirtyScanResp, dirtyScan)
+	}
+	if strings.Contains(string(dirtyScanResp.Result), tok) {
+		t.Fatalf("raw matched token leaked in DLP result: %s", string(dirtyScanResp.Result))
+	}
+
+	redactParams, _ := json.Marshal(spi.DLPRedactPayloadParams{
+		Text:        &secretText,
+		Payload:     json.RawMessage(`{"nested":{"privateKey":"raw-material","ok":"hello"}}`),
+		Replacement: "[REDACTED]",
+	})
+	redactResp := h.HandleEnvelope(ctx, spi.WireRequestEnvelope{
+		SPI: spi.SPIVersion, ID: "21", Contract: spi.ContractDLPSanitizer, Op: "redact-payload", Params: redactParams,
+	})
+	var redactRes spi.DLPRedactResult
+	_ = json.Unmarshal(redactResp.Result, &redactRes)
+	if !redactResp.OK || redactRes.Clean || !redactRes.Changed || redactRes.RedactedText == nil || strings.Contains(*redactRes.RedactedText, tok) {
+		t.Fatalf("expected redacted result without raw token, got %+v %+v", redactResp, redactRes)
+	}
+
+	files, regErr := RegisterDefaultSPIProviders(env, "/usr/bin/true", []string{"spi", "exec"}, "/usr/bin/true")
+	if regErr != nil || len(files) != 4 {
+		t.Fatalf("expected 4 registered SPI descriptors, got %d err=%v", len(files), regErr)
+	}
 }
+
+func strPtr(s string) *string { return &s }
 
 func TestHarnessDiscoveryConsumerZeroProviderAndMockSwap(t *testing.T) {
 	home := t.TempDir()

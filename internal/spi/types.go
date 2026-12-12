@@ -524,6 +524,19 @@ type PolicyEvaluateCommandParams struct {
 	Env     map[string]string `json:"env,omitempty"`
 }
 
+// PolicyEvaluateNetworkParams parameterizes policy-guard@1 evaluate-network.
+type PolicyEvaluateNetworkParams struct {
+	URL     string  `json:"url"`
+	Method  string  `json:"method,omitempty"`
+	Harness *string `json:"harness,omitempty"`
+}
+
+// PolicyEvaluateFileWriteParams parameterizes policy-guard@1 evaluate-file-write.
+type PolicyEvaluateFileWriteParams struct {
+	Path    string  `json:"path"`
+	Harness *string `json:"harness,omitempty"`
+}
+
 // PolicyVerdict is the output of policy-guard@1 operations.
 type PolicyVerdict struct {
 	Decision      PolicyDecision `json:"decision"`
@@ -534,19 +547,53 @@ type PolicyVerdict struct {
 	FailClosed    bool           `json:"failClosed,omitempty"`
 }
 
-// DLPScanPayloadParams parameterizes dlp-sanitizer@0.1 payload scanning.
+// DLPScanPayloadParams parameterizes dlp-sanitizer@0.1 scan-payload.
 type DLPScanPayloadParams struct {
-	Fields map[string]string `json:"fields"`
+	Text           *string           `json:"text,omitempty"`
+	Payload        json.RawMessage   `json:"payload,omitempty"`
+	Fields         map[string]string `json:"fields,omitempty"`
+	Direction      string            `json:"direction,omitempty"`
+	Channel        *string           `json:"channel,omitempty"`
+	FailOnSeverity string            `json:"failOnSeverity,omitempty"`
 }
 
-// DLPScanFinding reports a single matched DLP/secret rule.
-type DLPScanFinding struct {
-	Field string `json:"field"`
-	Rule  string `json:"rule"`
+// DLPFinding reports a single matched dlp-sanitizer@0.1 rule.
+type DLPFinding struct {
+	RuleID       string  `json:"ruleId"`
+	Category     string  `json:"category"`
+	Severity     string  `json:"severity"`
+	Path         *string `json:"path,omitempty"`
+	MatchPreview *string `json:"matchPreview,omitempty"`
+	Message      *string `json:"message,omitempty"`
 }
 
 // DLPScanResult is the output of dlp-sanitizer@0.1 scan-payload.
 type DLPScanResult struct {
-	Blocked  bool             `json:"blocked"`
-	Findings []DLPScanFinding `json:"findings"`
+	Decision     PolicyDecision `json:"decision"`
+	Clean        bool           `json:"clean"`
+	Findings     []DLPFinding   `json:"findings"`
+	FindingCount int            `json:"findingCount"`
+	Reason       *string        `json:"reason,omitempty"`
+	Provider     *string        `json:"provider,omitempty"`
+	FailClosed   bool           `json:"failClosed,omitempty"`
+}
+
+// DLPRedactPayloadParams parameterizes dlp-sanitizer@0.1 redact-payload.
+type DLPRedactPayloadParams struct {
+	Text        *string         `json:"text,omitempty"`
+	Payload     json.RawMessage `json:"payload,omitempty"`
+	Replacement string          `json:"replacement,omitempty"`
+	Direction   string          `json:"direction,omitempty"`
+	Channel     *string         `json:"channel,omitempty"`
+}
+
+// DLPRedactResult is the output of dlp-sanitizer@0.1 redact-payload.
+type DLPRedactResult struct {
+	Clean           bool            `json:"clean"`
+	Changed         bool            `json:"changed"`
+	RedactedText    *string         `json:"redactedText,omitempty"`
+	RedactedPayload json.RawMessage `json:"redactedPayload,omitempty"`
+	Findings        []DLPFinding    `json:"findings"`
+	FindingCount    int             `json:"findingCount"`
+	Provider        *string         `json:"provider,omitempty"`
 }

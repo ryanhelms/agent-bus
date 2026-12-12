@@ -23,8 +23,8 @@
     "deploy": "npm run validate:deploy && npm run build && wrangler deploy"
   },
   "dependencies": {
-    "@ryanhelms/tokens": "^0.14.1",
-    "@ryanhelms/ui": "^0.18.1",
+    "@ryanhelms/tokens": "^0.15.0",
+    "@ryanhelms/ui": "^0.19.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "@ryanhelms/docs": "^0.3.1"
@@ -38,7 +38,7 @@
     "@vitejs/plugin-react": "^6.3.1",
     "jsdom": "^26.1.0",
     "typescript": "^5.9.3",
-    "vite": "^8.4.1",
+    "vite": "^8.4.2",
     "vitest": "^4.1.12",
     "wrangler": "^4.45.0"
   }

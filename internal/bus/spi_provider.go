@@ -1,10 +1,14 @@
 package bus
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -509,6 +513,82 @@ func (h *MultiContractSPIHandler) registerContextOps() {
 	})
 }
 
+func guardVerdict(decision spi.PolicyDecision, ruleID, reason string) spi.PolicyVerdict {
+	prov := "agent-bus-guard"
+	r := ruleID
+	rs := reason
+	return spi.PolicyVerdict{
+		Decision:   decision,
+		Reason:     &rs,
+		RuleID:     &r,
+		Provider:   &prov,
+		FailClosed: true,
+	}
+}
+
+func evaluateNetworkTarget(rawURL string) spi.PolicyVerdict {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return guardVerdict(spi.PolicyDeny, "agent-bus-invalid-network-target", "network target URL is empty")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return guardVerdict(spi.PolicyDeny, "agent-bus-invalid-network-target", "network target URL is malformed or missing scheme/host")
+	}
+	if parsed.User != nil {
+		return guardVerdict(spi.PolicyDeny, "agent-bus-url-embedded-credentials", "URL contains embedded userinfo credentials")
+	}
+	if hits := secrets.Scan(trimmed); len(hits) > 0 {
+		return guardVerdict(spi.PolicyDeny, "agent-bus-dlp-"+hits[0], "network URL contains secret pattern: "+hits[0])
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "169.254.169.254" || host == "metadata.google.internal" || host == "100.100.100.200" {
+		return guardVerdict(spi.PolicyDeny, "agent-bus-ssrf-metadata", "cloud metadata endpoint access is blocked")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if scheme == "http" && !isLoopback {
+		return guardVerdict(spi.PolicyAsk, "agent-bus-plaintext-http", "non-loopback plaintext HTTP request requires confirmation")
+	}
+	return guardVerdict(spi.PolicyAllow, "agent-bus-network-clean", "no secret patterns or SSRF risks detected")
+}
+
+func evaluateFileWriteTarget(rawPath string) spi.PolicyVerdict {
+	normalized := filepath.ToSlash(strings.TrimSpace(rawPath))
+	if normalized == "" {
+		return guardVerdict(spi.PolicyDeny, "agent-bus-invalid-file-path", "file write target path is empty")
+	}
+	lower := strings.ToLower(normalized)
+	base := filepath.Base(lower)
+	ext := filepath.Ext(base)
+
+	if strings.Contains(lower, "/.ssh/") || strings.HasPrefix(lower, ".ssh/") ||
+		strings.Contains(lower, "/.aws/credentials") || strings.HasPrefix(lower, ".aws/credentials") ||
+		strings.Contains(lower, "/.git/hooks/") || strings.HasPrefix(lower, ".git/hooks/") ||
+		lower == ".git/config" || strings.HasSuffix(lower, "/.git/config") {
+		return guardVerdict(spi.PolicyDeny, "agent-bus-sensitive-system-path", "writing to credential or git hook path is blocked")
+	}
+	sensitiveBase := map[string]bool{
+		".netrc":           true,
+		".npmrc":           true,
+		".pypirc":          true,
+		".env":             true,
+		"credentials.json": true,
+		"authorized_keys":  true,
+		"id_rsa":           true,
+		"id_ed25519":       true,
+		"id_ecdsa":         true,
+		"id_dsa":           true,
+	}
+	if sensitiveBase[base] || strings.HasPrefix(base, ".env.") || ext == ".pem" || ext == ".key" || ext == ".p12" || ext == ".pfx" {
+		return guardVerdict(spi.PolicyDeny, "agent-bus-secret-file-write", "writing to credential or private key file is blocked")
+	}
+	if base == ".mcp.json" || base == "settings.json" || base == "settings.local.json" {
+		return guardVerdict(spi.PolicyAsk, "agent-bus-harness-config-write", "modifying agent configuration file requires confirmation")
+	}
+	return guardVerdict(spi.PolicyAllow, "agent-bus-file-write-clean", "target path passed secret and credential safety checks")
+}
+
 func (h *MultiContractSPIHandler) registerGuardOps() {
 	spi.RegisterOp(h.guard, "evaluate-command", func(_ context.Context, p spi.PolicyEvaluateCommandParams, _ spi.WireRequestContext) (spi.PolicyVerdict, *spi.WireError) {
 		if strings.TrimSpace(p.Command) == "" {
@@ -517,43 +597,399 @@ func (h *MultiContractSPIHandler) registerGuardOps() {
 				Message: "params.command is required",
 			}
 		}
-		prov := "agent-bus-guard"
 		if hits := secrets.Scan(p.Command); len(hits) > 0 {
-			reason := "command contains secret pattern: " + hits[0]
-			ruleID := "agent-bus-dlp-" + hits[0]
-			return spi.PolicyVerdict{
-				Decision:   spi.PolicyDeny,
-				Reason:     &reason,
-				RuleID:     &ruleID,
-				Provider:   &prov,
-				FailClosed: true,
-			}, nil
+			return guardVerdict(spi.PolicyDeny, "agent-bus-dlp-"+hits[0], "command contains secret pattern: "+hits[0]), nil
 		}
-		reason := "no secret patterns detected"
-		ruleID := "agent-bus-dlp-clean"
-		return spi.PolicyVerdict{
-			Decision:   spi.PolicyAllow,
-			Reason:     &reason,
-			RuleID:     &ruleID,
-			Provider:   &prov,
-			FailClosed: true,
-		}, nil
+		return guardVerdict(spi.PolicyAllow, "agent-bus-dlp-clean", "no secret patterns detected"), nil
+	})
+
+	spi.RegisterOp(h.guard, "evaluate-network", func(_ context.Context, p spi.PolicyEvaluateNetworkParams, _ spi.WireRequestContext) (spi.PolicyVerdict, *spi.WireError) {
+		if strings.TrimSpace(p.URL) == "" {
+			return spi.PolicyVerdict{}, &spi.WireError{
+				Code:    spi.ErrInvalidParams,
+				Message: "params.url is required",
+			}
+		}
+		return evaluateNetworkTarget(p.URL), nil
+	})
+
+	spi.RegisterOp(h.guard, "evaluate-file-write", func(_ context.Context, p spi.PolicyEvaluateFileWriteParams, _ spi.WireRequestContext) (spi.PolicyVerdict, *spi.WireError) {
+		if strings.TrimSpace(p.Path) == "" {
+			return spi.PolicyVerdict{}, &spi.WireError{
+				Code:    spi.ErrInvalidParams,
+				Message: "params.path is required",
+			}
+		}
+		return evaluateFileWriteTarget(p.Path), nil
 	})
 }
 
-func (h *MultiContractSPIHandler) registerDLPOps() {
-	spi.RegisterOp(h.dlp, "scan-payload", func(_ context.Context, p spi.DLPScanPayloadParams, _ spi.WireRequestContext) (spi.DLPScanResult, *spi.WireError) {
-		hits := secrets.ScanStringFields(p.Fields)
-		findings := make([]spi.DLPScanFinding, 0, len(hits))
-		for _, fh := range hits {
-			findings = append(findings, spi.DLPScanFinding{
-				Field: fh.Field,
-				Rule:  fh.Rule,
-			})
+type dlpRuleDescriptor struct {
+	Category string
+	Severity string
+}
+
+func dlpSeverityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 3
+	}
+}
+
+func classifyDLPRule(rule string) dlpRuleDescriptor {
+	switch rule {
+	case "private-key", "nats-nkey-seed":
+		return dlpRuleDescriptor{Category: "private-key", Severity: "critical"}
+	case "aws-access-key", "cloud-account-key":
+		return dlpRuleDescriptor{Category: "cloud-credential", Severity: "critical"}
+	case "enroll-bundle", "sensitive-field":
+		return dlpRuleDescriptor{Category: "secret-bundle", Severity: "critical"}
+	case "github-token", "slack-token", "slack-webhook", "jira-token", "google-api-key", "llm-api-key":
+		return dlpRuleDescriptor{Category: "api-token", Severity: "high"}
+	case "jwt", "bearer-token", "basic-auth", "url-credentials":
+		return dlpRuleDescriptor{Category: "auth-credential", Severity: "high"}
+	case "registered-secret", "credential-assignment":
+		return dlpRuleDescriptor{Category: "credential", Severity: "high"}
+	default:
+		return dlpRuleDescriptor{Category: "secret", Severity: "high"}
+	}
+}
+
+func maskPreviewString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 10 {
+		return "***"
+	}
+	return trimmed[:3] + "***" + trimmed[len(trimmed)-2:]
+}
+
+func extractRulePreview(ruleName, text string) *string {
+	for _, r := range secrets.Rules {
+		if r.Name != ruleName || r.Pattern == nil {
+			continue
 		}
+		if ruleName == "credential-assignment" {
+			masked := "***"
+			return &masked
+		}
+		if m := r.Pattern.FindString(text); m != "" {
+			masked := maskPreviewString(m)
+			return &masked
+		}
+	}
+	masked := "***"
+	return &masked
+}
+
+func appendDLPTextFindings(out []spi.DLPFinding, pathLabel *string, text string) []spi.DLPFinding {
+	hits := secrets.Scan(text)
+	for _, ruleName := range hits {
+		meta := classifyDLPRule(ruleName)
+		msg := fmt.Sprintf("matched %s rule (%s)", ruleName, meta.Category)
+		out = append(out, spi.DLPFinding{
+			RuleID:       "agent-bus-dlp-" + ruleName,
+			Category:     meta.Category,
+			Severity:     meta.Severity,
+			Path:         pathLabel,
+			MatchPreview: extractRulePreview(ruleName, text),
+			Message:      &msg,
+		})
+	}
+	return out
+}
+
+func isAlreadyRedactedValue(s, replacement string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || trimmed == "[REDACTED]" || trimmed == "[redacted]" {
+		return true
+	}
+	if replacement != "" && trimmed == replacement {
+		return true
+	}
+	return strings.HasPrefix(trimmed, "[redacted:") && strings.HasSuffix(trimmed, "]")
+}
+
+func scanPayloadValue(out []spi.DLPFinding, path string, val any) []spi.DLPFinding {
+	switch typed := val.(type) {
+	case string:
+		p := path
+		return appendDLPTextFindings(out, &p, typed)
+	case map[string]any:
+		keys := make([]string, 0, len(typed))
+		for k := range typed {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			childPath := k
+			if path != "" {
+				childPath = path + "." + k
+			}
+			childVal := typed[k]
+			if secrets.SecretFields[k] {
+				if strVal, ok := childVal.(string); ok && isAlreadyRedactedValue(strVal, "") {
+					continue
+				}
+				if childVal != nil {
+					meta := classifyDLPRule("sensitive-field")
+					cp := childPath
+					masked := "***"
+					msg := fmt.Sprintf("sensitive field %q must be redacted or removed", k)
+					out = append(out, spi.DLPFinding{
+						RuleID:       "agent-bus-dlp-sensitive-field",
+						Category:     meta.Category,
+						Severity:     meta.Severity,
+						Path:         &cp,
+						MatchPreview: &masked,
+						Message:      &msg,
+					})
+					continue
+				}
+			}
+			out = scanPayloadValue(out, childPath, childVal)
+		}
+	case []any:
+		for i, item := range typed {
+			childPath := fmt.Sprintf("%s[%d]", path, i)
+			out = scanPayloadValue(out, childPath, item)
+		}
+	}
+	return out
+}
+
+func redactTextValue(text, replacement string) (string, bool) {
+	if replacement == "" {
+		replacement = "[REDACTED]"
+	}
+	scrubbed := secrets.ScrubText(text, "")
+	for _, r := range secrets.Rules {
+		scrubbed = strings.ReplaceAll(scrubbed, "[redacted:"+r.Name+"]", replacement)
+	}
+	scrubbed = strings.ReplaceAll(scrubbed, "[redacted]", replacement)
+	return scrubbed, scrubbed != text
+}
+
+func redactPayloadValue(path string, val any, replacement string, findings []spi.DLPFinding) (any, bool, []spi.DLPFinding) {
+	switch typed := val.(type) {
+	case string:
+		p := path
+		findings = appendDLPTextFindings(findings, &p, typed)
+		redacted, changed := redactTextValue(typed, replacement)
+		return redacted, changed, findings
+	case map[string]any:
+		keys := make([]string, 0, len(typed))
+		for k := range typed {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make(map[string]any, len(typed))
+		anyChanged := false
+		for _, k := range keys {
+			childPath := k
+			if path != "" {
+				childPath = path + "." + k
+			}
+			childVal := typed[k]
+			if secrets.SecretFields[k] {
+				if strVal, ok := childVal.(string); ok && isAlreadyRedactedValue(strVal, replacement) {
+					out[k] = childVal
+					continue
+				}
+				if childVal != nil {
+					meta := classifyDLPRule("sensitive-field")
+					cp := childPath
+					masked := "***"
+					msg := fmt.Sprintf("sensitive field %q redacted", k)
+					findings = append(findings, spi.DLPFinding{
+						RuleID:       "agent-bus-dlp-sensitive-field",
+						Category:     meta.Category,
+						Severity:     meta.Severity,
+						Path:         &cp,
+						MatchPreview: &masked,
+						Message:      &msg,
+					})
+					out[k] = replacement
+					anyChanged = true
+					continue
+				}
+			}
+			redactedChild, childChanged, nextFindings := redactPayloadValue(childPath, childVal, replacement, findings)
+			findings = nextFindings
+			if childChanged {
+				anyChanged = true
+			}
+			out[k] = redactedChild
+		}
+		return out, anyChanged, findings
+	case []any:
+		out := make([]any, len(typed))
+		anyChanged := false
+		for i, item := range typed {
+			childPath := fmt.Sprintf("%s[%d]", path, i)
+			redactedChild, childChanged, nextFindings := redactPayloadValue(childPath, item, replacement, findings)
+			findings = nextFindings
+			if childChanged {
+				anyChanged = true
+			}
+			out[i] = redactedChild
+		}
+		return out, anyChanged, findings
+	default:
+		return val, false, findings
+	}
+}
+
+func parsePayloadJSONObject(raw json.RawMessage) (map[string]any, bool, *spi.WireError) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return nil, false, &spi.WireError{
+			Code:    spi.ErrInvalidParams,
+			Message: "params.payload must be a JSON object or null",
+		}
+	}
+	return obj, true, nil
+}
+
+func (h *MultiContractSPIHandler) registerDLPOps() {
+	prov := "agent-bus-dlp"
+
+	spi.RegisterOp(h.dlp, "scan-payload", func(_ context.Context, p spi.DLPScanPayloadParams, _ spi.WireRequestContext) (spi.DLPScanResult, *spi.WireError) {
+		payloadObj, hasPayload, wireErr := parsePayloadJSONObject(p.Payload)
+		if wireErr != nil {
+			return spi.DLPScanResult{}, wireErr
+		}
+		hasText := p.Text != nil
+		hasLegacyFields := len(p.Fields) > 0
+		if !hasText && !hasPayload && !hasLegacyFields {
+			return spi.DLPScanResult{}, &spi.WireError{
+				Code:    spi.ErrInvalidParams,
+				Message: "at least one of params.text or params.payload is required",
+			}
+		}
+
+		findings := make([]spi.DLPFinding, 0)
+		if hasText {
+			pLabel := "text"
+			findings = appendDLPTextFindings(findings, &pLabel, *p.Text)
+		}
+		if hasPayload {
+			findings = scanPayloadValue(findings, "payload", payloadObj)
+		}
+		if hasLegacyFields {
+			keys := make([]string, 0, len(p.Fields))
+			for k := range p.Fields {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				pLabel := "fields." + k
+				findings = appendDLPTextFindings(findings, &pLabel, p.Fields[k])
+			}
+		}
+
+		threshold := dlpSeverityRank("low")
+		if strings.TrimSpace(p.FailOnSeverity) != "" {
+			threshold = dlpSeverityRank(p.FailOnSeverity)
+		}
+		decision := spi.PolicyAllow
+		var reason *string
+		if len(findings) > 0 {
+			maxRank := 0
+			for _, f := range findings {
+				if r := dlpSeverityRank(f.Severity); r > maxRank {
+					maxRank = r
+				}
+			}
+			if maxRank >= threshold {
+				decision = spi.PolicyDeny
+				rs := fmt.Sprintf("DLP scan detected %d finding(s) meeting severity threshold (%s)", len(findings), findings[0].RuleID)
+				reason = &rs
+			} else {
+				decision = spi.PolicyAsk
+				rs := fmt.Sprintf("DLP scan detected %d finding(s) below deny threshold (%s)", len(findings), findings[0].RuleID)
+				reason = &rs
+			}
+		}
+
 		return spi.DLPScanResult{
-			Blocked:  len(findings) > 0,
-			Findings: findings,
+			Decision:     decision,
+			Clean:        len(findings) == 0,
+			Findings:     findings,
+			FindingCount: len(findings),
+			Reason:       reason,
+			Provider:     &prov,
+			FailClosed:   true,
+		}, nil
+	})
+
+	spi.RegisterOp(h.dlp, "redact-payload", func(_ context.Context, p spi.DLPRedactPayloadParams, _ spi.WireRequestContext) (spi.DLPRedactResult, *spi.WireError) {
+		payloadObj, hasPayload, wireErr := parsePayloadJSONObject(p.Payload)
+		if wireErr != nil {
+			return spi.DLPRedactResult{}, wireErr
+		}
+		hasText := p.Text != nil
+		if !hasText && !hasPayload {
+			return spi.DLPRedactResult{}, &spi.WireError{
+				Code:    spi.ErrInvalidParams,
+				Message: "at least one of params.text or params.payload is required",
+			}
+		}
+
+		replacement := p.Replacement
+		if replacement == "" {
+			replacement = "[REDACTED]"
+		}
+
+		findings := make([]spi.DLPFinding, 0)
+		changed := false
+		var redactedTextPtr *string
+		if hasText {
+			pLabel := "text"
+			findings = appendDLPTextFindings(findings, &pLabel, *p.Text)
+			scrubbed, textChanged := redactTextValue(*p.Text, replacement)
+			if textChanged {
+				changed = true
+			}
+			redactedTextPtr = &scrubbed
+		}
+
+		var redactedPayloadRaw json.RawMessage
+		if hasPayload {
+			redactedAny, payloadChanged, nextFindings := redactPayloadValue("payload", payloadObj, replacement, findings)
+			findings = nextFindings
+			if payloadChanged {
+				changed = true
+			}
+			encoded, err := json.Marshal(redactedAny)
+			if err != nil {
+				return spi.DLPRedactResult{}, &spi.WireError{
+					Code:    spi.ErrInternal,
+					Message: "failed to encode redacted payload",
+				}
+			}
+			redactedPayloadRaw = encoded
+		}
+
+		return spi.DLPRedactResult{
+			Clean:           len(findings) == 0,
+			Changed:         changed,
+			RedactedText:    redactedTextPtr,
+			RedactedPayload: redactedPayloadRaw,
+			Findings:        findings,
+			FindingCount:    len(findings),
+			Provider:        &prov,
 		}, nil
 	})
 }
@@ -591,6 +1027,12 @@ func RegisterDefaultSPIProviders(env map[string]string, execCmd string, execArgs
 			HealthPath: healthPath,
 		}),
 		spi.BuildPolicyGuardDescriptor(spi.DescriptorOptions{
+			Version:    version.Version,
+			Command:    execCmd,
+			Args:       execArgs,
+			HealthPath: healthPath,
+		}),
+		spi.BuildDLPSanitizerDescriptor(spi.DescriptorOptions{
 			Version:    version.Version,
 			Command:    execCmd,
 			Args:       execArgs,
